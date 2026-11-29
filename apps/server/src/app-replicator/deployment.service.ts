@@ -16,6 +16,7 @@ import { buildEnvMap, escapeEnvValue } from './deploy-target';
 import { sanitizeMounts } from './compose-override';
 import { parseDotenv } from './compose-introspect';
 import { runSsh, shellQuote } from '../connectors/docker/docker-ssh';
+import { bindSources, missingPathsCommand, parseMissingPaths } from './mount-preflight';
 import type { DeployTarget, DestroyContext } from './deploy-target';
 import type {
   DeployInput, RedeployInput, ReplicatorVariable, ReplicatorPort, ReplicatorDeployment, ReplicatorDeploymentStatus, DeployTargetInfo, PortSuggestion,
@@ -238,6 +239,7 @@ export class DeploymentService {
     const mounts = targetKind === 'docker'
       ? sanitizeMounts(input.mounts, knownServicesOf(variables, fixedPorts, portList))
       : [];
+    if (targetKind === 'docker') await this.preflightMounts(await this.targetFor(input.dockerInstanceId), mounts);
 
     const row = await this.prisma.replicatorDeployment.create({
       data: {
@@ -397,6 +399,8 @@ export class DeploymentService {
         ? mounts
         : sanitizeMounts(opts.mounts, knownServicesOf(variables, fixedPorts, newPortList));
 
+      if (target) await this.preflightMounts(target, nextMounts);
+
       portList = newPortList;
       nonSecretValues = mergedValues;
       extras = resolvedExtras;
@@ -413,6 +417,9 @@ export class DeploymentService {
         },
       });
     }
+
+    // Without edits the stored mounts are reused as-is; check they still exist too.
+    if (target && !opts.edit) await this.preflightMounts(target, mounts);
 
     const updated = await this.prisma.replicatorDeployment.update({ where: { id: row.id }, data: { status: 'updating', phase: 'Queued…' } });
     void this.runDeployment({
@@ -808,6 +815,26 @@ export class DeploymentService {
       });
     }
     return out;
+  }
+
+  /**
+   * Bind-mount host paths must exist before the run starts. Docker only finds out at
+   * container create, after Compose has already stopped the running container, so
+   * a missing path (e.g. an unmounted NAS share) used to take the app down and leave
+   * it down. If the host can't be reached here we don't block: the run reports it.
+   */
+  private async preflightMounts(target: DockerTarget, mounts: ReplicatorMount[]): Promise<void> {
+    const sources = bindSources(mounts);
+    if (!sources.length) return;
+    const res = await runSsh(target.ssh, missingPathsCommand(sources), undefined, 30_000).catch(() => null);
+    if (!res) return;
+    const missing = parseMissingPaths(res.stdout, sources);
+    if (!missing.length) return;
+    const list = missing.map((m) => `"${m}"`).join(', ');
+    throw new BadRequestException(
+      `Host path${missing.length > 1 ? 's' : ''} ${list} ${missing.length > 1 ? "don't" : "doesn't"} exist on the Docker host, so the bind mount would fail and stop the app. ` +
+      'If it lives on a network share, check that the share is mounted on the host, or fix the path under Edit & redeploy → Volume mounts. Nothing was changed.',
+    );
   }
 
   private async preflightPorts(target: DockerTarget, portList: ReplicatorPort[], exclude?: Set<number>): Promise<void> {
