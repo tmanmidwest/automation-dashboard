@@ -469,7 +469,7 @@ default.
 
 Each entry shows whether volumes labelled with its compose project are still on the host (one SSH `docker volume ls` per host). Restore is refused while a deployment or managed stack with that project name exists on the host. **Forget** deletes the snapshot (and its vault copies) or that stack's deploy history. It never touches the host's volumes.
 
-API: `GET /api/replicator/removed`, `POST /api/replicator/removed/:id/restore`, `DELETE /api/replicator/removed/:id`. MCP: `list_removed_replicator_deployments` (replicator:read), `restore_replicator_deployment` (replicator:write). Migration `0062_replicator_removed_deployment`.
+API: `GET /api/replicator/removed`, `POST /api/replicator/removed/:id/restore`, `DELETE /api/replicator/removed/:id`. MCP: `list_removed_replicator_deployments` (replicator:read), `restore_replicator_deployment` (replicator:write). Migration `0063_replicator_removed_deployment`.
 
 ## Data model
 
