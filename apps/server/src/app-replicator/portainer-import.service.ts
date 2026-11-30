@@ -1,0 +1,366 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import type {
+  IntrospectResult, PortainerDraftInput, PortainerEnvEntry, PortainerImportDraft,
+  PortainerRegisterInput, PortainerStackList, PortainerStackSummary, ReplicatorApp, ReplicatorImportSource,
+  ReplicatorVariable, PortainerComposeChange,
+} from '@cerebro/shared';
+import type { ConnectorInstance } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../logging/audit.service';
+import { ConnectorInstanceService } from '../connectors/connector-instance.service';
+import { DockerStackService } from '../connectors/docker/docker-stack.service';
+import { PortainerApi, type PortainerEndpoint, type PortainerStack, shortGitRef, stackStatusName, stackTypeName } from '../connectors/portainer/portainer-api';
+import { hostAccess } from '../stack-backup/docker-host';
+import { inspectStack } from '../stack-backup/stack-inspect';
+import { dockerTargetFrom } from './docker-target';
+import { RepoIntrospectService } from './repo-introspect.service';
+import { ReplicatorService } from './replicator.service';
+import {
+  hasBuild, hasRelativeBinds, isPortainerItself, looksSecret, rewriteRelativeBinds, rewriteStackEnvFile,
+} from './portainer-compose';
+
+/** A Cerebro Docker connector, as far as matching Portainer environments goes. */
+interface DockerHost {
+  instanceId: string;
+  name: string;
+  engineId: string | null;
+  hostIp: string;
+  deployable: boolean;
+}
+
+const HOST_CACHE_MS = 5 * 60_000;
+
+/** Host part of a Portainer environment URL (tcp://10.0.0.5:9001 → 10.0.0.5). */
+function hostOfUrl(u?: string): string | null {
+  const s = String(u ?? '').trim();
+  if (!s || s.startsWith('unix:') || s.startsWith('npipe:')) return null;
+  const m = /^[a-z]+:\/\/\[?([^\]/:]+)\]?/i.exec(s) ?? /^\[?([^\]/:]+)\]?/.exec(s);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * Import Portainer stacks into App Replicator (docs/portainer-import.md), phase 1:
+ * list every stack across the Portainer connectors, draft an App Replicator app
+ * from one (compose from Portainer's editor, env values, Git settings, relative
+ * binds resolved to real host paths) for review, and register it. Read-only
+ * towards Portainer and the Docker hosts — nothing running is touched.
+ */
+@Injectable()
+export class PortainerImportService {
+  private hostCache: { at: number; hosts: DockerHost[] } | null = null;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly instances: ConnectorInstanceService,
+    private readonly stacks: DockerStackService,
+    private readonly repo: RepoIntrospectService,
+    private readonly replicator: ReplicatorService,
+    private readonly audit: AuditService,
+  ) {}
+
+  // ── Listing ────────────────────────────────────────────────────────
+
+  async list(): Promise<PortainerStackList> {
+    const portainers = (await this.instances.list()).filter((i) => i.enabled && i.connectorId === 'portainer');
+    if (!portainers.length) return { stacks: [], errors: [], noConnectors: true };
+    const [hosts, imported] = await Promise.all([this.dockerHosts(), this.importedIndex()]);
+    const stacks: PortainerStackSummary[] = [];
+    const errors: PortainerStackList['errors'] = [];
+    await Promise.all(portainers.map(async (inst) => {
+      try {
+        const api = await this.apiFor(inst);
+        const [list, eps] = await Promise.all([api.stacks(), api.endpoints().catch(() => [] as PortainerEndpoint[])]);
+        const engineIds = await this.engineIds(api, [...new Set(list.map((s) => s.EndpointId))]);
+        for (const s of list) stacks.push(this.summarize(inst, s, eps, engineIds, hosts, imported));
+      } catch (err) {
+        errors.push({ instanceId: inst.id, instanceName: inst.name, message: err instanceof Error ? err.message : 'Could not read Portainer.' });
+      }
+    }));
+    stacks.sort((a, b) => a.instanceName.localeCompare(b.instanceName) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    return { stacks, errors, noConnectors: false };
+  }
+
+  // ── Draft (read + map, no writes) ──────────────────────────────────
+
+  async draft(instanceId: string, stackId: number, input: PortainerDraftInput = {}): Promise<PortainerImportDraft> {
+    const inst = await this.portainerOrThrow(instanceId);
+    const api = await this.apiFor(inst);
+    const stack = await api.stack(stackId).catch((e) => { throw new NotFoundException(e instanceof Error ? e.message : 'Stack not found in Portainer.'); });
+    const [eps, hosts, imported, originalCompose] = await Promise.all([
+      api.endpoints().catch(() => [] as PortainerEndpoint[]),
+      this.dockerHosts(),
+      this.importedIndex(),
+      api.stackFile(stackId).catch(() => ''),
+    ]);
+    const engineIds = await this.engineIds(api, [stack.EndpointId]);
+    const summary = this.summarize(inst, stack, eps, engineIds, hosts, imported);
+
+    const warnings: string[] = [];
+    const blockers: string[] = [];
+    const changes: PortainerComposeChange[] = [];
+    if (summary.type !== 'compose') blockers.push(`This is a ${summary.type} stack. App Replicator deploys Docker Compose stacks only.`);
+    if (!originalCompose.trim()) blockers.push("Portainer didn't return a compose file for this stack.");
+    if (isPortainerItself(originalCompose)) blockers.push('This stack runs Portainer itself, so it stays in Portainer.');
+    if (summary.state === 'imported') warnings.push(`An app was already registered from this stack ("${summary.importedAppName}"). Registering again creates a second app.`);
+    if (!summary.target) warnings.push(`Portainer environment "${summary.endpointName}" doesn't match any of Cerebro's Docker connectors. You can still register the app; to deploy it, add that host as a Docker connector with SSH.`);
+    else if (!summary.target.deployable) warnings.push(`${summary.target.name} has no SSH set up in Cerebro, which App Replicator needs to deploy there.`);
+
+    const git = summary.git;
+    const source: 'compose' | 'git' = git ? 'git' : 'compose';
+    let compose: string | undefined;
+    let introspect: IntrospectResult | null = null;
+
+    if (source === 'compose' && originalCompose.trim()) {
+      if (hasBuild(originalCompose)) {
+        blockers.push('This compose builds an image ("build:"), and a pasted compose can only run prebuilt images. Point it at the Git repo with the source instead, or swap "build:" for the "image:" that is already on the host.');
+      }
+      // stack.env → .env, then relative binds → the paths the containers really use.
+      const envRw = rewriteStackEnvFile(originalCompose);
+      changes.push(...envRw.changes);
+      let text = envRw.text;
+      if (hasRelativeBinds(text)) {
+        const resolver = await this.bindResolver(summary, stack.Name);
+        const bindRw = rewriteRelativeBinds(text, resolver ?? (() => undefined));
+        text = bindRw.text;
+        changes.push(...bindRw.changes);
+        if (bindRw.unresolved.length) {
+          warnings.push(
+            `Couldn't find the host path for ${bindRw.unresolved.map((u) => `${u.service ? `${u.service}: ` : ''}${u.from}`).join(', ')}` +
+            `${resolver ? ' (no running container uses it)' : summary.target ? ` (couldn't inspect the stack on ${summary.target.name})` : ' (the host isn\'t in Cerebro)'}. ` +
+            "Under App Replicator a relative path points into the deployment's own folder, so edit these to the absolute host path before deploying, or the app starts on an empty folder.",
+          );
+        }
+      }
+      if (changes.some((c) => c.kind === 'relative-bind' && c.note)) {
+        warnings.push("Some data lives inside Portainer's own stack folder (see the bind mounts below). Deleting the stack in Portainer deletes that data, so move it before you ever remove the stack there.");
+      }
+      compose = text;
+      if (!blockers.length) {
+        try { introspect = this.repo.introspectText(compose); }
+        catch (e) { blockers.push(e instanceof Error ? e.message : 'The compose could not be read.'); }
+      }
+    } else if (git) {
+      if (hasRelativeBinds(originalCompose)) {
+        warnings.push("The repo's compose uses relative bind mounts (./…). Under App Replicator those point into the deployment's checkout, not Portainer's folder, so the app would start on an empty folder. Change them to absolute host paths in the repo, or add the real paths as volume mounts when you deploy.");
+      }
+      if (/stack\.env/.test(originalCompose)) {
+        warnings.push("The repo's compose reads Portainer's stack.env, which App Replicator doesn't write. Change it to .env in the repo (Cerebro writes the deployment's values there).");
+      }
+      try {
+        introspect = await this.repo.introspect({ gitUrl: git.url, gitRef: git.ref, gitPath: git.path || undefined, gitCredKey: input.gitCredKey || undefined });
+        if (introspect.needsStarter) blockers.push(introspect.warnings[introspect.warnings.length - 1] ?? "Couldn't find a compose file in the repo.");
+      } catch (e) {
+        blockers.push(`Couldn't read the Git repo: ${e instanceof Error ? e.message : 'clone failed'}${input.gitCredKey ? '' : ' Pick a Git credential if the repo is private.'}`);
+      }
+    }
+    if (introspect) warnings.push(...introspect.warnings.filter((w) => !/^Relative bind mounts/.test(w)));
+
+    // Env: where each of the stack's values goes, and which variables flip secret.
+    const variables: ReplicatorVariable[] = (introspect?.variables ?? []).map((v) => ({ ...v }));
+    const byName = new Map(variables.map((v) => [v.name, v]));
+    const env: PortainerEnvEntry[] = [];
+    for (const e of stack.Env ?? []) {
+      const name = String(e?.name ?? '').trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+      const value = e?.value == null ? '' : String(e.value);
+      const v = byName.get(name);
+      if (!v) { env.push({ name, value, secret: looksSecret(name), use: 'extra' }); continue; }
+      if (v.role === 'host_port') { env.push({ name, value, secret: false, use: 'port' }); continue; }
+      if (v.role === 'image_tag' || v.role === 'container_name') { env.push({ name, value, secret: false, use: 'managed' }); continue; }
+      const secret = v.secret || looksSecret(name);
+      if (secret && v.role === 'plain') { v.secret = true; v.role = 'secret'; }
+      env.push({ name, value, secret, use: 'variable' });
+    }
+    if (env.some((e) => e.use === 'managed')) {
+      warnings.push(`Cerebro sets ${env.filter((e) => e.use === 'managed').map((e) => e.name).join(', ')} per deployment (image tag / container name), so the Portainer value${env.filter((e) => e.use === 'managed').length > 1 ? 's are' : ' is'} not carried over.`);
+    }
+
+    return {
+      stack: summary,
+      name: stack.Name,
+      source,
+      compose,
+      originalCompose,
+      gitUrl: git?.url,
+      gitRef: git?.ref,
+      gitPath: git?.path || introspect?.composePath || undefined,
+      introspect,
+      variables,
+      fixedPorts: introspect?.fixedPorts ?? [],
+      env,
+      changes,
+      warnings,
+      blockers,
+    };
+  }
+
+  // ── Register ───────────────────────────────────────────────────────
+
+  async register(instanceId: string, stackId: number, input: PortainerRegisterInput, actor: { actorId?: string; actorEmail?: string }): Promise<ReplicatorApp> {
+    const inst = await this.portainerOrThrow(instanceId);
+    const api = await this.apiFor(inst);
+    const stack = await api.stack(stackId).catch(() => { throw new NotFoundException('That stack is no longer in Portainer.'); });
+    if (stackTypeName(stack.Type) !== 'compose') throw new BadRequestException('Only Docker Compose stacks can be imported.');
+    if (input.source !== 'git' && !input.compose?.trim()) throw new BadRequestException('The compose is empty.');
+    const importedFrom: ReplicatorImportSource = {
+      source: 'portainer', instanceId, stackId, stackName: stack.Name, endpointId: stack.EndpointId, importedAt: new Date().toISOString(),
+    };
+    const app = input.source === 'git'
+      ? await this.replicator.registerApp({
+        name: input.name, gitUrl: input.gitUrl, gitRef: input.gitRef, gitPath: input.gitPath, gitCredKey: input.gitCredKey ?? null,
+        variables: input.variables, fixedPorts: input.fixedPorts,
+      }, importedFrom)
+      : await this.replicator.registerApp({
+        name: input.name, compose: input.compose ?? '', variables: input.variables, fixedPorts: input.fixedPorts,
+      }, importedFrom);
+    await this.audit.record({
+      ...actor, action: 'replicator.import', target: app.name,
+      meta: { from: 'portainer', portainer: inst.name, stackId, stackName: stack.Name, appId: app.id },
+    }).catch(() => undefined);
+    return app;
+  }
+
+  // ── Helpers ────────────────────────────────────────────────────────
+
+  private summarize(
+    inst: ConnectorInstance, s: PortainerStack, eps: PortainerEndpoint[], engineIds: Map<number, string | null>,
+    hosts: DockerHost[], imported: Map<string, { id: string; name: string }>,
+  ): PortainerStackSummary {
+    const ep = eps.find((e) => e.Id === s.EndpointId);
+    const type = stackTypeName(s.Type);
+    const git = s.GitConfig?.URL
+      ? { url: s.GitConfig.URL, ref: shortGitRef(s.GitConfig.ReferenceName), path: s.GitConfig.ConfigFilePath || s.EntryPoint || '' }
+      : null;
+    const target = this.matchHost(engineIds.get(s.EndpointId) ?? null, ep, inst, hosts);
+    const prior = imported.get(`${inst.id}:${s.Id}`);
+    let state: PortainerStackSummary['state'] = 'ready';
+    let reason: string | undefined;
+    if (type !== 'compose') { state = 'unsupported'; reason = `${type === 'unknown' ? 'Unknown' : type[0].toUpperCase() + type.slice(1)} stacks can't be deployed by App Replicator.`; }
+    else if (prior) { state = 'imported'; reason = `Registered as "${prior.name}".`; }
+    else if (!target) { state = 'needs_input'; reason = 'Its host isn\'t one of Cerebro\'s Docker connectors yet.'; }
+    else if (!target.deployable) { state = 'needs_input'; reason = `${target.name} has no SSH set up in Cerebro.`; }
+    else if (git?.url && s.GitConfig?.Authentication) { state = 'needs_input'; reason = 'Private Git repo: pick a Git credential.'; }
+    return {
+      instanceId: inst.id,
+      instanceName: inst.name,
+      stackId: s.Id,
+      name: s.Name,
+      type,
+      status: stackStatusName(s.Status),
+      endpointId: s.EndpointId,
+      endpointName: ep?.Name ?? `Environment ${s.EndpointId}`,
+      git,
+      envCount: s.Env?.length ?? 0,
+      target,
+      state,
+      reason,
+      importedAppId: prior?.id,
+      importedAppName: prior?.name,
+    };
+  }
+
+  /** Portainer environment → Cerebro Docker connector: by Docker engine id, else by host. */
+  private matchHost(engineId: string | null, ep: PortainerEndpoint | undefined, inst: ConnectorInstance, hosts: DockerHost[]): PortainerStackSummary['target'] {
+    const pick = (h: DockerHost, matchedBy: 'engine-id' | 'host') => ({ instanceId: h.instanceId, name: h.name, deployable: h.deployable, matchedBy });
+    if (engineId) {
+      const h = hosts.find((x) => x.engineId === engineId);
+      if (h) return pick(h, 'engine-id');
+    }
+    // A local-socket environment is the Portainer server's own host.
+    const host = hostOfUrl(ep?.URL) ?? (ep?.URL?.startsWith('unix:') ? hostOfUrl(String((inst.config as Record<string, unknown>)?.baseUrl ?? '')) : null);
+    if (host) {
+      const matches = hosts.filter((x) => x.hostIp.toLowerCase() === host);
+      if (matches.length === 1) return pick(matches[0], 'host');
+    }
+    return null;
+  }
+
+  private async engineIds(api: PortainerApi, endpointIds: number[]): Promise<Map<number, string | null>> {
+    const out = new Map<number, string | null>();
+    await Promise.all(endpointIds.map(async (id) => {
+      const info = await api.dockerInfo(id).catch(() => null);
+      out.set(id, info?.ID ?? null);
+    }));
+    return out;
+  }
+
+  /** Cerebro's Docker connectors with their engine id (cached briefly — /info is cheap but N hosts add up). */
+  private async dockerHosts(): Promise<DockerHost[]> {
+    if (this.hostCache && Date.now() - this.hostCache.at < HOST_CACHE_MS) return this.hostCache.hosts;
+    const insts = (await this.instances.list()).filter((i) => i.enabled && i.connectorId === 'docker');
+    const hosts = await Promise.all(insts.map(async (inst): Promise<DockerHost> => {
+      try {
+        const ctx = await this.instances.contextFor(inst);
+        const t = dockerTargetFrom(ctx);
+        const info = await hostAccess(ctx, this.stacks).api.info().catch(() => null);
+        return { instanceId: inst.id, name: inst.name, engineId: info?.ID ?? null, hostIp: t.hostIp, deployable: t.deployable };
+      } catch {
+        return { instanceId: inst.id, name: inst.name, engineId: null, hostIp: '', deployable: false };
+      }
+    }));
+    this.hostCache = { at: Date.now(), hosts };
+    return hosts;
+  }
+
+  /**
+   * Resolve (service, container path) → the host path a container of this stack
+   * uses, from the Engine API's view of the stack on its matched host. Null when
+   * the host isn't known or the stack's containers can't be found there.
+   */
+  private async bindResolver(summary: PortainerStackSummary, stackName: string) {
+    if (!summary.target) return null;
+    try {
+      const inst = await this.instances.get(summary.target.instanceId);
+      const ctx = await this.instances.contextFor(inst);
+      const { api } = hostAccess(ctx, this.stacks);
+      // Compose lowercases project names; Portainer uses the stack name as the project.
+      const insp = await inspectStack(api, stackName.toLowerCase()).catch(() => inspectStack(api, stackName));
+      const byService = new Map<string, string>();
+      const byTarget = new Map<string, Set<string>>();
+      for (const c of insp.containers) {
+        for (const m of c.mounts) {
+          if (m.type !== 'bind' || !m.source || !m.destination) continue;
+          if (c.service) byService.set(`${c.service}\u0000${m.destination}`, m.source);
+          const set = byTarget.get(m.destination) ?? new Set<string>();
+          set.add(m.source);
+          byTarget.set(m.destination, set);
+        }
+      }
+      return (service: string | null, target: string): string | undefined => {
+        const t = target.replace(/\/+$/, '') || '/';
+        const exact = service ? byService.get(`${service}\u0000${t}`) : undefined;
+        if (exact) return exact;
+        const any = byTarget.get(t);
+        return any && any.size === 1 ? [...any][0] : undefined;
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async importedIndex(): Promise<Map<string, { id: string; name: string }>> {
+    const rows = await this.prisma.replicatorApp.findMany({ select: { id: true, name: true, importedFrom: true } });
+    const out = new Map<string, { id: string; name: string }>();
+    for (const r of rows) {
+      const src = r.importedFrom as unknown as ReplicatorImportSource | null;
+      if (src?.source === 'portainer') out.set(`${src.instanceId}:${src.stackId}`, { id: r.id, name: r.name });
+    }
+    return out;
+  }
+
+  private async portainerOrThrow(id: string): Promise<ConnectorInstance> {
+    const inst = await this.instances.get(id).catch(() => null);
+    if (!inst || inst.connectorId !== 'portainer') throw new NotFoundException('That Portainer connector no longer exists.');
+    return inst;
+  }
+
+  private async apiFor(inst: ConnectorInstance): Promise<PortainerApi> {
+    const ctx = await this.instances.contextFor(inst);
+    return new PortainerApi({
+      baseUrl: String(ctx.config.baseUrl ?? ''),
+      apiToken: String(ctx.config.apiToken ?? ''),
+      insecureSkipVerify: ctx.config.insecureSkipVerify === true || ctx.config.insecureSkipVerify === 'true',
+    });
+  }
+}
+

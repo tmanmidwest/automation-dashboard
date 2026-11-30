@@ -201,6 +201,7 @@ export class DeploymentService {
     const portList = this.resolvePorts(variables, fixedPorts, input.ports, input.values, targetKind === 'docker' ? input.fixedPortMoves : undefined);
     if (targetKind === 'docker') {
       const target = await this.targetFor(input.dockerInstanceId);
+      await this.preflightProjectFree(target, input.dockerInstanceId, project);
       await this.preflightPorts(target, portList);
     } else {
       await this.ecsPreflight(input.dockerInstanceId);
@@ -823,6 +824,24 @@ export class DeploymentService {
    * a missing path (e.g. an unmounted NAS share) used to take the app down and leave
    * it down. If the host can't be reached here we don't block: the run reports it.
    */
+  /**
+   * A first deploy must not reuse the Compose project name of a stack that is
+   * already on the host but isn't Cerebro's (e.g. one Portainer deployed): `up`
+   * under the same name would adopt and recreate its containers. Skipped when the
+   * host can't be reached (the deploy itself would fail with a clearer error).
+   */
+  private async preflightProjectFree(target: DockerTarget, instanceId: string, project: string): Promise<void> {
+    const managed = await this.prisma.dockerStack.findUnique({ where: { connectorInstanceId_name: { connectorInstanceId: instanceId, name: project } } }).catch(() => null);
+    if (managed) return;
+    const cmd = `docker ps -aq --filter ${shellQuote(`label=com.docker.compose.project=${project}`)} | head -n 1`;
+    const res = await runSsh(target.ssh, cmd, undefined, 30_000).catch(() => null);
+    if (!res || res.code !== 0 || !res.stdout.trim()) return;
+    throw new BadRequestException(
+      `A stack named "${project}" is already on that host and Cerebro didn't deploy it (it may be running in Portainer). ` +
+      'Deploying under the same name would take over its containers, so pick a different deployment name. Nothing was changed.',
+    );
+  }
+
   private async preflightMounts(target: DockerTarget, mounts: ReplicatorMount[]): Promise<void> {
     const sources = bindSources(mounts);
     if (!sources.length) return;

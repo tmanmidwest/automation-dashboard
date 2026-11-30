@@ -6,7 +6,7 @@ import { dockerTargetFrom } from './docker-target';
 import { ecsProfileFrom, regionOf } from './ecs-target';
 import type {
   IntrospectRepoInput, IntrospectResult, RegisterAppInput, ReplicatorApp, ReplicatorVariable, ReplicatorTarget,
-  ReplicatorSchemaDiff, RefreshSchemaResult, ReplicatorFixedPort,
+  ReplicatorSchemaDiff, RefreshSchemaResult, ReplicatorFixedPort, ReplicatorImportSource,
 } from '@cerebro/shared';
 import type { ReplicatorApp as AppRow } from '@prisma/client';
 
@@ -43,7 +43,11 @@ export class ReplicatorService {
     return this.map(app, count);
   }
 
-  async registerApp(input: RegisterAppInput): Promise<ReplicatorApp> {
+  /**
+   * `importedFrom` is set only by an importer (e.g. Portainer), never from the
+   * public register route, so a hand-registered app can't claim a provenance.
+   */
+  async registerApp(input: RegisterAppInput, importedFrom?: ReplicatorImportSource): Promise<ReplicatorApp> {
     if (!input.name?.trim()) throw new BadRequestException('A name is required.');
     // A pasted compose replaces the repo entirely; re-validate it (no `build:`).
     const compose = input.compose?.trim() ? input.compose.replace(/\r\n/g, '\n') : null;
@@ -56,6 +60,7 @@ export class ReplicatorService {
         ? {
           name: input.name.trim(), gitUrl: null, gitPath: null, gitCredKey: null, compose,
           variables: variables as unknown as object, fixedPorts: fixedPorts as unknown as object, usesGeneratedCompose: false,
+          ...(importedFrom ? { importedFrom: importedFrom as unknown as object } : {}),
         }
         : {
           name: input.name.trim(),
@@ -66,6 +71,7 @@ export class ReplicatorService {
           variables: variables as unknown as object,
           fixedPorts: fixedPorts as unknown as object,
           usesGeneratedCompose: !!input.usesGeneratedCompose,
+          ...(importedFrom ? { importedFrom: importedFrom as unknown as object } : {}),
         },
     });
     return this.map(app, 0);
@@ -178,6 +184,7 @@ export class ReplicatorService {
       fixedPorts: (row.fixedPorts as unknown as ReplicatorFixedPort[]) ?? [],
       usesGeneratedCompose: row.usesGeneratedCompose,
       compose: row.compose,
+      importedFrom: (row.importedFrom as unknown as ReplicatorImportSource | null) ?? null,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       deploymentCount,
