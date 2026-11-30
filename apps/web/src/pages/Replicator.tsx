@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Import, ArrowLeft, CheckCircle2, Eye, EyeOff } from 'lucide-react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
   IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, TargetKind,
   DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount,
+  RemovedReplicatorDeployment, RestoreRemovedResult,
   PortainerStackList, PortainerStackSummary, PortainerImportDraft, PortainerEnvEntry,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
@@ -83,6 +84,8 @@ export function Replicator() {
   const [ingressFor, setIngressFor] = useState<ReplicatorDeployment | null>(null);
   const [envFor, setEnvFor] = useState<ReplicatorDeployment | null>(null);
   const [checking, setChecking] = useState(false);
+  const [removed, setRemoved] = useState<RemovedReplicatorDeployment[] | null>(null);
+  const [restoreNotes, setRestoreNotes] = useState<string[] | null>(null);
   // Apps whose details are expanded (collapsed is the default), remembered per browser.
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     try { return new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]') as string[]); } catch { return new Set(); }
@@ -120,8 +123,15 @@ export function Replicator() {
     }
   }
 
+  // Loaded on its own: it checks each host's volumes over SSH, which can be slow.
+  async function refreshRemoved() {
+    try { setRemoved(await api.get<RemovedReplicatorDeployment[]>('/api/replicator/removed')); }
+    catch { setRemoved([]); }
+  }
+
   useEffect(() => {
     void refresh();
+    void refreshRemoved();
     api.get<SecretSummary[]>('/api/secrets').then((s) => setGitSecrets(s.filter((x) => x.kind === 'git'))).catch(() => {});
   }, []);
 
@@ -210,6 +220,25 @@ export function Replicator() {
         </div>
       )}
 
+      {removed && removed.length > 0 && (
+        <RecentlyRemoved
+          items={removed}
+          canWrite={canWrite}
+          setErr={setErr}
+          onRestored={(notes) => { setRestoreNotes(notes.length ? notes : null); void refresh(); void refreshRemoved(); }}
+          onForgotten={() => { void refreshRemoved(); }}
+        />
+      )}
+      {restoreNotes && (
+        <Card><CardContent className="py-3 text-sm space-y-1">
+          <div className="flex items-start justify-between gap-2">
+            <p className="font-medium">Restore started. To finish it:</p>
+            <Button variant="ghost" size="icon" className="h-6 w-6" aria-label="Dismiss" onClick={() => setRestoreNotes(null)}><X className="h-3.5 w-3.5" /></Button>
+          </div>
+          <ul className="list-disc pl-5 text-muted-foreground">{restoreNotes.map((n) => <li key={n}>{n}</li>)}</ul>
+        </CardContent></Card>
+      )}
+
       {registering && (
         <RegisterDialog
           gitSecrets={gitSecrets}
@@ -276,6 +305,89 @@ export function Replicator() {
         />
       )}
     </div>
+  );
+}
+
+// ── Recently removed ────────────────────────────────────────────────
+
+function RecentlyRemoved({ items, canWrite, setErr, onRestored, onForgotten }: {
+  items: RemovedReplicatorDeployment[];
+  canWrite: boolean;
+  setErr: (e: string | null) => void;
+  onRestored: (notes: string[]) => void;
+  onForgotten: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+
+  async function restore(r: RemovedReplicatorDeployment) {
+    const data = r.volumes == null
+      ? "Cerebro couldn't check the host for its data volumes."
+      : r.volumes.length
+        ? `Its data volumes are still there and will be reattached: ${r.volumes.join(', ')}.`
+        : 'No data volumes for it were found on the host, so it will start empty.';
+    if (!confirm(`Restore "${r.project}" on ${r.dockerInstanceName ?? 'its host'}? ${data}`)) return;
+    setBusy(r.id); setErr(null);
+    try {
+      const res = await api.post<RestoreRemovedResult>(`/api/replicator/removed/${encodeURIComponent(r.id)}/restore`, {});
+      onRestored(res.notes);
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Restore failed.'); }
+    finally { setBusy(null); }
+  }
+
+  async function forget(r: RemovedReplicatorDeployment) {
+    const what = r.source === 'history' ? 'its deploy history in Cerebro' : 'the saved copy of its settings and secrets';
+    if (!confirm(`Forget "${r.project}"? This deletes ${what}, so it can't be restored from here. Its volumes on the host are not touched.`)) return;
+    setBusy(r.id); setErr(null);
+    try { await api.delete(`/api/replicator/removed/${encodeURIComponent(r.id)}`); onForgotten(); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'Forget failed.'); }
+    finally { setBusy(null); }
+  }
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base flex items-center gap-2"><Undo2 className="h-4 w-4" /> Recently removed</CardTitle>
+        <CardDescription>
+          Removing a deployment keeps its data volumes on the host. Restore deploys it again under the same name with its old settings and secrets, which picks that data back up.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {items.map((r) => (
+          <div key={r.id} className="rounded-md border border-border/60 px-3 py-2 text-sm flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-medium">
+                <span className="font-mono">{r.project}</span>
+                <span className="text-muted-foreground font-normal"> · {r.appName} · {r.dockerInstanceName ?? r.dockerInstanceId}</span>
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {r.source === 'snapshot' ? 'Removed' : 'Last deployed'} {new Date(r.at).toLocaleString()}
+                {r.source === 'history' && ' · from deploy history'}
+                {r.hostPorts.length > 0 && ` · ports ${r.hostPorts.join(', ')}`}
+                {r.restoredSecrets.length > 0 && ` · ${r.restoredSecrets.length} secret${r.restoredSecrets.length === 1 ? '' : 's'} saved`}
+              </p>
+              <p className="text-xs flex items-center gap-1">
+                <Database className="h-3 w-3" />
+                {r.volumes == null
+                  ? <span className="text-muted-foreground">Couldn't check the host for its volumes</span>
+                  : r.volumes.length
+                    ? <span className="text-emerald-400">Data still on host: <span className="font-mono">{r.volumes.join(', ')}</span></span>
+                    : <span className="text-amber-400">No volumes for it on the host</span>}
+              </p>
+              {r.routes.length > 0 && <p className="text-xs text-muted-foreground">Routes: {r.routes.join(', ')}</p>}
+              {r.blocked && <p className="text-xs text-destructive">{r.blocked}</p>}
+            </div>
+            {canWrite && (
+              <div className="flex gap-1 shrink-0">
+                <Button size="sm" disabled={!!busy || !!r.blocked} onClick={() => restore(r)}>
+                  {busy === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />} Restore
+                </Button>
+                <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => forget(r)}>Forget</Button>
+              </div>
+            )}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -437,7 +549,7 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
                       </Button>
                       <Button variant="ghost" size="icon" aria-label="Delete deployment" disabled={busy === d.id || isInFlight(d)}
                         title="Stop, remove & clean up secrets"
-                        onClick={() => { if (confirm(`Remove deployment "${d.project}"? This stops the stack, removes any ingress, and deletes its secrets.`)) act(d.id, () => api.delete(`/api/replicator/deployments/${d.id}`)); }}>
+                        onClick={() => { if (confirm(`Remove deployment "${d.project}"? This stops the stack and removes its routes. Its data volumes stay on the host, and you can put it back from Recently removed.`)) act(d.id, () => api.delete(`/api/replicator/deployments/${d.id}`)); }}>
                         <Trash2 className="h-4 w-4 text-destructive" />
                       </Button>
                       </>

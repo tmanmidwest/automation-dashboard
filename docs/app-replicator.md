@@ -464,6 +464,19 @@ event (`textContains: "update available"`) → a `connector_operation` running t
 `redeploy-stack` on that `project` (each deployment is a managed stack). Nothing auto-redeploys by
 default.
 
+## Restoring a removed deployment
+
+**Remove** stops the stack with `docker compose down` (never `-v`), deletes its routes, its stack folder on the host and its deployment record. Its **named volumes stay on the host**. Deploying the same app again under the **same project name on the same host** reattaches them, so the data comes back as long as the old settings come back too. A Postgres volume, for example, keeps the password it was created with. An app secret like `AUTH_SECRET` must also match, or sessions and anything the app encrypted with it stop working.
+
+**Replicator → Recently removed** lists what can be put back, with **Restore** and **Forget**:
+
+- **Snapshot** (removed after this feature). Remove first saves a `ReplicatorRemovedDeployment` row with the deployment's values, extras, mounts, ports (incl. moved hardcoded ports) and routes. Its secrets are copied in the vault to `removed-deployment:<snapshotId>:<NAME>`. If that save fails, nothing is removed. Restore deploys again with all of it and re-adds Cloudflare tunnel routes. NPM routes are listed for re-adding by hand, because their certificate choice isn't stored. The snapshot and its vault copies are then deleted.
+- **Deploy history** (removed before snapshots existed, last 90 days). The Docker stack's `DockerStackRevision` rows survive a remove and hold the exact `.env` Cerebro wrote. A revision is offered when its stack is no longer managed on that host and no deployment or snapshot uses the project name. It must also match a registered app by git URL or pasted compose. Values, secrets, host ports and extra env come back. Extra env whose name looks secret goes to the vault. Extra mounts, moved hardcoded ports and routes are not in the `.env`, so the restore notes say to re-add them.
+
+Each entry shows whether volumes labelled with its compose project are still on the host (one SSH `docker volume ls` per host). Restore is refused while a deployment or managed stack with that project name exists on the host. **Forget** deletes the snapshot (and its vault copies) or that stack's deploy history. It never touches the host's volumes.
+
+API: `GET /api/replicator/removed`, `POST /api/replicator/removed/:id/restore`, `DELETE /api/replicator/removed/:id`. MCP: `list_removed_replicator_deployments` (replicator:read), `restore_replicator_deployment` (replicator:write). Migration `0063_replicator_removed_deployment`.
+
 ## Data model
 
 ```ts

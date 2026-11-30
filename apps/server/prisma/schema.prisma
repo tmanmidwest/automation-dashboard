@@ -495,6 +495,38 @@ model ReplicatorDeployment {
   @@index([dockerInstanceId])
 }
 
+/// What a removed App Replicator deployment looked like, kept so it can be put
+/// back (Replicator → Recently removed → Restore). Remove never deletes the
+/// stack's named volumes, so restoring under the same project name on the same
+/// host picks its data back up. Secret values move to the vault under
+/// `removed-deployment:<id>:<name>` instead of being deleted. Forget deletes both.
+/// Not a relation to ReplicatorApp on purpose: the app can be unregistered later
+/// and the restore then explains why it can't proceed. See docs/app-replicator.md.
+model ReplicatorRemovedDeployment {
+  id               String   @id @default(cuid())
+  /// The original deployment id (for the audit trail).
+  deploymentId     String
+  appId            String
+  appName          String
+  targetKind       String   @default("docker")
+  dockerInstanceId String
+  name             String
+  project          String
+  values           Json     @default("{}")
+  secretVars       String[] @default([])
+  extraEnv         Json     @default("{}")
+  extraSecretVars  String[] @default([])
+  extraMounts      Json     @default("[]")
+  ports            Json     @default("[]")
+  /// The ingress routes it had (ReplicatorIngress-shaped JSON), re-added on restore where possible.
+  ingress          Json     @default("[]")
+  deployedCommit   String?
+  removedBy        String?
+  removedAt        DateTime @default(now())
+
+  @@index([dockerInstanceId, project])
+}
+
 /// An ingress route (Phase 2) exposing one of a deployment's published ports via
 /// a Cloudflare tunnel public-hostname route or an Nginx Proxy Manager proxy
 /// host. `ref` is the created route/proxy-host id, used to tear it down.
