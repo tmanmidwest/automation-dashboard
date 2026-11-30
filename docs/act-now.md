@@ -153,6 +153,61 @@ the nightly scan. The candidate results are kept in the setting `posture.imageSc
 and a candidate's scan is reused for 3 days. Turning the image scan off on the map also stops
 these checks.
 
+### When no update fixes it
+
+When the check finds nothing newer that helps (*No newer image fixes it*, or *Nothing newer to
+check* with a tag list Cerebro could read), the card says **No update fixes this yet** and gives a
+**Why no update fixes it** box instead of pointing at a tag change:
+
+- **Which tags are the same image.** The check compares what runs with the newest stable version
+  tag, its `major` and `major.minor` tags, and `latest` (at most 4 manifest reads). For example,
+  "ghcr.io/requarks/wiki:latest is the same image as wiki:2.5.312, wiki:2 and wiki:2.5, the newest
+  stable release, so changing to one of those changes nothing."
+- **What's newer but only a pre-release** ("The only newer line is 3.0.0-alpha.524"). A short tag
+  such as `3` whose more specific tags are all pre-releases is never offered as an upgrade.
+- **Who can fix each part:** problems in bundled libraries or the product need a new release from
+  the maintainer; base-system problems the distro has fixed can be patched yourself (below).
+
+The action becomes *wait*, and the card's title in the list says "no update fixes it yet".
+
+### Patch the base image
+
+Offered on a card when base-system packages (Alpine, Debian, Ubuntu, or a Red Hat family base)
+have a fix the distro has published but the image doesn't carry yet. The card shows how many
+problems it should clear (and which known-exploited or critical ones), how many stay, and a
+recipe to copy: compose lines that replace the service's `image:` line.
+
+```yaml
+    image: cerebro-patched/wiki:latest
+    pull_policy: build
+    build:
+      context: .
+      pull: true
+      no_cache: true
+      dockerfile_inline: |
+        FROM ghcr.io/requarks/wiki:latest
+        USER root
+        RUN apk upgrade --no-cache
+        USER node
+        LABEL cerebro.patched-from="ghcr.io/requarks/wiki:latest"
+```
+
+Every deploy of the stack pulls the newest upstream image and upgrades its base packages again
+(`pull: true`, `no_cache: true`). `USER` lines are added only when the image runs as a non-root
+user (from the scan). `dockerfile_inline` needs Docker Compose 2.17 or newer (Portainer 2.19+).
+Nothing is applied for you.
+
+**Tracking the patched build.** A local build has no registry digest, so Cerebro can't scan it.
+The Docker connector reports the `cerebro.patched-from` label, the nightly scan scans that upstream
+tag in its place (stored in `posture.imageScan.patched`), and the card becomes
+**"<image> (patched base)"** (key `image:<repo>:<tag>+patched`) showing what is left: the upstream
+problems minus the base packages with a published fix. Its Update button is off (redeploying the
+stack rebuilds it), and when a newer upstream image clears something the card says to redeploy.
+
+Cerebro's own database uses the same recipe: `docker-compose.yml` builds `db` from
+`docker/db/Dockerfile` (`postgres:16-alpine` plus `apk upgrade`). Deploy with
+`docker compose up -d --build` as usual.
+
 The rules live in `apps/server/src/topology/image-fix.ts` (pure). The cards are built with the
 posture findings and read through `TopologyService.peek()`.
 
@@ -175,6 +230,11 @@ The list's footer counts what was left out, with a link to each page.
   stored in the `ActNowState` table. A snoozed item comes back early if it gets worse: a worse tier
   (say a machine becomes internet-facing), or a known-exploited CVE it didn't have.
   Needs `fabric:manage` for updates, `backup:write` for backups.
+- **Fix cards** snooze in Act Now too (`connectors:action`), and add **Until a new release**: the
+  card stays hidden until the check finds a newer image that clears a known-exploited or critical
+  CVE (a different set of such candidates than when it was snoozed), the usual worse-tier or new
+  known-exploited rules, or 180 days pass. Stored as `untilRelease` and `releaseMark` on
+  `ActNowState`.
 - **Posture items** snooze through Posture's own per-item snooze (`connectors:action`), so both
   pages agree. A finding with every item snoozed or accepted shows under **Snoozed**.
 - **A new stack with no backup** offers **This stack needs no backup…**, the same "no backup on
@@ -201,7 +261,7 @@ restart the posture build may not be ready yet; the list says so and fills in wi
 | --- | --- |
 | `GET /api/act-now` (`?refresh=1`) | The list: `items`, `snoozed`, `sources` (allowed / ok / as of), `hidden` counts, `counts` per tier. |
 | `GET /api/act-now/summary` | Total, counts per tier, overdue count, top three. |
-| `POST /api/act-now/snooze` | `{ key, days, note? }` for an update or backup item. Audited. |
+| `POST /api/act-now/snooze` | `{ key, days, note? }` for an update, backup or fix card; `{ key, untilRelease: true }` for a fix card. Audited. |
 | `DELETE /api/act-now/snooze/:key` | Put it back on the list. Audited. |
 | `GET /api/act-now/image-fix/backups?key=` | Fix card: the stacks the Update button would back up, and whether each has a backup. |
 | `POST /api/act-now/image-fix/apply` | `{ key, backupFirst }`: start an Update run (session only, `connectors:action`, plus `backup:write` to back up). Returns the run. |

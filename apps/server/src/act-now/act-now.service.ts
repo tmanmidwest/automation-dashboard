@@ -23,6 +23,7 @@ import {
   IMAGE_FIX_REPLACES,
   imageFixItems,
   postureItems,
+  releaseMark,
   updateItems,
   type BackupIn,
   type UpdateMachineIn,
@@ -38,6 +39,8 @@ const UNPROTECTED_GRACE_MS = 60 * 60 * 1000;
 /** A stack the hourly sweep hasn't seen for this long is treated as gone. */
 const PRESENT_MS = 3 * 86_400_000;
 const MAX_SNOOZE_DAYS = 90;
+/** "Until a new release" still comes back after this long, so nothing is hidden for good. */
+const RELEASE_SNOOZE_DAYS = 180;
 
 type Perms = { updates: boolean; posture: boolean; backups: boolean };
 type Built = Omit<ActNowList, 'items' | 'snoozed' | 'counts'> & { all: ActNowItem[]; postureSetAside: ActNowItem[]; partial: boolean };
@@ -92,14 +95,18 @@ export class ActNowService {
   }
 
   /** Snooze an update or backup item. Posture items and stacks use their own pages' endpoints. */
-  async snooze(user: SessionUser, key: string, days: number, note?: string): Promise<{ until: string }> {
-    if (!Number.isInteger(days) || days < 1 || days > MAX_SNOOZE_DAYS) throw new BadRequestException(`Snooze for 1 to ${MAX_SNOOZE_DAYS} days.`);
+  async snooze(user: SessionUser, key: string, days: number | undefined, note?: string, untilRelease = false): Promise<{ until: string }> {
+    if (!untilRelease && (!Number.isInteger(days) || days! < 1 || days! > MAX_SNOOZE_DAYS)) throw new BadRequestException(`Snooze for 1 to ${MAX_SNOOZE_DAYS} days.`);
     const item = (await this.list(user, { fresh: true })).items.find((i) => i.key === key);
     if (!item) throw new NotFoundException('That item is no longer on the list.');
     if (item.snooze.kind !== 'act-now') throw new BadRequestException('Snooze this item from its own page.');
+    if (untilRelease && !item.imageFix) throw new BadRequestException('Only image fix cards can wait for a new release.');
     this.requirePerm(user, item.snooze.permission);
-    const until = new Date(Date.now() + days * 86_400_000);
-    const data = { until, note: note?.trim().slice(0, 1000) || null, setBy: user.displayName || user.email, setAt: new Date(), tier: item.tier, kevCves: item.kevCves };
+    const until = new Date(Date.now() + (untilRelease ? RELEASE_SNOOZE_DAYS : days!) * 86_400_000);
+    const data = {
+      until, note: note?.trim().slice(0, 1000) || null, setBy: user.displayName || user.email, setAt: new Date(), tier: item.tier, kevCves: item.kevCves,
+      untilRelease, releaseMark: untilRelease && item.imageFix ? releaseMark(item.imageFix) : null,
+    };
     await this.prisma.actNowState.upsert({ where: { key }, create: { key, ...data }, update: data });
     return { until: until.toISOString() };
   }

@@ -41,6 +41,8 @@ export interface ImageFixContainer {
   exposed: boolean;
   /** Compose project, when it has one. */
   stack?: string;
+  /** Compose service name. */
+  service?: string;
   /** Registry digest the container runs ("repo@sha256:…"). */
   digest: string;
   /** true: a newer image is published for its tag. false: it runs the newest. null: unknown. */
@@ -49,6 +51,12 @@ export interface ImageFixContainer {
   tagMoved: boolean;
   /** Can Act Now's Update button recreate it with a fresh pull. */
   updatable: boolean;
+  /**
+   * Runs a local build of this image with the base packages upgraded (the "Patch the base image"
+   * recipe, label cerebro.patched-from). Its problems are read from the upstream image's scan,
+   * minus the base packages the upgrade fixes.
+   */
+  patched?: boolean;
 }
 
 /** What the card suggests. */
@@ -116,6 +124,36 @@ export interface ImageFixCheck {
   note?: string;
 }
 
+/** What the registry says about the release line (docs/act-now.md#when-no-update-fixes-it). */
+export interface ImageFixRelease {
+  /** Other tags that are the very same image as what runs, e.g. ["2", "2.5", "2.5.312"]. */
+  aliases: string[];
+  /** Newest stable version tag Cerebro found. */
+  newestStable?: string;
+  /** Newest pre-release tag newer than anything stable, e.g. "3.0.0-alpha.524". */
+  prerelease?: string;
+}
+
+/**
+ * "Patch the base image": build a local image FROM the running one with the base system's
+ * packages upgraded. Offered when the distro has published fixes the maintainer hasn't
+ * rebuilt with yet.
+ */
+export interface ImageFixPatchBase {
+  manager: 'apk' | 'apt' | 'dnf';
+  /** Known-exploited and critical CVEs it should clear. */
+  clears: string[];
+  /** How many of the card's serious problems it should clear (base packages with a published fix). */
+  count: number;
+  /** Serious problems it can't touch (app libraries, the product). */
+  remaining: number;
+  /** Image name for the local build, e.g. "cerebro-patched/wiki:2". */
+  localImage: string;
+  dockerfile: string;
+  /** Compose lines that replace the service's "image:" line, building it on every deploy. */
+  compose: string;
+}
+
 export interface ImageFixPlan {
   action: ImageFixAction;
   risk: ImageFixRisk;
@@ -132,6 +170,11 @@ export interface ImageFixPlan {
    * least one known-exploited or critical CVE, adds none, and the risk isn't high.
    */
   oneClick: boolean;
+  /**
+   * Nothing published fixes it (the check found no candidate that helps). Says plainly why and
+   * who can fix what, so the card doesn't send you looking for an update that doesn't exist.
+   */
+  deadEnd?: string;
 }
 
 export interface ImageFix {
@@ -173,6 +216,12 @@ export interface ImageFix {
   check: ImageFixCheck;
   /** The registry's tag page, when Cerebro knows it (Docker Hub, GHCR, Quay). */
   tagsUrl?: string;
+  /** From the last check: other tags for the same image, the newest stable and pre-release tags. */
+  release?: ImageFixRelease;
+  /** Offered when base packages have published fixes and the base has a package manager. */
+  patchBase?: ImageFixPatchBase;
+  /** Every container on this card runs the patched local build. */
+  patched?: boolean;
   scannedAt: string;
 }
 

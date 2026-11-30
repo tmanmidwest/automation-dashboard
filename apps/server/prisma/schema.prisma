@@ -1519,4 +1519,8 @@ model ActNowState {
   tier      Int
   /// Known-exploited CVEs the item had when snoozed. A new one brings it back early.
   kevCves   String[]  @default([])
+  /// Fix cards: snoozed "until a new release". It comes back when a newer image that clears something appears.
+  untilRelease Boolean @default(false)
+  /// What the fix card's check had found when snoozed (act-now.logic.ts releaseMark).
+  releaseMark  String?
 }

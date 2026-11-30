@@ -265,7 +265,7 @@ export function postureItems(findings: PostureFinding[], exposedNodes: Set<strin
 const ACTION_TITLE: Record<ImageFix['plan']['action'], (f: ImageFix) => string> = {
   refresh: (f) => `Update ${f.image} on ${plural(f.containers.filter((c) => c.updatable).length || f.containers.length, 'container')}`,
   'newer-tag': (f) => (f.plan.targetTag ? `Move ${f.image} to ${f.plan.targetTag}` : `${f.image} needs a newer tag or rebuild`),
-  wait: (f) => `${f.image}: no fix published yet`,
+  wait: (f) => (f.patched ? `${f.image}: waiting on a new release` : f.patchBase && f.plan.deadEnd ? `${f.image}: no update fixes it, patch the base` : `${f.image}: no update fixes it yet`),
   investigate: (f) => `Check ${f.image} for a newer image`,
 };
 
@@ -532,6 +532,17 @@ export interface SnoozeState {
   setAt: Date;
   tier: number;
   kevCves: string[];
+  untilRelease?: boolean;
+  releaseMark?: string | null;
+}
+
+/**
+ * What a fix card's check has found that would fix something: the digests of the newer images
+ * that clear at least one known-exploited or critical CVE. An "until a new release" snooze holds
+ * while this stays the same.
+ */
+export function releaseMark(f: Pick<ImageFix, 'check'>): string {
+  return f.check.candidates.filter((c) => !c.error && c.clears.length > 0).map((c) => c.digest ?? c.ref).sort().join(',');
 }
 
 /**
@@ -545,8 +556,9 @@ export function applySnoozes(items: ActNowItem[], states: SnoozeState[], now: Da
   for (const it of items) {
     const s = it.snooze.kind === 'act-now' ? byKey.get(it.key) : undefined;
     const known = new Set(s?.kevCves ?? []);
-    const holds = !!s && s.until > now && it.tier >= s.tier && it.kevCves.every((c) => known.has(c));
-    if (holds) snoozed.push({ ...it, snoozed: { until: s!.until.toISOString(), note: s!.note, by: s!.setBy, at: s!.setAt.toISOString() } });
+    const released = !!s?.untilRelease && (!it.imageFix || releaseMark(it.imageFix) !== (s.releaseMark ?? ''));
+    const holds = !!s && s.until > now && it.tier >= s.tier && it.kevCves.every((c) => known.has(c)) && !released;
+    if (holds) snoozed.push({ ...it, snoozed: { until: s!.until.toISOString(), note: s!.note, by: s!.setBy, at: s!.setAt.toISOString(), ...(s!.untilRelease ? { untilRelease: true } : {}) } });
     else open.push(it);
   }
   return { open, snoozed };
