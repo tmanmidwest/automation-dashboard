@@ -351,6 +351,10 @@ things had no agent-reachable surface. Added, all scope-gated as usual:
   the worst-first worklist across OS updates, posture and backups, in four tiers, with reasons,
   CVEs, EPSS/CVSS, overdue flags and the in-app page to fix each item on. Only the sources the
   caller can read. See `docs/act-now.md`.
+- **Image fix cards** — `get_image_fix` (`connectors:read`, read-only): one vulnerable container
+  image's fix card (containers and hosts running it, CVEs with package / installed / fixed version
+  and where they live, the suggested plan and its risk). Without an image it lists every card.
+  See `docs/act-now.md#fix-cards`.
   Lets an agent answer "what happened recently?" / investigate incidents.
 - **`delete_resource`** (`connectors:action`, destructive + confirm): the one generic connector
   verb MCP lacked. Calls `ConnectorInstanceService.deleteResource` — the same path the UI's
@@ -395,6 +399,7 @@ No DB change, no new deps. Server + web + shared build clean.
 | Tool | Scope | Notes |
 |---|---|---|
 | `list_replicator_apps`, `get_replicator_app`, `list_replicator_deployments`, `check_replicator_update` | `replicator:read` | App Replicator catalog + deployment status + git-update check |
+| `list_removed_replicator_deployments` | `replicator:read` | removed deployments that can be restored: values/secrets that would come back (names only), whether data volumes are still on the host, anything blocking a restore |
 | `list_portainer_stacks` | `replicator:read` | Portainer stacks as App Replicator import candidates (type, host match, import state) |
 | `list_monitor_types` | `monitors:read` | probe manifests, so an agent can build a valid `type` + `config` |
 | `create_monitor`, `update_monitor`, `delete_monitor` | `monitors:write` | full monitor CRUD (`update` is PUT-replace; `delete` destructive) |
@@ -428,6 +433,7 @@ can call these. No UI/scope-picker change was needed.
 | `redeploy_replicator_deployment` | `replicator:write` | `redactKeys: ['secrets']`; `edit:true` merges value/secret/port changes first |
 | `teardown_replicator_deployment` | `replicator:write` | destructive — schedules teardown after a 3-minute hold (stops the stack, removes ingress, deletes vault secrets) |
 | `cancel_replicator_deletion` | `replicator:write` | cancels a pending teardown while its hold is counting down |
+| `restore_replicator_deployment` | `replicator:write` | puts a removed deployment back on the same host under the same project name with its saved values and secrets (reattaches its volumes); runs in the background |
 | `add_replicator_ingress`, `remove_replicator_ingress` | `replicator:write` | Cloudflare tunnel / NPM proxy-host routes (`remove` destructive) |
 | `get_replicator_deployment`, `list_replicator_targets`, `get_replicator_deploy_plan`, `list_replicator_ingress_options` | `replicator:read` | read companions: poll a deployment, discover targets, pick free host ports, list tunnels/certs |
 

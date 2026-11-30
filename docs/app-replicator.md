@@ -456,6 +456,10 @@ from the deployed commit. UX: an amber **"update available"** chip + a highlight
 **Redeploy** (re-runs `deployGit` with `pull`/`forceRebuild`, which clears the flag). A manual
 **Check for updates** button forces a sweep; `GET /deployments/:id/check-update` re-checks one.
 
+**Updating asks first.** The per-deployment Redeploy button opens a Confirm / Cancel dialog naming
+the deployment, app, host (or ECS cluster) and, when an update is pending, the commit change
+(`abc1234 → def5678`), so a stray click can't restart an app.
+
 On the **rising edge** (not-available → available) the sweep records an audit event
 `replicator.update_available` (target `app/project`, `meta` carries `deploymentId`,
 `dockerInstanceId`, `project`, `from`/`to` commits). Because that lands on the timeline bus as a
@@ -591,6 +595,12 @@ the host has been touched during the hold.
 
 - **Preflight before mutate** — port conflict, `compose config -q`, ingress reachability all checked
   before anything is created; failures are reported with the specific cause.
+- **Bind-mount folders must exist** — deploy, redeploy and Edit & redeploy check every bind-mount
+  host path over SSH (`[ -e path ]`, one command per host) *before* Compose stops anything. A
+  missing path (typically a NAS share that didn't mount after a reboot) is refused with a 400 that
+  names the path and says nothing was changed. Without this, Compose stopped the running container
+  first and the new one then failed to create, leaving the app down. If the SSH check itself
+  fails, the deploy goes ahead as before (`mount-preflight.ts`).
 - **Atomic-ish teardown** — remove stack, delete vault keys, delete ingress; partial failures are
   surfaced and retryable, never silently left half-removed.
 - **No stale secrets** — deployment deletion always sweeps `deployment:<id>:*`; App deletion is
