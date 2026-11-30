@@ -54,6 +54,7 @@ const when = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { 
 interface BackupPlan {
   stacks: { instanceId: string; host: string; stack: string; policyId: string | null; target: string | null }[];
   loose: string[];
+  targets: { id: string; name: string }[];
 }
 
 const nvd = (id: string) => (id.startsWith('GHSA-') ? `https://github.com/advisories/${id}` : `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(id)}`);
@@ -293,10 +294,15 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
   const [confirming, setConfirming] = useState(false);
   const [run, setRun] = useState<ImageFixRun | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [targetId, setTargetId] = useState('');
 
   useEffect(() => {
     let live = true;
-    api.get<BackupPlan>(`/api/act-now/image-fix/backups?key=${encodeURIComponent(fix.key)}`).then((p) => { if (live) setPlan(p); }).catch(() => undefined);
+    api.get<BackupPlan>(`/api/act-now/image-fix/backups?key=${encodeURIComponent(fix.key)}`).then((p) => {
+      if (!live) return;
+      setPlan(p);
+      setTargetId((t) => t || p.targets[0]?.id || '');
+    }).catch(() => undefined);
     return () => { live = false; };
   }, [fix.key]);
 
@@ -317,7 +323,7 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
   const start = async () => {
     setErr(null);
     try {
-      setRun(await api.post<ImageFixRun>('/api/act-now/image-fix/apply', { key: fix.key, backupFirst }));
+      setRun(await api.post<ImageFixRun>('/api/act-now/image-fix/apply', { key: fix.key, backupFirst, ...(backupFirst && without.length && targetId ? { targetId } : {}) }));
       setConfirming(false);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Could not start the update.');
@@ -327,6 +333,12 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
   const withBackup = plan?.stacks.filter((s) => s.policyId) ?? [];
   const without = plan?.stacks.filter((s) => !s.policyId) ?? [];
   const n = updatable.length;
+  // With "Back up first" on, the server refuses a run it can't back up completely; say why here.
+  const blocked = !backupFirst || !plan ? null
+    : plan.loose.length ? `${plan.loose.join(', ')} ${plan.loose.length === 1 ? 'isn\'t' : 'aren\'t'} part of a compose stack, so ${plan.loose.length === 1 ? 'it' : 'they'} can't be backed up first. Untick "Back up first" to update without a backup.`
+      : without.length && !plan.targets.length ? 'There is no backup target to save a backup to. Add one on Stack Backups, or untick "Back up first" to update without a backup.'
+        : null;
+  const targetName = plan?.targets.find((t) => t.id === targetId)?.name ?? plan?.targets[0]?.name;
 
   return (
     <section className="flex flex-col gap-2 rounded-md border border-border p-3">
@@ -372,13 +384,24 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
                     : !plan.stacks.length ? 'None of these containers belongs to a compose stack, so there is nothing to back up through Stack Backups.'
                       : [
                         withBackup.length ? `Backs up ${withBackup.map((s) => s.stack).join(', ')}.` : null,
-                        without.length ? `No backup set up for ${without.map((s) => `${s.stack} on ${s.host}`).join(', ')}.` : null,
+                        without.length && targetName
+                          ? `${without.map((s) => `${s.stack} on ${s.host}`).join(', ')} ${without.length === 1 ? 'has' : 'have'} no backup set up, so Cerebro takes a one-off backup to ${targetName} first (containers stop while it copies; it stays on Stack Backups as a manual-only backup).`
+                          : null,
                         'If a backup fails, nothing is updated.',
                       ].filter(Boolean).join(' ')}
                 </span>
               </span>
             </label>
           )}
+          {canBackup && backupFirst && without.length > 0 && (plan?.targets.length ?? 0) > 1 && (
+            <label className="flex flex-wrap items-center gap-2 text-sm pl-6">
+              <span className="text-muted-foreground">Save the one-off backup to</span>
+              <select value={targetId} onChange={(e) => setTargetId(e.target.value)} className="h-8 rounded-md border border-border bg-card px-2 text-sm">
+                {plan!.targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select>
+            </label>
+          )}
+          {blocked && <p className="text-xs text-amber-700 dark:text-amber-300 max-w-prose">{blocked}</p>}
           {fix.dataImage && !backupFirst && <p className="text-xs text-amber-700 dark:text-amber-300">This is a database image. Updating without a backup is not recommended.</p>}
           {confirming ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -386,8 +409,8 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
               <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button>
             </div>
           ) : (
-            <Button size="sm" variant={fix.plan.oneClick ? 'default' : 'outline'} className="self-start" onClick={() => setConfirming(true)}>
-              {backupFirst && withBackup.length ? 'Back up, then update' : 'Update'} {n === 1 ? updatable[0].name : `${n} containers`}
+            <Button size="sm" variant={fix.plan.oneClick ? 'default' : 'outline'} className="self-start" disabled={!!blocked} onClick={() => setConfirming(true)}>
+              {backupFirst && plan?.stacks.length ? 'Back up, then update' : 'Update'} {n === 1 ? updatable[0].name : `${n} containers`}
               {!fix.plan.oneClick && (fix.check.status === 'unchecked' ? ' without checking' : ' anyway')}
             </Button>
           )}

@@ -89,8 +89,13 @@ one, and the risk isn't high. Otherwise it shows as **Update without checking** 
 anyway**, with a line saying why it isn't recommended.
 
 1. **Back up first** (on by default with `backup:write`): runs each affected stack's Stack Backups
-   policy and waits for it. If any backup fails, nothing is updated. Stacks with no backup set up
-   are named and skipped.
+   policy and waits for it. If any backup fails, nothing is updated. A stack with no backup set up
+   gets a one-off backup first: Cerebro creates a manual-only Stack Backups entry for it (no
+   schedule, containers stopped while it copies, `.env` sealed with a passphrase kept in the vault)
+   on the only backup target, or the one picked on the card when there are several, and runs it.
+   It stays listed on Stack Backups, so it can be restored from there. The run is refused up front
+   when it can't be backed up completely: a container outside any compose stack, or no backup target
+   at all. Untick **Back up first** to update without a backup.
 2. Recreates each container with a fresh pull, using the Docker connector's safe recreate: one per
    host at a time, a check that the new container stays up, and a rollback if it doesn't. The
    socket proxy and Cerebro itself are refused.

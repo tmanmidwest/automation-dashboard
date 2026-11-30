@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { ImageFix, ImageFixRun, SessionUser } from '@cerebro/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../logging/audit.service';
@@ -17,7 +17,12 @@ export interface ImageFixBackupPlan {
   stacks: { instanceId: string; host: string; stack: string; policyId: string | null; target: string | null }[];
   /** Containers outside any compose stack (nothing to back up through Stack Backups). */
   loose: string[];
+  /** Where a stack with no backup set up gets its one-off backup before the update. */
+  targets: { id: string; name: string }[];
 }
+
+/** A stack the run backs up first, and the target a one-off backup goes to when it has no backup yet. */
+type BackupStep = ImageFixBackupPlan['stacks'][number] & { oneOffTargetId: string | null };
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -69,7 +74,9 @@ export class ImageFixRunService {
         include: { target: { select: { name: true } } },
       })
       : [];
+    const backupTargets = await this.prisma.stackBackupTarget.findMany({ select: { id: true, name: true }, orderBy: { createdAt: 'asc' } });
     return {
+      targets: backupTargets,
       stacks: [...pairs.values()].map((p) => {
         const pol = policies.find((x) => x.connectorInstanceId === p.instanceId && x.stackName === p.stack);
         return { ...p, policyId: pol?.id ?? null, target: pol?.target.name ?? null };
@@ -103,14 +110,14 @@ export class ImageFixRunService {
     return r;
   }
 
-  async start(user: SessionUser, key: string, backupFirst: boolean): Promise<ImageFixRun> {
+  async start(user: SessionUser, key: string, backupFirst: boolean, targetId?: string): Promise<ImageFixRun> {
     if (!user.permissions.includes('connectors:action')) throw new ForbiddenException('You need the connectors:action permission to update containers.');
     if (backupFirst && !user.permissions.includes('backup:write')) throw new ForbiddenException('You need the backup:write permission to back up first. Untick "Back up first" or ask an admin.');
     if (this.active.has(key)) throw new BadRequestException('An update of this image is already running.');
     const f = await this.fix(user, key);
     const targets = f.containers.filter((c) => c.updatable);
     if (!targets.length) throw new BadRequestException('None of these containers has a newer image to update to.');
-    const plan = backupFirst ? await this.planFor(f) : null;
+    const backups = backupFirst ? this.backupSteps(await this.planFor(f), targetId) : [];
 
     const run: ImageFixRun = {
       id: randomUUID(),
@@ -118,7 +125,10 @@ export class ImageFixRunService {
       image: f.image,
       status: 'running',
       steps: [
-        ...(plan?.stacks.map((s) => ({ label: `Back up ${s.stack} on ${s.host}`, status: 'pending' as const })) ?? []),
+        ...backups.map((s) => ({
+          label: s.policyId ? `Back up ${s.stack} on ${s.host}` : `Back up ${s.stack} on ${s.host} (one-off, to ${s.target})`,
+          status: 'pending' as const,
+        })),
         ...targets.map((c) => ({ label: `Update ${c.name} on ${c.host}`, status: 'pending' as const })),
         { label: 'Rescan the new images', status: 'pending' as const },
       ],
@@ -129,13 +139,74 @@ export class ImageFixRunService {
     this.active.add(key);
     await this.audit.record({
       actorId: user.id, actorEmail: user.email, action: 'act-now.image_fix_started', target: f.image,
-      meta: { runId: run.id, containers: targets.map((c) => `${c.host}/${c.name}`), backupFirst },
+      meta: { runId: run.id, containers: targets.map((c) => `${c.host}/${c.name}`), backupFirst, oneOff: backups.filter((s) => !s.policyId).map((s) => `${s.host}/${s.stack}`) },
     });
-    void this.execute(user, run, f, plan).finally(() => this.active.delete(key));
+    void this.execute(user, run, f, backups).finally(() => this.active.delete(key));
     return run;
   }
 
-  private async execute(user: SessionUser, run: ImageFixRun, f: ImageFix, plan: ImageFixBackupPlan | null): Promise<void> {
+  /**
+   * "Back up first" means every container is backed up before anything changes, so refuse
+   * up front when that can't happen rather than quietly updating without one. A stack with
+   * no backup set up gets a one-off backup (kept on Stack Backups as manual-only) to the
+   * chosen target, or the only one there is.
+   */
+  backupSteps(plan: ImageFixBackupPlan, targetId?: string): BackupStep[] {
+    if (plan.loose.length) {
+      const names = plan.loose.join(', ');
+      throw new BadRequestException(
+        `${names} ${plan.loose.length === 1 ? 'isn\'t' : 'aren\'t'} part of a compose stack, so Cerebro can't back ${plan.loose.length === 1 ? 'it' : 'them'} up first. Untick "Back up first" to update without a backup.`,
+      );
+    }
+    const missing = plan.stacks.filter((s) => !s.policyId);
+    let target: { id: string; name: string } | null = null;
+    if (missing.length) {
+      if (targetId) {
+        target = plan.targets.find((t) => t.id === targetId) ?? null;
+        if (!target) throw new BadRequestException('That backup target no longer exists. Pick another one.');
+      } else if (plan.targets.length === 1) {
+        target = plan.targets[0];
+      } else if (!plan.targets.length) {
+        throw new BadRequestException(
+          `No backup is set up for ${missing.map((s) => s.stack).join(', ')} and there is no backup target to save one to. Add a target on Stack Backups, or untick "Back up first" to update without a backup.`,
+        );
+      } else {
+        throw new BadRequestException(`Pick where to save the one-off backup of ${missing.map((s) => s.stack).join(', ')}.`);
+      }
+    }
+    return plan.stacks.map((s) => (s.policyId
+      ? { ...s, oneOffTargetId: null }
+      : { ...s, target: target!.name, oneOffTargetId: target!.id }));
+  }
+
+  /**
+   * A manual-only stack backup for a stack that had none, so the pre-update backup is a normal
+   * Stack Backups run: listed there, restorable from there. Stops the containers while it
+   * copies (they are about to be recreated anyway) so a database's files are consistent, and
+   * seals the .env with a passphrase Cerebro keeps in the vault.
+   */
+  private async oneOffPolicy(s: BackupStep): Promise<string> {
+    // Someone may have set one up since the run started: use theirs, never overwrite it.
+    const existing = await this.prisma.stackBackupPolicy.findUnique({
+      where: { connectorInstanceId_stackName: { connectorInstanceId: s.instanceId, stackName: s.stack } },
+      select: { id: true },
+    });
+    if (existing) return existing.id;
+    const ssh = await this.backups.hostHasSsh(s.instanceId);
+    const policy = await this.backups.savePolicy({
+      connectorInstanceId: s.instanceId,
+      stackName: s.stack,
+      targetId: s.oneOffTargetId!,
+      frequency: 'off',
+      quiesce: 'stop',
+      transfer: ssh ? 'direct' : 'relay',
+      secretMode: 'embed',
+      sealPassphrase: randomBytes(24).toString('base64url'),
+    });
+    return policy.id;
+  }
+
+  private async execute(user: SessionUser, run: ImageFixRun, f: ImageFix, backups: BackupStep[]): Promise<void> {
     let i = 0;
     const step = (status: ImageFixRun['steps'][number]['status'], message?: string) => {
       run.steps[i] = { ...run.steps[i], status, ...(message ? { message } : {}) };
@@ -148,22 +219,18 @@ export class ImageFixRunService {
     };
 
     // 1. Back up each stack first. A failed backup stops the run before anything changes.
-    for (const s of plan?.stacks ?? []) {
+    for (const s of backups) {
       step('running');
-      if (!s.policyId) {
-        step('skipped', 'No backup is set up for this stack on Stack Backups.');
-        i++;
-        continue;
-      }
       try {
-        const started = await this.backups.startBackup(s.policyId, undefined, 'manual');
+        const policyId = s.policyId ?? await this.oneOffPolicy(s);
+        const started = await this.backups.startBackup(policyId, undefined, 'manual');
         const result = await this.waitForBackup(started.id);
         if (result.status !== 'success') {
           step('error', result.message ?? 'The backup failed.');
           finish('error', `The backup of ${s.stack} failed, so nothing was updated. ${result.message ?? ''}`.trim());
           return;
         }
-        step('done', s.target ? `Saved to ${s.target}` : undefined);
+        step('done', s.target ? `Saved to ${s.target}${s.policyId ? '' : ' (listed on Stack Backups as a manual-only backup)'}` : undefined);
       } catch (err) {
         step('error', msg(err));
         finish('error', `Could not back up ${s.stack}, so nothing was updated: ${msg(err)}`);

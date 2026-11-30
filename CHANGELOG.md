@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- **Act Now Update: "Back up first" now always backs up.** A stack with no backup set up was
+  skipped ("No backup is set up for this stack") and the update went ahead with no backup. It now
+  gets a one-off backup first (a manual-only Stack Backups entry on the only target, or the one
+  picked on the card), and a failed backup still stops the update. A run that can't be backed up
+  completely (a container outside any compose stack, or no backup target) is refused up front.
+- **OS updates: no install without the snapshot that was asked for.** A run set to take a Proxmox
+  snapshot used to install without one when Cerebro couldn't find the guest at install time (for
+  example while the Proxmox connector was unreachable). It now fails with the reason instead.
 
 ## [0.5.0] — 2026-11-30
 ### Added

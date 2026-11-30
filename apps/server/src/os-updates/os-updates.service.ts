@@ -103,6 +103,8 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
   /** Runs whose snapshot / send is in flight in this process. */
   private readonly busyRuns = new Set<string>();
   private guestCache: { at: number; byMac: Map<string, OsUpdateProxmoxGuest> } | null = null;
+  /** Proxmox connectors the last guest lookup couldn't read (their guests are missing from the map). */
+  private guestLookupFailed: string[] = [];
   private alertState: Record<string, string> = {};
   private kevAlertState: Record<string, string> = {};
   /** Per-agent tail of the frame chain: frames from one agent are handled one at a time, in order. */
@@ -343,7 +345,10 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
         include: { agent: { select: { name: true } } },
       }),
       this.scheduleNames(),
-      this.guestsByMac().catch(() => new Map<string, OsUpdateProxmoxGuest>()),
+      this.guestsByMac().catch(() => {
+        this.guestLookupFailed = ['the Proxmox connectors'];
+        return new Map<string, OsUpdateProxmoxGuest>();
+      }),
     ]);
     const lastBy = new Map(lastRuns.map((r) => [r.agentId, r]));
     return agents.map((a) => {
@@ -641,6 +646,17 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       let snapName: string | null = null;
       if (run.kind === 'install' && run.snapshot) {
         if (!m.proxmoxGuest) {
+          // A snapshot was asked for but Cerebro can't find the guest now. Only go ahead
+          // unprotected when it is sure this box isn't a Proxmox guest at all.
+          const why = run.trigger === 'manual'
+            ? 'this machine was matched to a Proxmox guest when the update was requested, but Cerebro can\'t find that guest now'
+            : this.guestLookupFailed.length
+              ? `Cerebro couldn't read ${this.guestLookupFailed.join(', ')} to find out whether this machine is a Proxmox guest`
+              : null;
+          if (why) {
+            await this.finish(run, 'failed', `The Proxmox snapshot couldn't be taken, so nothing was installed: ${why}. Check the Proxmox connector and try again.`, { snapshotNote: why });
+            return;
+          }
           note = 'No snapshot: this machine isn\'t matched to a Proxmox VM or container.';
         } else {
           await this.prisma.agentUpdateRun.update({ where: { id: run.id }, data: { status: 'snapshot', startedAt: new Date() } });
@@ -712,6 +728,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
   private async guestsByMac(): Promise<Map<string, OsUpdateProxmoxGuest>> {
     if (this.guestCache && Date.now() - this.guestCache.at < GUEST_CACHE_MS) return this.guestCache.byMac;
     const byMac = new Map<string, OsUpdateProxmoxGuest>();
+    const failed = new Set<string>();
     const insts = await this.prisma.connectorInstance.findMany({ where: { connectorId: 'proxmox', enabled: true }, select: { id: true, name: true } });
     for (const inst of insts) {
       for (const kind of ['qemu', 'lxc'] as const) {
@@ -723,11 +740,15 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
             if (mac && Number.isFinite(vmid) && !byMac.has(mac)) byMac.set(mac, { instanceId: inst.id, instanceName: inst.name, vmid, kind, name: r.name });
           }
         } catch {
-          /* connector unreachable: those guests just aren't matched */
+          // Connector unreachable: those guests aren't matched. Remembered so a run that
+          // wants a snapshot fails instead of installing without one.
+          failed.add(inst.name);
         }
       }
     }
-    this.guestCache = { at: Date.now(), byMac };
+    this.guestLookupFailed = [...failed];
+    // A partial answer is only kept briefly, so the next look tries Proxmox again.
+    this.guestCache = { at: failed.size ? Date.now() - GUEST_CACHE_MS + 60_000 : Date.now(), byMac };
     return byMac;
   }
 
