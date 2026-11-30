@@ -7,7 +7,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.5.0] — 2026-11-30
 ### Added
+- **App Replicator: restore a removed deployment.** Replicator → **Recently removed** lists
+  deployments that can be put back, with **Restore** and **Forget**. Remove now saves the
+  deployment's values, extras, mounts, ports and routes (and copies its secrets in the vault)
+  before tearing down; if that save fails, nothing is removed. Restore deploys it again on the same
+  host under the same project name, which reattaches its data volumes (Remove never deletes them),
+  and re-adds Cloudflare tunnel routes. Deployments removed before this existed (last 90 days) are
+  rebuilt from the stack's deploy history. Each entry shows whether its volumes are still on the
+  host. MCP tools `list_removed_replicator_deployments` and `restore_replicator_deployment`.
+  Migration `0063_replicator_removed_deployment`. See docs/app-replicator.md#restoring-a-removed-deployment.
+- **Needs attention rows open where the issue is.** Every Dashboard attention and live-activity row
+  now links to the connector, monitor, stack backups, posture, health, Fabric or secrets page that
+  owns it, or, when there is no such page (e.g. a rejected API call), to the event in the Ship's Log.
+  The Ship's Log opens a detail panel (`/timeline?event=<id>`) with the full text, structured fields
+  and what the same source logged a few minutes either side. Rejected sign-ins and API calls now
+  record IP, method, path and user agent.
+- **Pick the screen size for a Fabric Web session.** Opening a Web (Remote Browser) route asks for
+  a size (fit to my window, presets, or custom). The choice is remembered per user and reused on
+  auto-reconnect.
+- **Vault Rotate shows and edits a credential's username.** Rotating a web/ssh/rdp/vnc/git
+  credential shows its stored username (plus RDP domain / git host) prefilled and editable without
+  revealing the password, and SSH can switch between password and private key. A credential left
+  with only a bare password can be repaired in place.
 - **App Replicator: a 3-minute hold before a deployment is deleted.** Confirming Delete now
   schedules the teardown instead of running it. The row shows a live countdown with **Cancel
   deletion** and **Delete now**, and the app card shows a "pending deletion" chip. The hold is
@@ -35,13 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is left.
 - **Until a new release** snooze on fix cards: hidden until a newer image clears something.
   Migration `0060_act_now_until_release`.
-
-### Changed
-- **Cerebro's own database now builds from `docker/db/Dockerfile`**: `postgres:16-alpine` with
-  `apk upgrade`, so Alpine security fixes land without waiting for the Postgres image to be
-  rebuilt. Still Postgres 16 and the same data volume. Redeploy with `docker compose up -d --build`.
-
-### Added
 - **Fix cards now check the newer image before you update.** For every vulnerable image with a
   known-exploited or critical CVE, Cerebro scans the candidates with Trivy and compares each with
   what runs. The candidates are the same tag rebuilt, the newest patch and minor release in the
@@ -55,7 +72,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     risk.
   - New alert **Image fix published** when an image that had no fix gets one.
   - **Check the new image** runs it on demand. See docs/act-now.md#verifying-a-fix.
-### Added
 - **Fix cards for vulnerable container images on Act Now.** Instead of "12 containers run an image
   with an actively exploited vulnerability", Act Now shows one card per image (for example
   `postgres:16-alpine` on 5 containers across 3 hosts). Each card shows:
@@ -73,23 +89,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the image's version/source labels. Older results are rescanned on the next scan run.
   Containers that show only `sha256:` are named from their image digest on Posture. See
   docs/act-now.md#fix-cards.
-### Fixed
-- **A stuck apt no longer blocks OS updates silently.** When another apt or dpkg process holds the
-  package lock, the run's output now names it (PID, command, how long it has run). If it has been
-  running for 30+ minutes the install fails at once and says so, instead of waiting 10 minutes and
-  failing with "apt-get exited with code 100". On timeout the agent now stops apt's whole process
-  tree, so no dpkg is left holding the lock, and failed runs no longer show an "installed" count.
-  Needs agent 0.9.0 (agents update themselves).
-- **OS updates on a Raspberry Pi 5 no longer ask for a restart forever.** The newer-kernel check
-  compared the Pi 5 kernel (`+rpt-rpi-2712`) with the Pi 4 build of the same version (`+rpt-rpi-v8`)
-  that's installed beside it; it now compares only higher versions of the running build.
-- **Updates that "All updates" can't install are now shown as held back**, not as pending. apt holds
-  back upgrades that need packages added or removed; they were counted as pending, so they never
-  went away after an install. They're now counted apart as optional (a machine with only held-back packages shows Up to date), and **Include held-back
-  (full upgrade)** in the Install dialog installs them (`apt-get dist-upgrade`), listing anything it
-  would remove first. Needs agent 0.8.0 (agents update themselves). Migration `0057`.
-
-### Added
 - **Act Now: one list of what to fix today.** A new sidebar page (and a Dashboard tile) gathers
   Patch-now and Critical OS updates, known-exploited and high-severity posture findings, and broken
   or missing backups into one worst-first list in four tiers: exploited & exposed, known exploited,
@@ -181,41 +180,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Backup repository data checks** — each repository reads back part of its stored data monthly (or
   weekly) with `restic check` and alerts (**"Backup repository check failed"**) if anything is damaged.
   "Check data" runs one now.
-
-### Fixed
-- **A machine running both a Waypoint and the Cerebro agent showed twice on Health** (and alerted
-  twice, and was offered twice for OS updates). When both run on the same machine (same hostname and a
-  shared physical MAC), the Waypoint now defers to the agent: it stops sampling, drops off Health,
-  alerts and Updates, and the agent's row shows "Also running: <Waypoint>". A Waypoint on its own
-  reports as before. See `docs/health-monitoring.md`.
-- **Docker Fleet updates leaving containers offline** — Update / Update stack / Update outdated only
-  waited 20 s for the old container to stop. A container slower to stop still held its ports, the new one
-  failed ("port is already allocated"), and the rollback restarted the old one while it was still
-  stopping — so it ended up stopped, and `restart: unless-stopped` never brought it back. Recreate now
-  waits for the container's own stop grace period, checks the new container stays up, and otherwise
-  restores the old one and confirms it's running. It also stops copying the old image's defaults
-  (entrypoint, PATH/version env, workdir…) onto the new image, re-attaches containers that share the
-  updated container's network (VPN setups), runs one update at a time per host, and the Fleet page now
-  reports each update's real result instead of "ok" as soon as the jobs start. Updating the socket proxy or
-  Cerebro itself from Cerebro is refused with a note to do it on the host. Stop/restart actions get
-  a longer timeout for slow-stopping containers.
-- **Scheduled stack backups sharing a repository were skipped** — when two stacks were due in the
-  same minute on the same repository, only the first ran and the rest waited until their next slot
-  (the next day for a daily backup). They now queue and run one after another.
-- **"Addresses match no known machine" finding didn't say why** — each address now lists the
-  firewall rules and DNS records that still name it, and says when it sits outside every UniFi
-  network. Rules whose other side is "any" (which draw no line on the map) are included.
-- **Architecture Map showing deleted firewall rules (and other removed items)** — the map's
-  background rebuild reused each connector's last-fetched list indefinitely, and a Refresh
-  click that landed during a background rebuild got that rebuild's cached result. Background
-  rebuilds now re-read any list older than 5 minutes, and Refresh always reads live.
-- **Certificate log check failing with "Couldn't reach crt.sh"** — crt.sh's JSON endpoint often
-  answers 502 when busy, and 404 for a domain with no certificates. A 404 now means "none", a
-  502 is retried once, and Cert Spotter answers when crt.sh is still down.
-- **Outside-in warnings lingering after a restart** — a certificate-log, NVD or Have I Been Pwned
-  lookup that failed used to wait out its retry delay even across a restart. Now a restart, or
-  the map's Refresh button, tries failed lookups again straight away.
-### Added
 - **Exposure paths** — the Architecture Map's "Exposed to the internet" row now lists every
   way in (WAN port forwards, Cloudflare tunnels) and each path to a machine, hop by hop, with
   the posture findings on each hop. Paths where several kinds of problem stack up get their own
@@ -335,7 +299,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   working SSO identity. Break-glass from the Docker host:
   `docker compose exec app cerebro-admin local-login allow-all`. See
   `docs/local-login-policy.md`.
+
 ### Changed
+- **App Replicator asks before updating a deployment.** The per-deployment Redeploy button opens a
+  Confirm / Cancel dialog naming the deployment, app, host and commit change, so a stray click
+  can't restart an app.
+- **System restore names the SSO redirect URI to update** when the restored server's `APP_URL`
+  differs from the backup's (SSO callback URLs are built from it, and it isn't in the backup).
+  Docs list what a system backup does not include.
+- **Cerebro's own database now builds from `docker/db/Dockerfile`**: `postgres:16-alpine` with
+  `apk upgrade`, so Alpine security fixes land without waiting for the Postgres image to be
+  rebuilt. Still Postgres 16 and the same data volume. Redeploy with `docker compose up -d --build`.
 - **Users, Logs and About moved under Settings** to declutter the sidebar. They now live at
   `/settings/users`, `/settings/logs` and `/settings/about` (Settings page, "Users & system" group);
   the old `/users`, `/logs` and `/about` links redirect. Each keeps its own permission, and Settings is
@@ -362,7 +336,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Repo size updates after a prune or backup** — the Backblaze repo-size tile (cached
   for 6h) is now refreshed as soon as a backup or retention prune finishes, instead of
   showing the pre-prune size until the cache expires.
+
 ### Fixed
+- **App Replicator no longer takes an app down when a bind-mount folder is missing.** A missing
+  host path (e.g. a NAS share that didn't mount after a reboot) only failed at container create,
+  after Compose had already stopped the running container. Deploy, redeploy and Edit & redeploy now
+  check every bind path over SSH first and refuse with a message naming it, changing nothing.
+- **Rotating a Fabric credential no longer breaks it.** Rotate used to replace a typed credential
+  with the bare new password, dropping its username, so the next Remote Browser launch failed with
+  a 500. Rotate now merges the new password (or key / token) into the stored credential, and
+  Fabric explains a malformed credential with a clear 400 naming the vault key.
+- **A finished OS update run no longer shows "Installing"** until the next check. The agent's last
+  two reports arrive milliseconds apart and could be handled out of order; each agent's update
+  messages are now handled in order.
+- **Backup passphrase hint said 8 characters**; the server requires 16. The hint and check now match.
+- **A stuck apt no longer blocks OS updates silently.** When another apt or dpkg process holds the
+  package lock, the run's output now names it (PID, command, how long it has run). If it has been
+  running for 30+ minutes the install fails at once and says so, instead of waiting 10 minutes and
+  failing with "apt-get exited with code 100". On timeout the agent now stops apt's whole process
+  tree, so no dpkg is left holding the lock, and failed runs no longer show an "installed" count.
+  Needs agent 0.9.0 (agents update themselves).
+- **OS updates on a Raspberry Pi 5 no longer ask for a restart forever.** The newer-kernel check
+  compared the Pi 5 kernel (`+rpt-rpi-2712`) with the Pi 4 build of the same version (`+rpt-rpi-v8`)
+  that's installed beside it; it now compares only higher versions of the running build.
+- **Updates that "All updates" can't install are now shown as held back**, not as pending. apt holds
+  back upgrades that need packages added or removed; they were counted as pending, so they never
+  went away after an install. They're now counted apart as optional (a machine with only held-back packages shows Up to date), and **Include held-back
+  (full upgrade)** in the Install dialog installs them (`apt-get dist-upgrade`), listing anything it
+  would remove first. Needs agent 0.8.0 (agents update themselves). Migration `0057`.
+- **A machine running both a Waypoint and the Cerebro agent showed twice on Health** (and alerted
+  twice, and was offered twice for OS updates). When both run on the same machine (same hostname and a
+  shared physical MAC), the Waypoint now defers to the agent: it stops sampling, drops off Health,
+  alerts and Updates, and the agent's row shows "Also running: <Waypoint>". A Waypoint on its own
+  reports as before. See `docs/health-monitoring.md`.
+- **Docker Fleet updates leaving containers offline** — Update / Update stack / Update outdated only
+  waited 20 s for the old container to stop. A container slower to stop still held its ports, the new one
+  failed ("port is already allocated"), and the rollback restarted the old one while it was still
+  stopping — so it ended up stopped, and `restart: unless-stopped` never brought it back. Recreate now
+  waits for the container's own stop grace period, checks the new container stays up, and otherwise
+  restores the old one and confirms it's running. It also stops copying the old image's defaults
+  (entrypoint, PATH/version env, workdir…) onto the new image, re-attaches containers that share the
+  updated container's network (VPN setups), runs one update at a time per host, and the Fleet page now
+  reports each update's real result instead of "ok" as soon as the jobs start. Updating the socket proxy or
+  Cerebro itself from Cerebro is refused with a note to do it on the host. Stop/restart actions get
+  a longer timeout for slow-stopping containers.
+- **Scheduled stack backups sharing a repository were skipped** — when two stacks were due in the
+  same minute on the same repository, only the first ran and the rest waited until their next slot
+  (the next day for a daily backup). They now queue and run one after another.
+- **"Addresses match no known machine" finding didn't say why** — each address now lists the
+  firewall rules and DNS records that still name it, and says when it sits outside every UniFi
+  network. Rules whose other side is "any" (which draw no line on the map) are included.
+- **Architecture Map showing deleted firewall rules (and other removed items)** — the map's
+  background rebuild reused each connector's last-fetched list indefinitely, and a Refresh
+  click that landed during a background rebuild got that rebuild's cached result. Background
+  rebuilds now re-read any list older than 5 minutes, and Refresh always reads live.
+- **Certificate log check failing with "Couldn't reach crt.sh"** — crt.sh's JSON endpoint often
+  answers 502 when busy, and 404 for a domain with no certificates. A 404 now means "none", a
+  502 is retried once, and Cert Spotter answers when crt.sh is still down.
+- **Outside-in warnings lingering after a restart** — a certificate-log, NVD or Have I Been Pwned
+  lookup that failed used to wait out its retry delay even across a restart. Now a restart, or
+  the map's Refresh button, tries failed lookups again straight away.
 - **Device types: Raspberry Pi shown as "Virtual Machine"** — UniFi's fingerprint labels some
   container hosts as VMs; when the MAC belongs to a hardware maker rather than a hypervisor,
   the maker now wins and UniFi's answer is kept as a note.
@@ -376,6 +409,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aged out. Retention now treats the whole repo as one group, and backups record a
   fixed `cerebro` hostname. The first prune after upgrading removes every snapshot
   older than the configured window, including the old Proxmox-side ones.
+
+### Security
+- **Every value in remote SSH commands is shell-escaped.** Docker stack deploys, git-stack sync,
+  image builds, the ECS builder and stack backup/restore now pass every interpolated value through
+  `shellQuote` instead of relying on earlier character checks (CodeQL #24).
 
 ## [0.4.1] — 2026-09-22
 ### Security — Fabric re-review hardening

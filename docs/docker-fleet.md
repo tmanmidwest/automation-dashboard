@@ -50,6 +50,26 @@ instead of visiting each connector separately.
   doesn't push (image-update chips, host CPU/MEM/DISK telemetry).
 - **Permissions**: view = `connectors:read`; every control = `connectors:action` (unchanged).
 
+## Safe updates
+
+**Update**, **Update stack** and **Update outdated** recreate containers through the Docker
+connector's `recreate-container` operation, which is built not to leave anything offline:
+
+- The old container is stopped with its own stop timeout, and Cerebro waits until it has really
+  stopped (and released its ports) before starting the new one.
+- The new container must stay up for ~8 s. Otherwise Cerebro rolls back, starts the old container
+  and confirms it is running; the error includes the new container's last log lines.
+- The new image's own defaults (env, entrypoint/cmd, workdir, labels, healthcheck) are used rather
+  than pinning the old image's.
+- Containers that share the updated container's network namespace (e.g. apps behind a VPN
+  container) are recreated against the new one.
+- Recreates run one at a time per Docker host, and the page reports each update's real result.
+- Recreating the socket proxy Cerebro uses, or Cerebro's own container, is refused with a note to
+  do it on the host.
+
+Act Now's fix cards use the same path for their **Update** button (after backing up each stack).
+Details: [`docs/connectors/docker.md`](connectors/docker.md) → *Container recreate / Update*.
+
 ## Not yet built / future
 
 - Fleet-wide stack bulk ops (e.g. redeploy-all-with-pull) and a select-all.

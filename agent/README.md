@@ -1,12 +1,23 @@
 # Cerebro Fabric agent
 
-A tiny, outbound-only agent for Linux/Windows boxes. It dials **out** to Cerebro
-(no inbound firewall rule needed), enrolls once, and holds a persistent
+A tiny, outbound-only agent for Linux, Windows and macOS. It dials **out** to
+Cerebro (no inbound firewall rule needed), enrolls once, and holds a persistent
 WebSocket open so the machine appears in Cerebro's **Fabric** (`/fabric`) screen.
 
-Phase 1 carries **identity + liveness only** — it announces itself (OS, hostname,
-version, discovered SSH/RDP ports) and heartbeats. RDP/SSH tunnels land in Phase 2.
-See [`docs/fabric-remote-access.md`](../docs/fabric-remote-access.md).
+Over that one connection it carries:
+
+- **Remote access** — SSH, RDP, VNC and Remote Browser sessions brokered by Cerebro,
+  either to the machine itself or, in **Waypoint** mode, to any allowed host on its
+  network. See [`docs/fabric-remote-access.md`](../docs/fabric-remote-access.md) and
+  [`docs/fabric-waypoints.md`](../docs/fabric-waypoints.md).
+- **Machine health** — CPU, memory, disks, network, uptime and hardware inventory for
+  the **Health** page. See [`docs/health-monitoring.md`](../docs/health-monitoring.md).
+- **OS updates** — pending updates from the machine's own package manager, signed
+  installs, restarts, and apt lock **Repair**. See [`docs/os-updates.md`](../docs/os-updates.md).
+- **Signed self-updates** — the agent updates itself to the version Cerebro ships
+  (ed25519, fail-closed). See [`docs/fabric-agent-signing.md`](../docs/fabric-agent-signing.md).
+
+Current version: see `agentVersion` in `main.go`.
 
 This is the one non-TypeScript component in the repo (Go, for a small static
 binary with first-class service integration).
@@ -26,7 +37,7 @@ go build .        # local binary for the current platform
 ./build.sh        # cross-compile all three targets into ./dist
 ```
 
-## Run (manual, for testing Phase 1)
+## Run (manual)
 
 The normal path is the copy-paste installer from the **Add machine** dialog. To
 run by hand against a dev server:
