@@ -1,0 +1,155 @@
+import type {
+  Connector,
+  ConnectorContext,
+  ConnectorManifest,
+  ConnectorResource,
+  ConnectorResourceKind,
+  TestConnectionResult,
+} from '@cerebro/shared';
+import { PortainerApi, type PortainerAuth, stackStatusName, stackTypeName, shortGitRef } from './portainer-api';
+
+const STACK_KIND = 'stack';
+const ENDPOINT_KIND = 'environment';
+
+const KINDS: ConnectorResourceKind[] = [
+  { id: STACK_KIND, label: 'Stacks', deletable: false, actions: [] },
+  { id: ENDPOINT_KIND, label: 'Environments', deletable: false, actions: [] },
+];
+
+const ENDPOINT_TYPES: Record<number, string> = {
+  1: 'Docker', 2: 'Docker agent', 3: 'Azure', 4: 'Edge agent', 5: 'Kubernetes', 6: 'Kubernetes agent', 7: 'Kubernetes edge agent',
+};
+
+function asBool(v: unknown): boolean {
+  return v === true || v === 'true' || v === 1 || v === '1';
+}
+
+/**
+ * Portainer, read-only. It exists so App Replicator can import the stacks still
+ * deployed through Portainer (docs/portainer-import.md): it lists environments
+ * and stacks, and the importer reads each stack's compose + env through it.
+ * It never starts, stops or deletes anything in Portainer.
+ */
+export class PortainerConnector implements Connector {
+  manifest: ConnectorManifest = {
+    id: 'portainer',
+    name: 'Portainer',
+    description:
+      'Read the stacks and environments of a Portainer instance, so App Replicator can import them (compose from the web editor, env values and Git settings). Read-only: Cerebro never changes anything in Portainer.',
+    version: '0.1.0',
+    icon: 'portainer',
+    configFields: [
+      {
+        key: 'baseUrl',
+        label: 'Portainer URL',
+        type: 'url',
+        required: true,
+        placeholder: 'https://portainer.lan:9443',
+        help: 'The address you open Portainer at, including the port (9443 for HTTPS, 9000 for HTTP).',
+      },
+      {
+        key: 'apiToken',
+        label: 'Access token',
+        type: 'password',
+        secret: true,
+        required: true,
+        help: 'In Portainer: click your user name → My account → Access tokens → Add access token. Use an admin user so every stack is visible.',
+      },
+      {
+        key: 'insecureSkipVerify',
+        label: 'Accept self-signed certificate',
+        type: 'boolean',
+        required: false,
+        default: true,
+        help: 'Portainer serves HTTPS on :9443 with a self-signed certificate unless you gave it your own.',
+      },
+    ],
+    resourceKinds: KINDS,
+    operations: [],
+    help: {
+      overview:
+        'Lists your Portainer environments and stacks. Its main job is feeding App Replicator → Import from Portainer, which turns a Portainer stack into an App Replicator app.',
+      setupSteps: [
+        'Sign in to Portainer as an admin.',
+        'Click your user name (top right) → My account → Access tokens → Add access token.',
+        'Name it "cerebro", create it, and copy the token (it is shown once).',
+        'Paste it below with the Portainer URL.',
+      ],
+      requiredPermissions: [
+        'The token acts as its user. An admin user sees every stack; a non-admin only sees the stacks it has access to.',
+        'Cerebro only reads (GET) — it never deploys, stops or deletes in Portainer.',
+      ],
+      referenceLinks: [
+        { label: 'Portainer API access tokens', url: 'https://docs.portainer.io/api/access' },
+      ],
+      notes:
+        'Stack env values come back from Portainer in plain text, so the import review screen sorts secret-looking ones into Cerebro\'s vault. To deploy an imported stack, the host it runs on must also be added to Cerebro as a Docker connector with SSH.',
+    },
+  };
+
+  private authFrom(ctx: ConnectorContext): PortainerAuth {
+    return {
+      baseUrl: String(ctx.config.baseUrl ?? ''),
+      apiToken: String(ctx.config.apiToken ?? ''),
+      insecureSkipVerify: ctx.config.insecureSkipVerify === undefined ? true : asBool(ctx.config.insecureSkipVerify),
+    };
+  }
+
+  api(ctx: ConnectorContext): PortainerApi {
+    return new PortainerApi(this.authFrom(ctx));
+  }
+
+  async testConnection(ctx: ConnectorContext): Promise<TestConnectionResult> {
+    const api = this.api(ctx);
+    try {
+      const status = await api.status();
+      const stacks = await api.stacks();
+      const version = status.Version;
+      return {
+        ok: true,
+        message: `Connected to Portainer${version ? ` ${version}` : ''} — ${stacks.length} stack(s) visible.`,
+        details: { ...(version ? { version } : {}), stacks: String(stacks.length) },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Connection failed.';
+      ctx.log('warn', `Portainer connection test failed: ${message}`);
+      return { ok: false, message };
+    }
+  }
+
+  async listResources(ctx: ConnectorContext, kind: string): Promise<ConnectorResource[]> {
+    const api = this.api(ctx);
+    if (kind === ENDPOINT_KIND) {
+      const eps = await api.endpoints();
+      return eps.map((e) => ({
+        id: String(e.Id),
+        kind,
+        name: e.Name,
+        status: e.Status === 1 ? 'up' : e.Status === 2 ? 'down' : 'unknown',
+        details: { type: ENDPOINT_TYPES[e.Type ?? 0] ?? 'Unknown', url: e.URL ?? null },
+      })).sort((a, b) => a.name.localeCompare(b.name));
+    }
+    if (kind === STACK_KIND) {
+      const [stacks, eps] = await Promise.all([api.stacks(), api.endpoints().catch(() => [])]);
+      const epName = new Map(eps.map((e) => [e.Id, e.Name]));
+      return stacks.map((s) => ({
+        id: String(s.Id),
+        kind,
+        name: s.Name,
+        status: stackStatusName(s.Status) === 'active' ? 'running' : stackStatusName(s.Status) === 'inactive' ? 'stopped' : 'unknown',
+        details: {
+          type: stackTypeName(s.Type),
+          environment: epName.get(s.EndpointId) ?? `#${s.EndpointId}`,
+          source: s.GitConfig?.URL ? `git ${s.GitConfig.URL} @ ${shortGitRef(s.GitConfig.ReferenceName)}` : 'web editor',
+          envVars: s.Env?.length ?? 0,
+        },
+        tags: { type: stackTypeName(s.Type) },
+      })).sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return [];
+  }
+
+  async performAction(): Promise<{ ok: boolean; message: string }> {
+    return { ok: false, message: 'The Portainer connector is read-only.' };
+  }
+}

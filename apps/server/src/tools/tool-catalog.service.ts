@@ -19,6 +19,7 @@ import { TimelineService } from '../timeline/timeline.service';
 import { AutomationsService } from '../automations/automations.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ReplicatorService } from '../app-replicator/replicator.service';
+import { PortainerImportService } from '../app-replicator/portainer-import.service';
 import { DeploymentService } from '../app-replicator/deployment.service';
 import { UpdateCheckService } from '../app-replicator/update-check.service';
 import { IngressService } from '../app-replicator/ingress.service';
@@ -84,6 +85,7 @@ export class ToolCatalogService {
     private readonly osUpdates: OsUpdatesService,
     private readonly actNow: ActNowService,
     private readonly topology: TopologyService,
+    private readonly portainerImport: PortainerImportService,
   ) {}
 
   /** Every tool the given user is permitted to use. */
@@ -708,6 +710,15 @@ export class ToolCatalogService {
         permission: 'replicator:read',
         inputSchema: {},
         run: () => this.replicator.listApps(),
+      });
+
+      read({
+        name: 'list_portainer_stacks',
+        description:
+          'List the stacks in every connected Portainer instance as candidates for App Replicator import: type (compose/swarm/kubernetes), running or stopped, Portainer environment and the Cerebro Docker connector it maps to, Git source, and import state (ready, needs_input, unsupported, imported) with the reason. Read-only.',
+        permission: 'replicator:read',
+        inputSchema: {},
+        run: () => this.portainerImport.list(),
       });
 
       read({
