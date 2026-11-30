@@ -4,6 +4,7 @@ import { ReplicatorService } from './replicator.service';
 import { DeploymentService } from './deployment.service';
 import { IngressService } from './ingress.service';
 import { UpdateCheckService } from './update-check.service';
+import { RemovedDeploymentsService } from './removed-deployments.service';
 import type {
   SessionUser, IntrospectRepoInput, RegisterAppInput, DeployInput, RedeployInput, AddIngressInput,
 } from '@cerebro/shared';
@@ -20,6 +21,7 @@ export class AppReplicatorController {
     private readonly deployments: DeploymentService,
     private readonly ingress: IngressService,
     private readonly updates: UpdateCheckService,
+    private readonly removed: RemovedDeploymentsService,
   ) {}
 
   // ── Catalog ──
@@ -143,6 +145,27 @@ export class AppReplicatorController {
   @SessionOnly()
   remove(@Param('id') id: string, @CurrentUser() user: SessionUser) {
     return this.deployments.remove(id, { actorId: user.id, actorEmail: user.email });
+  }
+
+  // ── Recently removed (restore) ──
+  @Get('removed')
+  @RequirePermissions('replicator:read')
+  listRemoved(@Query('checkVolumes') checkVolumes?: string) {
+    return this.removed.list({ checkVolumes: checkVolumes !== 'false' });
+  }
+
+  @Post('removed/:id/restore')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  restoreRemoved(@Param('id') id: string, @CurrentUser() user: SessionUser) {
+    return this.removed.restore(id, { actorId: user.id, actorEmail: user.email });
+  }
+
+  @Delete('removed/:id')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  forgetRemoved(@Param('id') id: string, @CurrentUser() user: SessionUser) {
+    return this.removed.forget(id, { actorId: user.id, actorEmail: user.email });
   }
 
   // ── Ingress (Phase 2) ──

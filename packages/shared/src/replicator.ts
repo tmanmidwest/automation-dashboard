@@ -638,3 +638,49 @@ export interface ReplicatorTarget {
   /** False when the target can't accept a deploy (Docker: no SSH; ECS: no profile). */
   deployable: boolean;
 }
+
+// ── Recently removed (restore) ────────────────────────────────────
+
+/**
+ * A removed deployment that can be put back. `source` says where Cerebro found it:
+ * - `snapshot`: saved when it was removed (values, secrets, ports, mounts, routes).
+ * - `history`: removed before snapshots existed. Rebuilt from the stack's last
+ *   deploy in Cerebro's deploy history (its `.env`), so values and secrets come
+ *   back but extra volume mounts, moved hardcoded ports and routes don't.
+ */
+export interface RemovedReplicatorDeployment {
+  /** Opaque id for restore/forget: `snap_<id>` or `hist_<revisionId>`. */
+  id: string;
+  source: 'snapshot' | 'history';
+  appId: string;
+  appName: string;
+  /** False when the app has since been unregistered (restore not possible). */
+  appExists: boolean;
+  name: string;
+  project: string;
+  dockerInstanceId: string;
+  dockerInstanceName?: string;
+  /** When it was removed (snapshot) or last deployed (history). */
+  at: string;
+  /** Host ports it published, for a quick look. */
+  hostPorts: number[];
+  /** Variables whose values will be restored (names only). */
+  restoredValues: string[];
+  /** Secrets whose values will be restored (names only). */
+  restoredSecrets: string[];
+  /** Ingress hostnames it had (snapshot only). */
+  routes: string[];
+  /**
+   * Docker volumes on the host still labelled with this project, i.e. its data.
+   * null when the host couldn't be checked.
+   */
+  volumes: string[] | null;
+  /** Why restore would be blocked right now, if it would. */
+  blocked?: string | null;
+}
+
+export interface RestoreRemovedResult {
+  deployment: ReplicatorDeployment;
+  /** Things the operator should know or finish by hand (routes not re-added, …). */
+  notes: string[];
+}

@@ -38,6 +38,11 @@ function secretKey(deploymentId: string, varName: string): string {
   return `deployment:${deploymentId}:${varName}`;
 }
 
+/** The vault key holding one secret of a removed deployment's restore snapshot. */
+export function removedSecretKey(snapshotId: string, varName: string): string {
+  return `removed-deployment:${snapshotId}:${varName}`;
+}
+
 /**
  * Validate the operator's env extras and split them into the non-secret map that
  * lives on the row and the secret values headed for the vault.
@@ -629,6 +634,11 @@ export class DeploymentService {
     const { row, app } = await this.load(id);
     const problems: string[] = [];
 
+    // Keep a snapshot first so the deployment can be restored later (Replicator →
+    // Recently removed). Done before anything is torn down: if it can't be saved,
+    // nothing has been removed yet and the operator can simply try again.
+    const snapshot = await this.snapshotForRestore(row, app, actor);
+
     // Tear down any ingress routes first (CF tunnel routes / NPM proxy hosts),
     // so we don't leave dangling public hostnames pointing at a dead port.
     problems.push(...await this.ingress.removeAllForDeployment(row.id));
@@ -648,16 +658,62 @@ export class DeploymentService {
       problems.push(err instanceof Error ? err.message : 'Could not reach the target to tear down the deployment.');
     }
 
-    // Always clean up the vault secrets and the row, so nothing is left stale.
+    // The secrets now live under the snapshot's keys; drop the deployment's own
+    // copies and the row, so nothing is left stale.
     for (const name of [...row.secretVars, ...(row.extraSecretVars ?? [])]) {
       await this.secrets.remove(secretKey(row.id, name), actor).catch(() => {});
     }
     await this.prisma.replicatorDeployment.delete({ where: { id: row.id } });
-    await this.audit.record({ ...actor, action: 'replicator.remove', target: `${app.name}/${row.project}`, meta: { problems } });
+    await this.audit.record({ ...actor, action: 'replicator.remove', target: `${app.name}/${row.project}`, meta: { problems, snapshotId: snapshot } });
 
+    const keep = ' Its data volumes were left on the host, so you can put it back from Recently removed.';
     return problems.length
-      ? { ok: true, message: `Removed the deployment and its secrets. The host stopped with warnings: ${problems.join('; ')}` }
-      : { ok: true, message: `Removed "${row.project}" and cleaned up its secrets.` };
+      ? { ok: true, message: `Removed the deployment. The host stopped with warnings: ${problems.join('; ')}.${keep}` }
+      : { ok: true, message: `Removed "${row.project}".${keep}` };
+  }
+
+  /**
+   * Save what a deployment looked like (values, ports, mounts, routes, and its
+   * secrets copied into the vault under the snapshot's own keys) so a later
+   * restore can deploy it again exactly. Returns the snapshot id.
+   */
+  private async snapshotForRestore(row: DeploymentRow, app: AppRow, actor: ActorCtx): Promise<string> {
+    const stored = await this.resolveStored(row);
+    const ingress = await this.prisma.replicatorIngress.findMany({ where: { deploymentId: row.id } });
+    const snap = await this.prisma.replicatorRemovedDeployment.create({
+      data: {
+        deploymentId: row.id,
+        appId: app.id,
+        appName: app.name,
+        targetKind: row.targetKind,
+        dockerInstanceId: row.dockerInstanceId,
+        name: row.name,
+        project: row.project,
+        values: (row.values ?? {}) as object,
+        secretVars: Object.keys(stored.secrets),
+        extraEnv: (row.extraEnv ?? {}) as object,
+        extraSecretVars: (row.extraSecretVars ?? []).filter((n) => stored.extras[n] != null),
+        extraMounts: (row.extraMounts ?? []) as object,
+        ports: (row.ports ?? []) as object,
+        ingress: ingress.map((r) => ({ kind: r.kind, instanceId: r.instanceId, service: r.service, hostPort: r.hostPort, hostname: r.hostname, ref: r.ref })),
+        deployedCommit: row.deployedCommit,
+        removedBy: actor.actorEmail ?? actor.actorId ?? null,
+      },
+    });
+    try {
+      for (const [name, value] of Object.entries(stored.secrets)) {
+        await this.secrets.set(removedSecretKey(snap.id, name), value, { label: `Replicator · removed ${row.project} · ${name}` }, actor);
+      }
+      for (const name of row.extraSecretVars ?? []) {
+        const value = stored.extras[name];
+        if (value != null) await this.secrets.set(removedSecretKey(snap.id, name), value, { label: `Replicator · removed ${row.project} · ${name}` }, actor);
+      }
+    } catch (err) {
+      // Don't go on to remove a deployment whose secrets we couldn't keep.
+      await this.prisma.replicatorRemovedDeployment.delete({ where: { id: snap.id } }).catch(() => {});
+      throw new BadRequestException(`Could not save a restorable copy of this deployment, so nothing was removed: ${err instanceof Error ? err.message : 'vault write failed'}.`);
+    }
+    return snap.id;
   }
 
   /**
@@ -749,6 +805,33 @@ export class DeploymentService {
     const app = await this.prisma.replicatorApp.findUnique({ where: { id: row.appId } });
     if (!app) throw new NotFoundException('The deployment’s app no longer exists.');
     return { row, app };
+  }
+
+  /**
+   * Docker volumes on a host grouped by the compose project that created them
+   * (its `com.docker.compose.project` label) — i.e. which stacks' data is still
+   * there. Null when the host can't be reached over SSH.
+   */
+  async volumesByProject(dockerInstanceId: string): Promise<Map<string, string[]> | null> {
+    try {
+      const target = await this.targetFor(dockerInstanceId);
+      const res = await runSsh(target.ssh, `docker volume ls --format '{{.Name}}|{{.Label "com.docker.compose.project"}}'`);
+      if (res.code !== 0) return null;
+      const out = new Map<string, string[]>();
+      for (const line of res.stdout.split('\n')) {
+        const [name, project] = line.trim().split('|');
+        if (!name || !project) continue;
+        out.set(project, [...(out.get(project) ?? []), name]);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Connector instance id → display name. */
+  async instanceNameMap(): Promise<Map<string, string>> {
+    return this.instanceNames();
   }
 
   private async instanceNames(): Promise<Map<string, string>> {

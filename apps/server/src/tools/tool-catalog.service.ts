@@ -22,6 +22,7 @@ import { ReplicatorService } from '../app-replicator/replicator.service';
 import { DeploymentService } from '../app-replicator/deployment.service';
 import { UpdateCheckService } from '../app-replicator/update-check.service';
 import { IngressService } from '../app-replicator/ingress.service';
+import { RemovedDeploymentsService } from '../app-replicator/removed-deployments.service';
 import { StackBackupService } from '../stack-backup/stack-backup.service';
 import { StackBackupSetService } from '../stack-backup/stack-backup-set.service';
 import { StackRestoreService } from '../stack-backup/stack-restore.service';
@@ -78,6 +79,7 @@ export class ToolCatalogService {
     private readonly deployments: DeploymentService,
     private readonly updateCheck: UpdateCheckService,
     private readonly ingress: IngressService,
+    private readonly removedDeployments: RemovedDeploymentsService,
     private readonly stackBackups: StackBackupService,
     private readonly stackRestores: StackRestoreService,
     private readonly stackBackupSets: StackBackupSetService,
@@ -776,6 +778,15 @@ export class ToolCatalogService {
       });
 
       read({
+        name: 'list_removed_replicator_deployments',
+        description:
+          'List App Replicator deployments that were removed and can be put back with restore_replicator_deployment: app, host, project name, when, which values/secrets would come back (names only), whether its data volumes are still on the host, and anything blocking a restore. Includes deployments removed before restore snapshots existed, rebuilt from the stack\'s deploy history.',
+        permission: 'replicator:read',
+        inputSchema: {},
+        run: () => this.removedDeployments.list(),
+      });
+
+      read({
         name: 'list_replicator_ingress_options',
         description:
           'For a Cloudflare or NPM connector instance, list the ingress options a deployment can be fronted with: Cloudflare tunnels and NPM certificates. Use before add_replicator_ingress.',
@@ -829,6 +840,15 @@ export class ToolCatalogService {
             },
             actor,
           ),
+      });
+
+      action({
+        name: 'restore_replicator_deployment',
+        description:
+          'Put a removed App Replicator deployment back (id from list_removed_replicator_deployments): deploys it again on the same host under the same project name with its saved values and secrets, which reattaches its data volumes. Runs in the background; poll get_replicator_deployment.',
+        permission: 'replicator:write',
+        inputSchema: { removedId: z.string().describe('Id from list_removed_replicator_deployments (snap_… or hist_…)') },
+        run: (a) => this.removedDeployments.restore(a.removedId as string, actor),
       });
 
       action({
