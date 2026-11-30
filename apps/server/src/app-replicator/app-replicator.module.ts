@@ -12,6 +12,7 @@ import { EcsDeployTarget } from './ecs-deploy-target';
 import { EcsBuilderService } from './ecs-builder.service';
 import { AppReplicatorController } from './app-replicator.controller';
 import { RemovedDeploymentsService } from './removed-deployments.service';
+import { PortainerImportService } from './portainer-import.service';
 
 /**
  * App Replicator — register a Git-repo app once, deploy it as many isolated
@@ -21,11 +22,11 @@ import { RemovedDeploymentsService } from './removed-deployments.service';
 @Module({
   imports: [ConnectorsModule],
   controllers: [AppReplicatorController],
-  providers: [ReplicatorService, DeploymentService, RepoIntrospectService, PortAllocatorService, IngressService, IngressOps, UpdateCheckService, DockerDeployTarget, EcsDeployTarget, EcsBuilderService, RemovedDeploymentsService],
+  providers: [ReplicatorService, DeploymentService, RepoIntrospectService, PortAllocatorService, IngressService, IngressOps, UpdateCheckService, DockerDeployTarget, EcsDeployTarget, EcsBuilderService, RemovedDeploymentsService, PortainerImportService],
   // Exported so the shared tool catalog (assistant / MCP) can read apps, deployments, update
   // status, and drive deploy / redeploy / teardown / ingress (Computer-only write tools).
   // PortAllocatorService is also used by stack restore's port preflight — one
   // definition of "which host ports are taken", not two.
-  exports: [ReplicatorService, DeploymentService, RemovedDeploymentsService, UpdateCheckService, IngressService, IngressOps, PortAllocatorService],
+  exports: [PortainerImportService, ReplicatorService, DeploymentService, RemovedDeploymentsService, UpdateCheckService, IngressService, IngressOps, PortAllocatorService],
 })
 export class AppReplicatorModule {}

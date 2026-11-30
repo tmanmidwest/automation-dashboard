@@ -65,6 +65,8 @@ export interface ReplicatorApp {
   usesGeneratedCompose: boolean;
   /** Set for an app registered from a pasted compose file; it has no Git repo. */
   compose?: string | null;
+  /** Set when the app was imported from another tool (e.g. a Portainer stack). */
+  importedFrom?: import('./portainer-import').ReplicatorImportSource | null;
   createdAt: string;
   updatedAt: string;
   /** How many deployments reference this app (list view). */

@@ -352,6 +352,12 @@ The pencil on the app card edits the pasted compose, then opens the schema revie
 `master`, like WordPress) no longer triggers a full-history clone: introspection falls back to the
 remote's default branch with a warning, and the register form switches its ref to it.
 
+## Importing from Portainer (2026-11-30)
+
+Stacks still deployed by Portainer can be imported as apps (compose, env and Git settings read
+through a read-only Portainer connector, relative binds resolved to real host paths). See
+[portainer-import.md](portainer-import.md).
+
 ## Repos without a compose file (2026-10-30)
 
 A repo doesn't need its own `docker-compose.yml`. When none is found, `source-detect.ts` generates

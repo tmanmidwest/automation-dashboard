@@ -5,8 +5,10 @@ import { DeploymentService } from './deployment.service';
 import { IngressService } from './ingress.service';
 import { UpdateCheckService } from './update-check.service';
 import { RemovedDeploymentsService } from './removed-deployments.service';
+import { PortainerImportService } from './portainer-import.service';
 import type {
   SessionUser, IntrospectRepoInput, RegisterAppInput, DeployInput, RedeployInput, AddIngressInput,
+  PortainerDraftInput, PortainerRegisterInput,
 } from '@cerebro/shared';
 
 /**
@@ -22,6 +24,7 @@ export class AppReplicatorController {
     private readonly ingress: IngressService,
     private readonly updates: UpdateCheckService,
     private readonly removed: RemovedDeploymentsService,
+    private readonly portainer: PortainerImportService,
   ) {}
 
   // ── Catalog ──
@@ -71,6 +74,31 @@ export class AppReplicatorController {
   async removeApp(@Param('id') id: string) {
     await this.replicator.removeApp(id);
     return { ok: true };
+  }
+
+  // ── Import from Portainer (docs/portainer-import.md) ──
+  @Get('import/portainer/stacks')
+  @RequirePermissions('replicator:read')
+  portainerStacks() {
+    return this.portainer.list();
+  }
+
+  /** Read + map one stack into a draft app for review. Writes nothing. */
+  @Post('import/portainer/:instanceId/stacks/:stackId/draft')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  portainerDraft(@Param('instanceId') instanceId: string, @Param('stackId') stackId: string, @Body() body: PortainerDraftInput) {
+    return this.portainer.draft(instanceId, Number(stackId), body ?? {});
+  }
+
+  @Post('import/portainer/:instanceId/stacks/:stackId/register')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  portainerRegister(
+    @Param('instanceId') instanceId: string, @Param('stackId') stackId: string,
+    @Body() body: PortainerRegisterInput, @CurrentUser() user: SessionUser,
+  ) {
+    return this.portainer.register(instanceId, Number(stackId), body, { actorId: user.id, actorEmail: user.email });
   }
 
   // ── Targets / deploy planning ──
