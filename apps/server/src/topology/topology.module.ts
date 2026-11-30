@@ -10,6 +10,7 @@ import { NewDevicesService } from './new-devices.service';
 import { NewDevicesController } from './new-devices.controller';
 import { OutsideInService } from './outside-in.service';
 import { ImageScanService } from './image-scan.service';
+import { CandidateScanService } from './candidate-scan.service';
 import { VersionCveService } from './version-cve.service';
 import { CtLogService } from './ct-log.service';
 import { HibpService } from './hibp.service';
@@ -20,7 +21,7 @@ import { PostureController } from './posture.controller';
 @Module({
   imports: [ConnectorsModule, NotificationsModule, SettingsModule, FabricModule, VulnIntelModule],
   controllers: [TopologyController, NewDevicesController, PostureController],
-  providers: [TopologyService, NewDevicesService, OutsideInService, ImageScanService, VersionCveService, CtLogService, HibpService, PostureTrackingService],
+  providers: [TopologyService, NewDevicesService, OutsideInService, ImageScanService, CandidateScanService, VersionCveService, CtLogService, HibpService, PostureTrackingService],
   exports: [TopologyService],
 })
 export class TopologyModule {}

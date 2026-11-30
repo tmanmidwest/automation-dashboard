@@ -23,6 +23,12 @@ class SnoozeDto {
   note?: string;
 }
 
+class ImageFixCheckDto {
+  @IsString()
+  @MaxLength(500)
+  key!: string;
+}
+
 class ImageFixApplyDto {
   @IsString()
   @MaxLength(500)
@@ -57,6 +63,22 @@ export class ActNowController {
   @SessionOnly()
   applyImageFix(@Body() dto: ImageFixApplyDto, @CurrentUser() user: SessionUser): Promise<ImageFixRun> {
     return this.imageFixes.start(user, dto.key, dto.backupFirst);
+  }
+
+  /** Fix card "Check the new image": scan the newer images for this card now (runs in the background). */
+  @Post('image-fix/check')
+  @RequirePermissions('connectors:action')
+  async checkImageFix(@Body() dto: ImageFixCheckDto, @CurrentUser() user: SessionUser) {
+    const r = await this.imageFixes.startCheck(user, dto.key);
+    await this.audit.record({ actorId: user.id, actorEmail: user.email, action: 'act-now.image_fix_checked', target: dto.key });
+    return r;
+  }
+
+  /** Card keys whose check is running. */
+  @Get('image-fix/checking')
+  @RequirePermissions('connectors:read')
+  checking(): { keys: string[] } {
+    return { keys: this.imageFixes.checking() };
   }
 
   @Get('image-fix/runs/:id')

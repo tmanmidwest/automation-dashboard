@@ -64,6 +64,58 @@ export type ImageFixAction =
 
 export type ImageFixRisk = 'low' | 'medium' | 'high' | 'unknown';
 
+/** A newer image Cerebro can scan before you take it (docs/act-now.md#verifying-a-fix). */
+export type ImageFixCandidateKind = 'rebuild' | 'patch' | 'minor' | 'major';
+export const IMAGE_FIX_CANDIDATE_LABEL: Record<ImageFixCandidateKind, string> = {
+  rebuild: 'Same tag, rebuilt',
+  patch: 'Newer patch release',
+  minor: 'Newer minor release',
+  major: 'Next major release',
+};
+
+export interface ImageFixCandidate {
+  kind: ImageFixCandidateKind;
+  /** The tag to move to (the same tag for a rebuild). */
+  tag: string;
+  /** "repo:tag" as you'd write it in a compose file. */
+  ref: string;
+  digest?: string;
+  scannedAt?: string;
+  /** Couldn't be scanned (registry or Trivy error). */
+  error?: string;
+  /** Of the card's known-exploited and critical CVEs: gone in this image. */
+  clears: string[];
+  /** Still there. */
+  remains: string[];
+  /** Known-exploited or critical CVEs this image has that the running one doesn't. */
+  adds: string[];
+}
+
+export type ImageFixCheckStatus =
+  /** A candidate clears every known-exploited and critical CVE on the card. */
+  | 'verified'
+  /** The best candidate clears some of them. */
+  | 'partial'
+  /** Candidates were scanned and none clears any. */
+  | 'none'
+  /** Nothing newer was found to scan. */
+  | 'no-candidates'
+  /** Not checked yet. */
+  | 'unchecked';
+
+export interface ImageFixCheck {
+  status: ImageFixCheckStatus;
+  checkedAt?: string;
+  /** A check of this image is running now. */
+  running?: boolean;
+  /** Worst first by kind: rebuild, patch, minor, major. */
+  candidates: ImageFixCandidate[];
+  /** Index into candidates of the one the plan recommends. */
+  best?: number;
+  /** Why there are no candidates, or what failed. */
+  note?: string;
+}
+
 export interface ImageFixPlan {
   action: ImageFixAction;
   risk: ImageFixRisk;
@@ -73,6 +125,13 @@ export interface ImageFixPlan {
   summary: string;
   /** Things to check before or after, in order. */
   checks: string[];
+  /** The tag the plan suggests moving to, when it isn't the running one. */
+  targetTag?: string;
+  /**
+   * Act Now's Update button is the recommended path: the same-tag rebuild was scanned, clears at
+   * least one known-exploited or critical CVE, adds none, and the risk isn't high.
+   */
+  oneClick: boolean;
 }
 
 export interface ImageFix {
@@ -110,6 +169,10 @@ export interface ImageFix {
     product: number;
   };
   plan: ImageFixPlan;
+  /** What scanning the newer images found (Phase 2: verify before you update). */
+  check: ImageFixCheck;
+  /** The registry's tag page, when Cerebro knows it (Docker Hub, GHCR, Quay). */
+  tagsUrl?: string;
   scannedAt: string;
 }
 

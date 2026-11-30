@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, CircleDashed, ExternalLink, Loader2, MinusCircle, XCircle } from 'lucide-react';
 import {
+  IMAGE_FIX_CANDIDATE_LABEL,
   IMAGE_FIX_LAYER_LABEL,
   type ImageFix,
+  type ImageFixCandidate,
+  type ImageFixCheckStatus,
   type ImageFixRisk,
   type ImageFixRun,
   type ImageFixVuln,
@@ -32,6 +35,21 @@ const ACTION_LABEL: Record<ImageFix['plan']['action'], string> = {
   investigate: 'Needs a look',
 };
 const SHOW = 10;
+const CHECK_LABEL: Record<ImageFixCheckStatus, string> = {
+  verified: 'Fix verified',
+  partial: 'Partial fix',
+  none: 'No newer image fixes it',
+  'no-candidates': 'Nothing newer to check',
+  unchecked: 'Newer image not checked yet',
+};
+const CHECK_CLASS: Record<ImageFixCheckStatus, string> = {
+  verified: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  partial: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  none: 'bg-red-500/15 text-red-700 dark:text-red-300',
+  'no-candidates': 'bg-muted text-muted-foreground',
+  unchecked: 'bg-muted text-muted-foreground',
+};
+const when = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '');
 
 interface BackupPlan {
   stacks: { instanceId: string; host: string; stack: string; policyId: string | null; target: string | null }[];
@@ -53,12 +71,13 @@ export function ImageFixPanel({ fix, can, onDone }: { fix: ImageFix; can: (p: Pe
         <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
           <span className="rounded-full bg-muted px-2 py-0.5">{ACTION_LABEL[fix.plan.action]}</span>
           <span className={cn('rounded-full px-2 py-0.5', RISK_CLASS[fix.plan.risk])}>{RISK_LABEL[fix.plan.risk]}</span>
+          <span className={cn('rounded-full px-2 py-0.5', CHECK_CLASS[fix.check.status])}>{CHECK_LABEL[fix.check.status]}</span>
         </div>
         <p className="text-sm leading-relaxed max-w-prose">{fix.plan.summary}</p>
         <p className="text-xs text-muted-foreground max-w-prose">{fix.plan.riskWhy}</p>
       </section>
 
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border text-sm">
+      <dl className="shrink-0 grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border text-sm">
         <Fact label="Problems live in" value={layers.length ? layers.map((l) => `${IMAGE_FIX_LAYER_LABEL[l]} (${fix.counts[l]})`).join(', ') : 'Not known yet'} />
         <Fact label="Found" value={[fix.counts.kev && `${fix.counts.kev} known-exploited`, fix.counts.critical && `${fix.counts.critical} critical`, fix.counts.high && `${fix.counts.high} high`].filter(Boolean).join(', ') || 'None serious'} />
         <Fact label="Base system" value={fix.os ? `${fix.os}${fix.osEnded ? ' (end of life)' : ''}` : 'Unknown'} />
@@ -84,6 +103,8 @@ export function ImageFixPanel({ fix, can, onDone }: { fix: ImageFix; can: (p: Pe
         </section>
       )}
 
+      <CheckSection fix={fix} can={can} onDone={onDone} />
+
       {!!fix.plan.checks.length && (
         <section className="flex flex-col gap-1">
           <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Things to check</h3>
@@ -95,6 +116,88 @@ export function ImageFixPanel({ fix, can, onDone }: { fix: ImageFix; can: (p: Pe
 
       {!!updatable.length && can('connectors:action') && <UpdateBox fix={fix} can={can} onDone={onDone} />}
     </>
+  );
+}
+
+function CheckSection({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) => boolean; onDone: () => void }) {
+  const [checking, setChecking] = useState(!!fix.check.running);
+  const [err, setErr] = useState<string | null>(null);
+  const c = fix.check;
+
+  useEffect(() => {
+    if (!checking) return;
+    let seenRunning = false;
+    const t = setInterval(async () => {
+      try {
+        const { keys } = await api.get<{ keys: string[] }>('/api/act-now/image-fix/checking');
+        if (keys.includes(fix.key)) seenRunning = true;
+        else if (seenRunning || !keys.length) {
+          setChecking(false);
+          onDone();
+        }
+      } catch {
+        /* try again on the next tick */
+      }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [checking, fix.key, onDone]);
+
+  const start = async () => {
+    setErr(null);
+    try {
+      await api.post('/api/act-now/image-fix/check', { key: fix.key });
+      setChecking(true);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Could not start the check.');
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-1.5">
+      <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Newer images</h3>
+      {c.candidates.length ? (
+        <div className="rounded-md border border-border divide-y divide-border">
+          {c.candidates.map((x, i) => <CandidateRow key={`${x.kind}-${x.tag}`} x={x} best={i === c.best} />)}
+        </div>
+      ) : (
+        <p className="text-sm text-muted-foreground max-w-prose">
+          {c.status === 'unchecked'
+            ? 'Not checked yet. Cerebro scans the newer images (the same tag rebuilt, a newer patch or minor release, the next major) before you update, so you know what each would fix.'
+            : c.note ?? 'The registry has nothing newer to check.'}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        {can('connectors:action') && fix.tag && (
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={checking} onClick={start}>
+            {checking ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking…</> : c.status === 'unchecked' ? 'Check the new image' : 'Check again'}
+          </Button>
+        )}
+        {c.checkedAt && <span>Checked {when(c.checkedAt)}</span>}
+        {fix.tagsUrl && <a href={fix.tagsUrl} target="_blank" rel="noreferrer" className="text-accent hover:underline inline-flex items-center gap-1">All tags <ExternalLink className="h-3 w-3" /></a>}
+      </div>
+      {err && <div className="text-sm rounded-md px-3 py-2 border border-destructive/40 bg-destructive/10 text-destructive">{err}</div>}
+    </section>
+  );
+}
+
+function CandidateRow({ x, best }: { x: ImageFixCandidate; best: boolean }) {
+  const n = x.clears.length + x.remains.length;
+  return (
+    <div className={cn('px-3 py-2 min-w-0 text-sm', best && 'bg-emerald-500/5')}>
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <span className="font-mono text-xs break-all">{x.ref}</span>
+        <span className="text-xs text-muted-foreground">{IMAGE_FIX_CANDIDATE_LABEL[x.kind]}</span>
+        {best && <span className="text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300">Recommended</span>}
+      </div>
+      {x.error ? (
+        <div className="text-xs text-muted-foreground break-words">Couldn't scan it: {x.error}</div>
+      ) : (
+        <div className="text-xs break-words">
+          {n === 0 ? 'Scanned.' : x.remains.length === 0 ? <span className="text-emerald-700 dark:text-emerald-300">Clears all {n}</span> : x.clears.length ? <>Clears {x.clears.length} of {n} · still has {x.remains.slice(0, 3).join(', ')}{x.remains.length > 3 ? ` +${x.remains.length - 3}` : ''}</> : <span className="text-muted-foreground">Clears none of them</span>}
+          {!!x.adds.length && <span className="text-amber-700 dark:text-amber-300"> · brings {x.adds.length} new: {x.adds.slice(0, 2).join(', ')}{x.adds.length > 2 ? '…' : ''}</span>}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -171,6 +274,17 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
   return (
     <section className="flex flex-col gap-2 rounded-md border border-border p-3">
       <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Update</h3>
+      {!fix.plan.oneClick && !run && (
+        <p className="text-xs text-amber-700 dark:text-amber-300 max-w-prose">
+          {fix.check.status === 'unchecked'
+            ? 'Cerebro hasn\'t confirmed the newer image fixes anything yet. Check it first, above.'
+            : fix.plan.action === 'newer-tag'
+              ? `The newest ${fix.image} doesn't clear these. The suggested fix is a different tag, which needs a compose change.`
+              : fix.plan.risk === 'high'
+                ? 'High risk: this tag can move to a new major version of a database.'
+                : 'The newer image doesn\'t clear these problems.'}
+        </p>
+      )}
       {run ? (
         <div className="flex flex-col gap-1.5 text-sm">
           {run.steps.map((s, i) => (
@@ -215,8 +329,9 @@ function UpdateBox({ fix, can, onDone }: { fix: ImageFix; can: (p: Permission) =
               <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button>
             </div>
           ) : (
-            <Button size="sm" className="self-start" onClick={() => setConfirming(true)}>
+            <Button size="sm" variant={fix.plan.oneClick ? 'default' : 'outline'} className="self-start" onClick={() => setConfirming(true)}>
               {backupFirst && withBackup.length ? 'Back up, then update' : 'Update'} {n === 1 ? updatable[0].name : `${n} containers`}
+              {!fix.plan.oneClick && (fix.check.status === 'unchecked' ? ' without checking' : ' anyway')}
             </Button>
           )}
         </>

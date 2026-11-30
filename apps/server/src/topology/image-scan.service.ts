@@ -82,6 +82,43 @@ export class ImageScanService {
   private running: Promise<void> | null = null;
   private progress: { done: number; total: number } | null = null;
   private trivyMissing = false;
+  /** One Trivy at a time: the nightly scan and fix-card checks share the cache and its database lock. */
+  private lock: Promise<unknown> = Promise.resolve();
+  /** When the vulnerability database was last downloaded (this process). */
+  private dbAt = 0;
+
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lock.then(fn, fn);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Download the vulnerability database unless this process did within the last 12 hours. */
+  private async ensureDb(cacheDir: string): Promise<void> {
+    if (Date.now() - this.dbAt < 12 * 3600_000) return;
+    await this.exclusive(() => this.trivy(['image', '--download-db-only', '--cache-dir', cacheDir, '--quiet'], cacheDir));
+    this.dbAt = Date.now();
+  }
+
+  /**
+   * Scan one image straight from its registry ("repo@sha256:…" or "repo:tag") without keeping it
+   * in the nightly results: fix cards use it to scan a newer image before you take it.
+   */
+  async scanRemote(ref: string): Promise<ImageScanResult> {
+    const cacheDir = this.cacheDir();
+    try {
+      await this.ensureDb(cacheDir);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.trivyMissing = /ENOENT/.test(msg);
+      throw new Error(this.trivyMissing ? 'Trivy is not installed in this Cerebro image' : `vulnerability database download failed: ${msg}`);
+    }
+    const out = await this.exclusive(() => this.trivy(
+      ['image', '--image-src', 'remote', '--scanners', 'vuln', '--format', 'json', '--quiet', '--skip-db-update', '--cache-dir', cacheDir, '--timeout', '4m', ref],
+      cacheDir,
+    ));
+    return parseTrivy(ref, out, this.kev.peek());
+  }
 
   async enabled(): Promise<boolean> {
     return (await this.settings.get<boolean>(IMAGE_SCAN_ENABLED_KEY, true)) !== false;
@@ -158,7 +195,8 @@ export class ImageScanService {
     if (todo.length) {
       try {
         // One database download per run; each image scan then skips it.
-        await this.trivy(['image', '--download-db-only', '--cache-dir', cacheDir, '--quiet'], cacheDir);
+        await this.exclusive(() => this.trivy(['image', '--download-db-only', '--cache-dir', cacheDir, '--quiet'], cacheDir));
+        this.dbAt = Date.now();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.trivyMissing = /ENOENT/.test(msg);
@@ -169,10 +207,10 @@ export class ImageScanService {
 
     for (const ref of todo) {
       try {
-        const out = await this.trivy(
+        const out = await this.exclusive(() => this.trivy(
           ['image', '--image-src', 'remote', '--scanners', 'vuln', '--format', 'json', '--quiet', '--skip-db-update', '--cache-dir', cacheDir, '--timeout', '4m', ref],
           cacheDir,
-        );
+        ));
         // Known-exploited CVEs keep their package detail whatever their severity. Only the list
         // already loaded for Posture is used (no lookup of its own, so the outside-in switch holds).
         results[ref] = parseTrivy(ref, out, this.kev.peek());

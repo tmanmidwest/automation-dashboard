@@ -264,7 +264,7 @@ export function postureItems(findings: PostureFinding[], exposedNodes: Set<strin
 
 const ACTION_TITLE: Record<ImageFix['plan']['action'], (f: ImageFix) => string> = {
   refresh: (f) => `Update ${f.image} on ${plural(f.containers.filter((c) => c.updatable).length || f.containers.length, 'container')}`,
-  'newer-tag': (f) => `${f.image} needs a newer tag or rebuild`,
+  'newer-tag': (f) => (f.plan.targetTag ? `Move ${f.image} to ${f.plan.targetTag}` : `${f.image} needs a newer tag or rebuild`),
   wait: (f) => `${f.image}: no fix published yet`,
   investigate: (f) => `Check ${f.image} for a newer image`,
 };
@@ -292,7 +292,8 @@ export function imageFixItems(fixes: ImageFix[], since: Map<string, string>, now
       f.counts.critical ? `${f.counts.critical} critical` : null,
       f.exposed ? 'internet-facing' : null,
       layers.length ? `in ${layers.join(' + ')}` : null,
-      f.plan.action === 'refresh' ? 'newer image published' : f.plan.action === 'wait' ? 'no fix yet' : null,
+      f.check.status === 'verified' ? 'fix verified' : f.check.status === 'partial' ? 'partial fix' : f.check.status === 'none' ? 'no newer image fixes it yet' : null,
+      f.check.status === 'unchecked' || f.check.status === 'no-candidates' ? (f.plan.action === 'refresh' ? 'newer image published' : f.plan.action === 'wait' ? 'no fix yet' : null) : null,
     ].filter(Boolean).join(' · ');
     const first = since.get(f.key) ?? null;
     items.push(finish({
