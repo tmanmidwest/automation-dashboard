@@ -3,7 +3,9 @@ import type {
   ImageFix,
   ImageFixContainer,
   ImageFixLayer,
+  ImageFixPatchBase,
   ImageFixPlan,
+  ImageFixRelease,
   ImageFixVuln,
   TopologyGraph,
 } from '@cerebro/shared';
@@ -11,7 +13,7 @@ import type { BuildInput } from './topology.builder';
 import type { ImageScanResult, ImageVuln } from './image-scan.service';
 import type { KevEntry } from '../vuln-intel/kev.service';
 import { IMAGE_FIX_CANDIDATE_LABEL, type ImageFixCheck } from '@cerebro/shared';
-import { judge, tagsUrl, type CandidateStore } from './fix-candidates';
+import { judge, tagsUrl, type CandidateStore, type StoredCheck } from './fix-candidates';
 
 /**
  * Fix cards (docs/act-now.md#fix-cards): one per container image with serious CVEs,
@@ -97,26 +99,30 @@ export interface ImageFixInput {
   candidates?: CandidateStore | null;
   /** Card keys with a check running now. */
   checking?: Set<string>;
+  /** Patched local builds: "repo:tag" they were built from → the upstream digest scanned for them. */
+  patchedRefs?: Record<string, string>;
 }
 
-export function buildImageFixes({ input, graph, scans, kev, candidates, checking }: ImageFixInput): ImageFix[] {
+export function buildImageFixes({ input, graph, scans, kev, candidates, checking, patchedRefs }: ImageFixInput): ImageFix[] {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   // Same reach rule as the image CVE findings in posture.ts: a port forward or tunnel name lands on it.
   const fromInternet = new Set(graph.edges.filter((e) => e.source === 'internet' && (e.type === 'forwards' || e.type === 'resolves')).map((e) => e.target));
   for (const e of graph.edges) if (e.type === 'forwards' && fromInternet.has(e.source) && byId.get(e.source)?.type === 'dns_name') fromInternet.add(e.target);
   const isKev = (id: string) => !!kev?.has(id.toUpperCase());
 
-  type Group = { repo: string; tag: string | null; pinned: boolean; containers: ImageFixContainer[]; scans: Map<string, ImageScanResult> };
+  type Group = { repo: string; tag: string | null; pinned: boolean; patched: boolean; containers: ImageFixContainer[]; scans: Map<string, ImageScanResult> };
   const groups = new Map<string, Group>();
   for (const d of input.docker)
     for (const c of d.containers) {
       if (c.status !== 'running' && c.details?.state !== 'running') continue;
-      const digest = str(c.details?.repo_digest);
+      // A patched local build has no registry digest: it is read from the upstream image's scan.
+      const patchedFrom = str(c.details?.repo_digest) ? null : str(c.details?.patched_from);
+      const digest = patchedFrom ? (patchedRefs?.[patchedFrom] ?? null) : str(c.details?.repo_digest);
       const scan = digest ? scans[digest] : undefined;
       if (!digest || !scan || scan.error) continue;
-      const p = parseRunning(str(c.details?.image) ?? '', digest);
-      const key = `image:${p.repo}:${p.tag ?? (p.pinned ? 'pinned' : 'untagged')}`;
-      const g: Group = groups.get(key) ?? { repo: p.repo, tag: p.tag, pinned: p.pinned, containers: [], scans: new Map() };
+      const p = parseRunning(patchedFrom ?? str(c.details?.image) ?? '', digest);
+      const key = `image:${p.repo}:${p.tag ?? (p.pinned ? 'pinned' : 'untagged')}${patchedFrom ? '+patched' : ''}`;
+      const g: Group = groups.get(key) ?? { repo: p.repo, tag: p.tag, pinned: p.pinned, patched: !!patchedFrom, containers: [], scans: new Map() };
       const nodeId = `ctr:${d.inst.id}:${c.id.slice(0, 12)}`;
       const update = updateState(c);
       g.containers.push({
@@ -127,10 +133,13 @@ export function buildImageFixes({ input, graph, scans, kev, candidates, checking
         ...(byId.has(nodeId) ? { nodeId } : {}),
         exposed: fromInternet.has(nodeId),
         ...(str(c.details?.stack) ? { stack: str(c.details?.stack)! } : {}),
+        ...(str(c.details?.service) ? { service: str(c.details?.service)! } : {}),
         digest,
-        updateAvailable: update,
-        tagMoved: p.tagMoved,
-        updatable: !p.pinned && (update === true || p.tagMoved),
+        updateAvailable: patchedFrom ? null : update,
+        tagMoved: patchedFrom ? false : p.tagMoved,
+        // A local build can't be pulled: redeploying its stack rebuilds it.
+        updatable: !patchedFrom && !p.pinned && (update === true || p.tagMoved),
+        ...(patchedFrom ? { patched: true } : {}),
       });
       g.scans.set(digest, scan);
       groups.set(key, g);
@@ -144,10 +153,15 @@ export function buildImageFixes({ input, graph, scans, kev, candidates, checking
     const os = osLabel(first.os);
     const vulns = new Map<string, ImageFixVuln>();
     const kevIds = new Set<string>();
+    // The patched build upgrades the base packages, so base CVEs the distro has fixed are gone.
+    const patchedAway = (v: ImageVuln) => g.patched && !!v.fixed && (v.status ?? 'fixed') === 'fixed' && layerOf(v, product, os).layer === 'base';
     for (const s of scanList) {
-      for (const id of s.ids) if (isKev(id)) kevIds.add(id.toUpperCase());
+      const kept = new Set(s.vulns.filter((v) => !patchedAway(v)).map((v) => v.id.toUpperCase()));
+      const gone = new Set(s.vulns.filter(patchedAway).map((v) => v.id.toUpperCase()));
+      for (const id of s.ids) if (isKev(id) && (kept.has(id.toUpperCase()) || !gone.has(id.toUpperCase()))) kevIds.add(id.toUpperCase());
       for (const v of s.vulns) {
         const k = isKev(v.id);
+        if (patchedAway(v)) continue;
         if (!k && v.severity !== 'CRITICAL' && v.severity !== 'HIGH') continue;
         const vk = `${v.id}|${v.pkg}`;
         if (vulns.has(vk)) continue;
@@ -178,11 +192,13 @@ export function buildImageFixes({ input, graph, scans, kev, candidates, checking
     };
     const running = [...g.scans.keys()].sort();
     const currentIds = new Set(scanList.flatMap((s) => s.ids.map((x) => x.toUpperCase())));
-    const check = judge({ stored: candidates?.byKey[key], scans: candidates?.scans ?? {}, running, vulns: list, kevWithoutDetail, currentIds, isKev, running_now: checking?.has(key) });
+    const stored = candidates?.byKey[key];
+    const check = judge({ stored, scans: candidates?.scans ?? {}, running, vulns: list, kevWithoutDetail, currentIds, isKev, running_now: checking?.has(key) });
     const tu = tagsUrl(g.repo);
+    const release = releaseOf(stored, running);
     const fix: Omit<ImageFix, 'plan'> = {
       key,
-      image: g.tag ? `${g.repo}:${g.tag}` : g.repo,
+      image: `${g.tag ? `${g.repo}:${g.tag}` : g.repo}${g.patched ? ' (patched base)' : ''}`,
       repo: g.repo,
       tag: g.tag,
       ...(os ? { os } : {}),
@@ -198,11 +214,75 @@ export function buildImageFixes({ input, graph, scans, kev, candidates, checking
       counts,
       check,
       ...(tu ? { tagsUrl: tu } : {}),
+      ...(release ? { release } : {}),
+      ...(g.patched ? { patched: true } : {}),
       scannedAt: scanList.map((s) => s.scannedAt).sort()[0],
     };
+    const pb = g.patched ? undefined : patchBaseFor(fix, first.os?.family, first.user);
+    if (pb) fix.patchBase = pb;
     out.push({ ...fix, plan: planFor(fix, g.pinned) });
   }
   return out.sort((a, b) => b.counts.kev - a.counts.kev || Number(b.exposed) - Number(a.exposed) || b.counts.critical - a.counts.critical || a.image.localeCompare(b.image));
+}
+
+/** The last check's release facts, while the containers still run what was checked. */
+function releaseOf(stored: StoredCheck | undefined, running: string[]): ImageFixRelease | undefined {
+  if (!stored || stored.running.length !== running.length || !stored.running.every((d) => running.includes(d))) return undefined;
+  if (!stored.aliases?.length && !stored.newestStable && !stored.prerelease) return undefined;
+  return {
+    aliases: stored.aliases ?? [],
+    ...(stored.newestStable ? { newestStable: stored.newestStable } : {}),
+    ...(stored.prerelease ? { prerelease: stored.prerelease } : {}),
+  };
+}
+
+const APK = ['alpine', 'wolfi', 'chainguard'];
+const APT = ['debian', 'ubuntu'];
+const DNF = ['redhat', 'centos', 'rocky', 'alma', 'almalinux', 'amazon', 'oracle', 'fedora', 'photon'];
+const UPGRADE: Record<ImageFixPatchBase['manager'], string> = {
+  apk: 'apk upgrade --no-cache',
+  apt: 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && rm -rf /var/lib/apt/lists/*',
+  dnf: '(dnf -y upgrade --refresh || microdnf -y upgrade || yum -y update) && (dnf clean all || microdnf clean all || yum clean all)',
+};
+
+/**
+ * "Patch the base image" (docs/act-now.md#patch-the-base-image): offered when base packages have
+ * a fix the distro has published but the image doesn't carry yet. The recipe builds FROM the same
+ * tag, upgrades the base packages and labels the build so Cerebro keeps tracking it. Nothing is
+ * applied for you: the compose block goes in the stack's compose file.
+ */
+export function patchBaseFor(f: Omit<ImageFix, 'plan'>, family: string | undefined, user: string | undefined): ImageFixPatchBase | undefined {
+  if (!f.tag || !family) return undefined;
+  const fam = family.toLowerCase();
+  const manager = APK.includes(fam) ? 'apk' : APT.includes(fam) ? 'apt' : DNF.includes(fam) ? 'dnf' : null;
+  if (!manager) return undefined;
+  const fixedBase = f.vulns.filter((v) => v.layer === 'base' && v.fixed && (v.status ?? 'fixed') === 'fixed');
+  if (!fixedBase.length) return undefined;
+  const fixedIds = new Set(fixedBase.map((v) => v.id));
+  const clears = [...new Set(fixedBase.filter((v) => v.kev || v.severity === 'CRITICAL').map((v) => v.id))].sort();
+  const remaining = new Set(f.vulns.filter((v) => !fixedIds.has(v.id)).map((v) => v.id)).size;
+  const from = `${f.repo}:${f.tag}`;
+  const localImage = `cerebro-patched/${productName(f.repo)}:${f.tag}`;
+  const asUser = user && user !== 'root' && user !== '0' && !user.startsWith('0:') ? user : null;
+  const lines = [
+    `FROM ${from}`,
+    ...(asUser ? ['USER root'] : []),
+    `RUN ${UPGRADE[manager]}`,
+    ...(asUser ? [`USER ${asUser}`] : []),
+    `LABEL cerebro.patched-from="${from}"`,
+  ];
+  // The lines that replace the service's "image:" line (its ports, volumes and environment stay).
+  const compose = [
+    `    image: ${localImage}`,
+    '    pull_policy: build',
+    '    build:',
+    '      context: .',
+    '      pull: true',
+    '      no_cache: true',
+    '      dockerfile_inline: |',
+    ...lines.map((l) => `        ${l}`),
+  ].join('\n');
+  return { manager, clears, count: fixedIds.size, remaining, localImage, dockerfile: lines.join('\n'), compose };
 }
 
 function updateState(c: ConnectorResource): boolean | null {
@@ -216,7 +296,60 @@ function updateState(c: ConnectorResource): boolean | null {
 
 /** The suggested fix, its risk and what to check, refined by what scanning newer images found. */
 export function planFor(f: Omit<ImageFix, 'plan'>, pinned = false): ImageFixPlan {
-  return applyCheck(basePlan(f, pinned), f, f.check);
+  return applyCheck(f.patched ? patchedPlan(f) : basePlan(f, pinned), f, f.check);
+}
+
+/** A card for containers that already run the patched build: what's left is the app's to fix. */
+function patchedPlan(f: Omit<ImageFix, 'plan'>): BasePlan {
+  const product = cap(productName(f.repo));
+  const from = f.image.replace(/ \(patched base\)$/, '');
+  const checks = [
+    `It runs your local build of ${from} with the base packages upgraded. Each redeploy of the stack pulls the newest ${from} and upgrades again, so redeploy it now and then to pick up new base fixes.`,
+    `Cerebro reads its problems from the scan of ${from}, minus the base packages that have a published fix. It can't scan the local build itself.`,
+  ];
+  if (f.exposed) checks.push('It is reachable from the internet. Until it is fixed, limit who can reach it (an access list in Nginx Proxy Manager, or a firewall rule).');
+  const n = new Set(f.vulns.map((v) => v.id)).size;
+  return {
+    action: 'wait',
+    risk: 'low',
+    riskWhy: 'Nothing to apply: what is left needs a new release.',
+    summary: `The base system is patched. ${n ? `${plural(n, 'problem is', 'problems are')} left in ${product}'s own code and libraries, and only a new ${product} release fixes ${n === 1 ? 'it' : 'those'}.` : 'Nothing serious is left.'}`,
+    checks,
+  };
+}
+
+const list = (xs: string[]) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+
+/**
+ * When nothing published fixes it, say so plainly and why (docs/act-now.md#when-no-update-fixes-it):
+ * which tags are the same image, what's newer but only a pre-release, and who can fix each part.
+ */
+export function deadEndText(f: Omit<ImageFix, 'plan'>, c: ImageFixCheck): string {
+  const product = cap(productName(f.repo));
+  const from = f.image.replace(/ \(patched base\)$/, '');
+  const parts: string[] = [];
+  const r = f.release;
+  const scanned = c.candidates.filter((x) => !x.error);
+  if (r?.aliases.length) {
+    const newest = r.newestStable && r.aliases.includes(r.newestStable);
+    parts.push(`${from} is the same image as ${list(r.aliases.map((t) => `${f.repo.split('/').pop()}:${t}`))}${newest ? ', the newest stable release' : ''}, so changing to ${r.aliases.length === 1 ? 'it' : 'one of those'} changes nothing.`);
+  } else if (r?.newestStable && !scanned.length) {
+    parts.push(`The newest stable release is ${r.newestStable}.`);
+  }
+  if (scanned.length) parts.push(`Cerebro scanned ${scanned.length === 1 ? `the newer image (${scanned[0].ref})` : `${scanned.length} newer images (${list(scanned.map((x) => x.tag))})`} and ${scanned.length === 1 ? 'it doesn\'t clear' : 'none of them clears'} the serious ones.`);
+  if (r?.prerelease) parts.push(`The only newer line is ${r.prerelease}, a pre-release.`);
+  const ids = (xs: ImageFixVuln[]) => new Set(xs.map((v) => v.id)).size;
+  const app = f.vulns.filter((v) => v.layer === 'app');
+  const prod = f.vulns.filter((v) => v.layer === 'product');
+  const baseFixed = f.vulns.filter((v) => v.layer === 'base' && v.fixed && (v.status ?? 'fixed') === 'fixed');
+  const baseOpen = f.vulns.filter((v) => v.layer === 'base' && !baseFixed.includes(v));
+  if (app.length) parts.push(`${plural(ids(app), 'problem is', 'problems are')} in ${list([...new Set(app.map((v) => v.layerName))])} bundled into ${product}: only a new ${product} release fixes ${ids(app) === 1 ? 'it' : 'those'}.`);
+  if (prod.length) parts.push(`${plural(ids(prod), 'is', 'are')} in ${product} itself.`);
+  if (baseFixed.length) parts.push(f.patchBase
+    ? `${plural(ids(baseFixed), 'is', 'are')} in the base system (${f.os ?? 'its OS'}), which already has published fixes the maintainer hasn't rebuilt with. You can patch ${ids(baseFixed) === 1 ? 'that' : 'those'} yourself: see "Patch the base image".`
+    : `${plural(ids(baseFixed), 'is', 'are')} in the base system (${f.os ?? 'its OS'}) and fixed by the distro, waiting for the maintainer to rebuild.`);
+  if (baseOpen.length) parts.push(`${plural(ids(baseOpen), 'is', 'are')} in the base system with no fix published yet.`);
+  return parts.join(' ');
 }
 
 type BasePlan = Omit<ImageFixPlan, 'oneClick' | 'targetTag'>;
@@ -359,20 +492,43 @@ export function applyCheck(p: BasePlan, f: Omit<ImageFix, 'plan'>, c: ImageFixCh
     if (p.action === 'refresh') checks.unshift(c?.running ? 'Cerebro is scanning the newer image now.' : `Cerebro hasn't scanned the newer image yet. Press "Check the new image", or it runs with tonight's scan.${c?.note ? ` Last try: ${c.note}` : ''}`);
     return { ...p, checks, oneClick: false };
   }
+  const deadEnd = (c.status === 'none' || (c.status === 'no-candidates' && !c.note?.startsWith('Cerebro couldn'))) && !f.patched ? deadEndText(f, c) : undefined;
+  const deadChecks = () => {
+    const out = checks.filter((x) => !/^(\d+ problems? (is|are) in libraries bundled|Pin a version tag)/.test(x) && !x.startsWith('After the update Cerebro rescans') && !x.startsWith('Cerebro rescans every night'));
+    if (f.patchBase) out.unshift(`Patch the base image: build ${f.patchBase.localImage} on top of ${f.repo}:${f.tag} with the base packages upgraded (recipe below). It should clear ${plural(f.patchBase.count, 'problem')}${f.patchBase.clears.length ? `, including ${short(f.patchBase.clears)}` : ''}.`);
+    out.push('Accept it until a new release: snooze the card with "Until a new release" and it comes back when a newer image clears something, or a new known-exploited CVE appears.');
+    return out;
+  };
   if (c.status === 'no-candidates') {
+    if (deadEnd) {
+      return {
+        ...p,
+        action: 'wait',
+        risk: 'low',
+        riskWhy: 'Nothing published to update to.',
+        summary: `No update fixes this yet: there is nothing newer to move to in this release line.${f.patchBase ? ' You can patch the base system yourself.' : ''}`,
+        checks: deadChecks(),
+        oneClick: false,
+        deadEnd,
+      };
+    }
     if (c.note) checks.push(c.note);
     return { ...p, checks, oneClick: false };
   }
   const focusN = (c.candidates[0]?.clears.length ?? 0) + (c.candidates[0]?.remains.length ?? 0);
   if (c.status === 'none') {
     const scanned = c.candidates.filter((x) => !x.error);
-    checks.push('Cerebro checks again every night and tells you when a newer image clears them (the "Image fix published" alert).');
+    const out = deadEnd ? deadChecks() : checks;
+    out.push('Cerebro checks again every night and tells you when a newer image clears them (the "Image fix published" alert).');
     return {
       ...p,
       action: 'wait',
-      summary: `Cerebro scanned ${scanned.length === 1 ? `the newer image (${scanned[0].ref}) and it doesn't clear` : `${scanned.length} newer images (${short(scanned.map((x) => x.tag))}) and none of them clears`} ${focusN === 1 ? 'this' : `these ${focusN}`} yet. ${f.exposed ? 'Reduce who can reach it until one does.' : 'There is nothing better to update to for now.'}`,
-      checks,
+      risk: 'low',
+      riskWhy: 'Nothing published to update to.',
+      summary: `No update fixes this yet: Cerebro scanned ${scanned.length === 1 ? `the newer image (${scanned[0].ref}) and it doesn't clear` : `${scanned.length} newer images (${short(scanned.map((x) => x.tag))}) and none of them clears`} ${focusN === 1 ? 'this' : `these ${focusN}`}. ${f.patchBase ? 'You can patch the base system yourself.' : f.exposed ? 'Reduce who can reach it until one does.' : ''}`.trim(),
+      checks: out,
       oneClick: false,
+      ...(deadEnd ? { deadEnd } : {}),
     };
   }
 
@@ -382,6 +538,16 @@ export function applyCheck(p: BasePlan, f: Omit<ImageFix, 'plan'>, c: ImageFixCh
   const what = focusN === 1 ? `${kind.replace(' and ', ' or ')} CVE` : `${kind} CVEs`;
   const left = best.remains.length ? ` Still there: ${short(best.remains)}.` : '';
   if (best.adds.length) checks.unshift(`That image has ${best.adds.length === 1 ? 'a' : best.adds.length} new known-exploited or critical CVE${best.adds.length === 1 ? '' : 's'} of its own (${short(best.adds)}).`);
+
+  if (best.kind === 'rebuild' && f.patched) {
+    return {
+      ...p,
+      action: 'refresh',
+      summary: `A newer ${f.image.replace(/ \(patched base\)$/, '')} is published and Cerebro's scan says it ${word} ${what}.${left} Redeploy the stack so the patched build picks it up.`,
+      checks,
+      oneClick: false,
+    };
+  }
 
   if (best.kind === 'rebuild') {
     const oneClick = updatable > 0 && best.clears.length > 0 && !best.adds.some((id) => f.vulns.some((v) => v.id === id && v.kev)) && p.risk !== 'high';

@@ -12,15 +12,22 @@ class SnoozeDto {
   @MaxLength(500)
   key!: string;
 
+  /** Required unless untilRelease. */
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(90)
-  days!: number;
+  days?: number;
 
   @IsOptional()
   @IsString()
   @MaxLength(1000)
   note?: string;
+
+  /** Fix cards: hide until a newer image that clears something is published (at most 180 days). */
+  @IsOptional()
+  @IsBoolean()
+  untilRelease?: boolean;
 }
 
 class ImageFixCheckDto {
@@ -101,8 +108,8 @@ export class ActNowController {
   /** Snooze an update or backup item (needs fabric:manage or backup:write, checked per item). */
   @Post('snooze')
   async snooze(@Body() dto: SnoozeDto, @CurrentUser() user: SessionUser) {
-    const r = await this.actNow.snooze(user, dto.key, dto.days, dto.note);
-    await this.audit.record({ actorId: user.id, actorEmail: user.email, action: 'act-now.snoozed', target: dto.key, meta: { days: dto.days, note: dto.note ?? null } });
+    const r = await this.actNow.snooze(user, dto.key, dto.days, dto.note, dto.untilRelease === true);
+    await this.audit.record({ actorId: user.id, actorEmail: user.email, action: 'act-now.snoozed', target: dto.key, meta: { days: dto.days ?? null, untilRelease: dto.untilRelease === true, note: dto.note ?? null } });
     return r;
   }
 

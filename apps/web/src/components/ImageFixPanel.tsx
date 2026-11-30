@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, CircleDashed, ExternalLink, Loader2, MinusCircle, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, CircleDashed, Copy, ExternalLink, Loader2, MinusCircle, XCircle } from 'lucide-react';
 import {
   IMAGE_FIX_CANDIDATE_LABEL,
   IMAGE_FIX_LAYER_LABEL,
@@ -69,12 +69,19 @@ export function ImageFixPanel({ fix, can, onDone }: { fix: ImageFix; can: (p: Pe
       <section className="flex flex-col gap-2">
         <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Suggested fix</h3>
         <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
-          <span className="rounded-full bg-muted px-2 py-0.5">{ACTION_LABEL[fix.plan.action]}</span>
-          <span className={cn('rounded-full px-2 py-0.5', RISK_CLASS[fix.plan.risk])}>{RISK_LABEL[fix.plan.risk]}</span>
+          <span className="rounded-full bg-muted px-2 py-0.5">{fix.plan.deadEnd ? 'No update fixes this yet' : ACTION_LABEL[fix.plan.action]}</span>
+          {fix.patched && <span className="rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 px-2 py-0.5">Patched base</span>}
+          {!fix.plan.deadEnd && <span className={cn('rounded-full px-2 py-0.5', RISK_CLASS[fix.plan.risk])}>{RISK_LABEL[fix.plan.risk]}</span>}
           <span className={cn('rounded-full px-2 py-0.5', CHECK_CLASS[fix.check.status])}>{CHECK_LABEL[fix.check.status]}</span>
         </div>
         <p className="text-sm leading-relaxed max-w-prose">{fix.plan.summary}</p>
-        <p className="text-xs text-muted-foreground max-w-prose">{fix.plan.riskWhy}</p>
+        {!fix.plan.deadEnd && <p className="text-xs text-muted-foreground max-w-prose">{fix.plan.riskWhy}</p>}
+        {fix.plan.deadEnd && (
+          <div className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm leading-relaxed max-w-prose">
+            <div className="text-[11px] uppercase tracking-wider font-semibold text-amber-700 dark:text-amber-300 mb-1">Why no update fixes it</div>
+            {fix.plan.deadEnd}
+          </div>
+        )}
       </section>
 
       <dl className="shrink-0 grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border text-sm">
@@ -114,8 +121,58 @@ export function ImageFixPanel({ fix, can, onDone }: { fix: ImageFix; can: (p: Pe
         </section>
       )}
 
+      {fix.patchBase && <PatchBase fix={fix} />}
+
       {!!updatable.length && can('connectors:action') && <UpdateBox fix={fix} can={can} onDone={onDone} />}
     </>
+  );
+}
+
+/** "Patch the base image" (docs/act-now.md#patch-the-base-image): a compose recipe to copy, nothing applied for you. */
+function PatchBase({ fix }: { fix: ImageFix }) {
+  const pb = fix.patchBase!;
+  const [show, setShow] = useState<'compose' | 'dockerfile'>('compose');
+  const [copied, setCopied] = useState(false);
+  const text = show === 'compose' ? pb.compose : pb.dockerfile;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* clipboard blocked: the text is selectable */
+    }
+  };
+  const stacks = [...new Set(fix.containers.map((c) => c.stack).filter(Boolean))];
+  return (
+    <section className="flex flex-col gap-2 rounded-md border border-border p-3">
+      <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Patch the base image</h3>
+      <p className="text-sm leading-relaxed max-w-prose">
+        Build your own copy of {fix.repo}:{fix.tag} with the base system's packages upgraded. It should clear{' '}
+        <strong>{pb.count} {pb.count === 1 ? 'problem' : 'problems'}</strong>
+        {pb.clears.length ? <> including {pb.clears.slice(0, 3).join(', ')}{pb.clears.length > 3 ? ` and ${pb.clears.length - 3} more` : ''}</> : null}.
+        {pb.remaining ? ` ${pb.remaining} stay: they are in the app's own code or libraries, and need a new release.` : ''}
+      </p>
+      <ol className="list-decimal pl-5 text-sm leading-relaxed flex flex-col gap-0.5 max-w-prose">
+        <li>Open the {stacks.length ? <strong>{stacks.join(', ')}</strong> : 'container\'s'} stack's compose file (in Portainer: Stacks, then Editor).</li>
+        <li>In its service, replace the <code className="text-xs">image:</code> line with the lines below. Keep its ports, volumes and environment.</li>
+        <li>Deploy the stack. Every redeploy pulls the newest {fix.repo}:{fix.tag} and upgrades again.</li>
+      </ol>
+      <div className="flex items-center gap-1">
+        {(['compose', 'dockerfile'] as const).map((k) => (
+          <Button key={k} size="sm" variant={show === k ? 'secondary' : 'ghost'} className="h-7 px-2 text-xs" onClick={() => setShow(k)}>
+            {k === 'compose' ? 'Compose' : 'Dockerfile'}
+          </Button>
+        ))}
+        <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-xs" onClick={copy}>
+          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />} {copied ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+      <pre className="overflow-x-auto rounded bg-muted px-3 py-2 text-xs leading-relaxed"><code>{text}</code></pre>
+      <p className="text-xs text-muted-foreground max-w-prose">
+        Needs Docker Compose 2.17 or newer for <code>dockerfile_inline</code> (Portainer 2.19+). Afterwards this card becomes "{fix.image} (patched base)" and shows only what's left.
+      </p>
+    </section>
   );
 }
 

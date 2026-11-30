@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Act Now says when no update fixes an image, and what you can do instead.** When nothing newer
+  helps, the fix card says **No update fixes this yet** and explains why. It names the tags that
+  are the very same image ("wiki:latest is the same image as wiki:2.5.312, wiki:2 and wiki:2.5"),
+  any newer line that is only a pre-release, and who can fix each part. A short tag that only
+  points at pre-releases (wiki:3) is no longer suggested.
+- **Patch the base image.** When the distro has published fixes the maintainer hasn't rebuilt
+  with, the card offers compose lines to build your own copy with the base packages upgraded on
+  every deploy. Cerebro then tracks the local build as "<image> (patched base)" and shows only what
+  is left.
+- **Until a new release** snooze on fix cards: hidden until a newer image clears something.
+  Migration `0060_act_now_until_release`.
+
+### Changed
+- **Cerebro's own database now builds from `docker/db/Dockerfile`**: `postgres:16-alpine` with
+  `apk upgrade`, so Alpine security fixes land without waiting for the Postgres image to be
+  rebuilt. Still Postgres 16 and the same data volume. Redeploy with `docker compose up -d --build`.
+
+### Added
 - **Fix cards now check the newer image before you update.** For every vulnerable image with a
   known-exploited or critical CVE, Cerebro scans the candidates with Trivy and compares each with
   what runs. The candidates are the same tag rebuilt, the newest patch and minor release in the

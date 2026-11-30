@@ -9,6 +9,7 @@ import { SettingsService } from '../settings/settings.service';
 import { LoggingService } from '../logging/logging.service';
 import { ConnectorInstanceService } from '../connectors/connector-instance.service';
 import { KevService } from '../vuln-intel/kev.service';
+import { remoteDigest } from '../connectors/docker/docker-registry';
 
 /**
  * CVE scan of the container images that are running, with Trivy (bundled in the Cerebro
@@ -29,7 +30,7 @@ const KEEP_VULNS = 150;
  * Bumped when a scan keeps new fields. Results from an older format are rescanned on the next
  * run, so fix cards get package detail without waiting for the 24h rescan.
  */
-export const SCAN_FORMAT = 2;
+export const SCAN_FORMAT = 3;
 
 export interface ImageVuln {
   id: string;
@@ -61,12 +62,22 @@ export interface ImageScanResult {
   /** org.opencontainers.image.version / .source labels. */
   appVersion?: string;
   source?: string;
+  /** The image's USER (empty: root). The "Patch the base image" recipe switches back to it. */
+  user?: string;
 }
 
 interface Stored {
   lastRunAt?: string;
   results: Record<string, ImageScanResult>;
+  /**
+   * Patched local builds (label cerebro.patched-from): "repo:tag" they were built from → the
+   * upstream "repo@sha256:…" scanned in their place.
+   */
+  patched?: Record<string, string>;
 }
+
+/** Label the "Patch the base image" recipe puts on the local build (docs/act-now.md#patch-the-base-image). */
+export const PATCHED_FROM_LABEL = 'cerebro.patched-from';
 
 const SEV_ORDER: Record<string, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, UNKNOWN: 4 };
 
@@ -162,9 +173,19 @@ export class ImageScanService {
     return this.running;
   }
 
-  /** "repo@sha256:…" of every running container, across Docker connectors. Locally built images have none. */
-  async runningImages(): Promise<{ refs: string[]; local: number }> {
+  /** Patched local builds → the upstream "repo@sha256:…" scanned in their place. */
+  async patchedRefs(): Promise<Record<string, string>> {
+    return ((await this.settings.get<Stored>(RESULTS_KEY)) ?? { results: {} }).patched ?? {};
+  }
+
+  /**
+   * "repo@sha256:…" of every running container, across Docker connectors. Locally built images
+   * have none; a patched build (label cerebro.patched-from) is scanned as the upstream image it
+   * was built from, at the digest its tag points to now.
+   */
+  async runningImages(): Promise<{ refs: string[]; local: number; patched: Record<string, string> }> {
     const refs = new Set<string>();
+    const patched: Record<string, string> = {};
     let local = 0;
     for (const i of (await this.instances.list()).filter((x) => x.enabled && x.connectorId === 'docker')) {
       try {
@@ -172,19 +193,28 @@ export class ImageScanService {
         for (const c of cs) {
           if (c.status !== 'running' && c.details?.state !== 'running') continue;
           const rd = typeof c.details?.repo_digest === 'string' ? c.details.repo_digest : null;
+          const pf = typeof c.details?.patched_from === 'string' ? c.details.patched_from : null;
           if (rd) refs.add(rd);
-          else local++;
+          else if (pf && !(pf in patched)) {
+            const d = await remoteDigest(pf).catch(() => null);
+            const colon = pf.lastIndexOf(':');
+            const repo = colon > pf.lastIndexOf('/') ? pf.slice(0, colon) : pf;
+            if (d) {
+              patched[pf] = `${repo}@${d}`;
+              refs.add(patched[pf]);
+            } else local++;
+          } else if (!pf) local++;
         }
       } catch {
         /* a host that's down is scanned next time */
       }
     }
-    return { refs: [...refs].sort(), local };
+    return { refs: [...refs].sort(), local, patched };
   }
 
   private async doScan(force: boolean): Promise<void> {
     const cacheDir = this.cacheDir();
-    const { refs } = await this.runningImages();
+    const { refs, patched } = await this.runningImages();
     const stored = (await this.settings.get<Stored>(RESULTS_KEY)) ?? { results: {} };
     const results: Record<string, ImageScanResult> = {};
     const now = Date.now();
@@ -219,10 +249,10 @@ export class ImageScanService {
       }
       this.progress = { done: (this.progress?.done ?? 0) + 1, total: todo.length };
       // Save as we go, so a long run shows partial results and survives a restart.
-      await this.settings.set(RESULTS_KEY, { lastRunAt: stored.lastRunAt, results: { ...stored.results, ...results } } satisfies Stored);
+      await this.settings.set(RESULTS_KEY, { lastRunAt: stored.lastRunAt, results: { ...stored.results, ...results }, patched } satisfies Stored);
     }
     // Drop digests nothing runs any more.
-    await this.settings.set(RESULTS_KEY, { lastRunAt: new Date().toISOString(), results } satisfies Stored);
+    await this.settings.set(RESULTS_KEY, { lastRunAt: new Date().toISOString(), results, patched } satisfies Stored);
     const failed = Object.values(results).filter((r) => r.error).length;
     void this.logging.info('topology', `Image CVE scan: ${todo.length} image(s) scanned${failed ? `, ${failed} failed` : ''}`);
   }
@@ -260,7 +290,7 @@ export class ImageScanService {
 interface TrivyJson {
   Metadata?: {
     OS?: { Family?: string; Name?: string; EOSL?: boolean };
-    ImageConfig?: { config?: { Labels?: Record<string, string> | null } };
+    ImageConfig?: { config?: { Labels?: Record<string, string> | null; User?: string } };
   };
   Results?: {
     Class?: string;
@@ -296,6 +326,7 @@ export function parseTrivy(ref: string, json: string, kev?: Map<string, unknown>
   const count = (s: string) => all.filter((v) => v.severity === s).length;
   const appVersion = labels['org.opencontainers.image.version']?.slice(0, 80);
   const source = labels['org.opencontainers.image.source']?.slice(0, 300);
+  const user = j.Metadata?.ImageConfig?.config?.User?.trim().slice(0, 64);
   return {
     ref,
     v: SCAN_FORMAT,
@@ -303,6 +334,7 @@ export function parseTrivy(ref: string, json: string, kev?: Map<string, unknown>
     ...(os ? { os } : {}),
     ...(appVersion ? { appVersion } : {}),
     ...(source && /^https?:\/\//.test(source) ? { source } : {}),
+    ...(user ? { user } : {}),
     counts: { critical: count('CRITICAL'), high: count('HIGH'), medium: count('MEDIUM'), low: count('LOW'), fixable: all.filter((v) => v.fixed).length },
     // Detail for the worst ones (fixable first) plus every known-exploited one; `ids` keeps every CVE for the KEV check.
     vulns: [

@@ -211,7 +211,7 @@ function Row({ item, on, onPick }: { item: ActNowItem; on: boolean; onPick: (key
         </span>
         <span className="mt-0.5 block text-xs text-muted-foreground">{item.reason}</span>
         {item.staleNote && <span className="mt-0.5 flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400"><Clock className="h-3 w-3" />{item.staleNote}</span>}
-        {item.snoozed && <span className="mt-0.5 block text-xs text-violet-500 dark:text-violet-300">Snoozed{item.snoozed.until ? ` until ${day(item.snoozed.until)}` : ''}{item.snoozed.by ? ` by ${item.snoozed.by}` : ''}</span>}
+        {item.snoozed && <span className="mt-0.5 block text-xs text-violet-500 dark:text-violet-300">{item.snoozed.untilRelease ? 'Until a new release' : `Snoozed${item.snoozed.until ? ` until ${day(item.snoozed.until)}` : ''}`}{item.snoozed.by ? ` by ${item.snoozed.by}` : ''}</span>}
       </span>
       <span className="text-[11px] text-muted-foreground uppercase tracking-wider whitespace-nowrap">{ACT_NOW_SOURCE_LABEL[item.source]}</span>
     </button>
@@ -250,6 +250,7 @@ function Detail({ item, can, onBack, onChanged }: { item: ActNowItem; can: (p: P
   const snooze = (days: number) => run(() => v.kind === 'posture'
     ? api.post(`/api/posture/findings/${encodeURIComponent(v.findingId)}/items`, { action: 'snooze', labels: v.labels, days })
     : api.post('/api/act-now/snooze', { key: item.key, days }));
+  const untilRelease = () => run(() => api.post('/api/act-now/snooze', { key: item.key, untilRelease: true }));
   const reopen = () => run(() => v.kind === 'posture'
     ? api.post(`/api/posture/findings/${encodeURIComponent(v.findingId)}/items`, { action: 'reopen', labels: v.labels })
     : api.delete(`/api/act-now/snooze/${encodeURIComponent(item.key)}`));
@@ -333,7 +334,7 @@ function Detail({ item, can, onBack, onChanged }: { item: ActNowItem; can: (p: P
         <section className="flex flex-col gap-1.5 border-t border-border pt-3">
           {item.snoozed ? (
             <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="text-muted-foreground">Snoozed{item.snoozed.until ? ` until ${day(item.snoozed.until)}` : ''}{item.snoozed.note ? ` · ${item.snoozed.note}` : ''}</span>
+              <span className="text-muted-foreground">{item.snoozed.untilRelease ? 'Accepted until a newer image fixes something' : `Snoozed${item.snoozed.until ? ` until ${day(item.snoozed.until)}` : ''}`}{item.snoozed.note ? ` · ${item.snoozed.note}` : ''}</span>
               <Button size="sm" variant="outline" disabled={busy} onClick={reopen}>Put it back on the list</Button>
             </div>
           ) : v.kind === 'stack-ignore' ? (
@@ -354,7 +355,13 @@ function Detail({ item, can, onBack, onChanged }: { item: ActNowItem; can: (p: P
               {[1, 3, 7, 30].map((d) => (
                 <Button key={d} size="sm" variant="outline" className="h-8 px-3 text-xs" disabled={busy} onClick={() => snooze(d)}>{d === 1 ? '1 day' : `${d} days`}</Button>
               ))}
-              <span className="text-xs text-muted-foreground basis-full">It comes back sooner if it gets worse.</span>
+              {item.imageFix && (
+                <Button size="sm" variant="outline" className="h-8 px-3 text-xs" disabled={busy} onClick={untilRelease}
+                  title="Hide it until Cerebro finds a newer image that clears something (at most 180 days)">Until a new release</Button>
+              )}
+              <span className="text-xs text-muted-foreground basis-full">
+                It comes back sooner if it gets worse{item.imageFix ? '. "Until a new release" also brings it back when a newer image clears something.' : '.'}
+              </span>
             </div>
           )}
           {err && <div className="text-sm rounded-md px-3 py-2 border border-destructive/40 bg-destructive/10 text-destructive">{err}</div>}

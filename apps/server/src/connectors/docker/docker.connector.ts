@@ -905,6 +905,9 @@ export class DockerConnector implements Connector {
           // "repo@sha256:…" of the image actually running (absent for locally built images): what a CVE scan pulls.
           const rd = c.ImageID ? repoDigests.get(c.ImageID) : undefined;
           if (rd) r.details = { ...r.details, repo_digest: rd };
+          // A local build from Act Now's "Patch the base image" recipe: scanned as the image it was built from.
+          const patchedFrom = c.Labels?.['cerebro.patched-from'];
+          if (!rd && patchedFrom) r.details = { ...r.details, patched_from: patchedFrom.slice(0, 300) };
           if (c.Id && updates.get(c.Id) === true) r.tags = { ...r.tags, updates: 'available' };
           // Fix cards (topology/image-fix.ts) tell "runs the newest image" apart from "couldn't check".
           const known = c.Id ? updates.get(c.Id) : undefined;

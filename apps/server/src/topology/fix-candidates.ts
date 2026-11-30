@@ -16,6 +16,11 @@ export interface StoredCheck {
   note?: string;
   /** Status at the last check, for the "a fix has been published" alert. */
   status?: ImageFixCheckStatus;
+  /** Other tags that are the same image as what runs (docs/act-now.md#when-no-update-fixes-it). */
+  aliases?: string[];
+  newestStable?: string;
+  /** Newest pre-release newer than anything stable ("3.0.0-alpha.524"). */
+  prerelease?: string;
 }
 
 export interface CandidateStore {
@@ -45,6 +50,15 @@ export function parseTag(tag: string): ParsedTag | null {
   return { prefix: m[1].toLowerCase(), nums, suffix: m[3], variant: m[3].replace(/\d+(?:\.\d+)*/g, '#') };
 }
 
+/** Like parseTag, but keeps pre-releases: "3.0.0-alpha.5" → nums [3, 0, 0], pre: true. */
+export function parseAnyTag(tag: string): (ParsedTag & { pre: boolean }) | null {
+  const m = /^(v?)(\d+(?:\.\d+){0,3})(.*)$/i.exec(tag);
+  if (!m) return null;
+  const nums = m[2].split('.').map(Number);
+  if (nums[0] >= 1000) return null;
+  return { prefix: m[1].toLowerCase(), nums, suffix: m[3], variant: m[3].replace(/\d+(?:\.\d+)*/g, '#'), pre: PRERELEASE.test(m[3]) };
+}
+
 function cmp(a: number[], b: number[]): number {
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
     const d = (a[i] ?? 0) - (b[i] ?? 0);
@@ -65,9 +79,16 @@ export function pickCandidates(tag: string | null, tags: string[], rebuildAvaila
   if (rebuildAvailable) out.push({ kind: 'rebuild', tag });
   const cur = parseTag(tag);
   if (!cur) return out;
+  // A short tag ("3") whose more specific tags are all pre-releases ("3.0.0-alpha.5") points at a
+  // pre-release: never offer it as an upgrade.
+  const any = tags.map((t) => parseAnyTag(t)).filter((x): x is NonNullable<typeof x> => !!x && x.prefix === cur.prefix);
+  const backed = (p: ParsedTag) => {
+    const deeper = any.filter((a) => a.nums.length > p.nums.length && p.nums.every((n, i) => a.nums[i] === n));
+    return !deeper.length || deeper.some((a) => !a.pre);
+  };
   const same = tags
     .map((t) => ({ t, p: parseTag(t) }))
-    .filter((x): x is { t: string; p: ParsedTag } => !!x.p && x.p.prefix === cur.prefix && x.p.variant === cur.variant && x.p.nums.length === cur.nums.length && cmp(x.p.nums, cur.nums) > 0);
+    .filter((x): x is { t: string; p: ParsedTag } => !!x.p && x.p.prefix === cur.prefix && x.p.variant === cur.variant && x.p.nums.length === cur.nums.length && cmp(x.p.nums, cur.nums) > 0 && backed(x.p));
   const firstDiff = (n: number[]) => n.findIndex((v, i) => v !== cur.nums[i]);
   const newest = (xs: typeof same) => xs.sort((a, b) => cmp(b.p.nums, a.p.nums) || a.t.length - b.t.length || a.t.localeCompare(b.t))[0];
   const patch = newest(same.filter((x) => firstDiff(x.p.nums) >= 2));
@@ -80,6 +101,42 @@ export function pickCandidates(tag: string | null, tags: string[], rebuildAvaila
   const major = nextMajor != null ? newest(majors.filter((x) => x.p.nums[0] === nextMajor)) : undefined;
   if (major) out.push({ kind: 'major', tag: major.t });
   return out;
+}
+
+/**
+ * Which tags to compare with what runs, to say "latest is the same image as 2.5.312": the newest
+ * stable version tag of the same variant, its "major" and "major.minor" tags, and "latest".
+ * Also the newest pre-release that is newer than anything stable. At most 4 probes.
+ */
+export function releaseProbes(tag: string, tags: string[]): { probes: string[]; newestStable?: string; prerelease?: string } {
+  const cur = parseTag(tag);
+  const variant = cur?.variant ?? '';
+  const prefix = cur?.prefix;
+  const parsed = tags.map((t) => ({ t, p: parseAnyTag(t) })).filter((x): x is { t: string; p: NonNullable<ReturnType<typeof parseAnyTag>> } => !!x.p && (prefix === undefined || x.p.prefix === prefix));
+  // "3" with only "3.0.0-alpha.*" under it is a pre-release line, not the newest stable.
+  const backed = (p: ParsedTag) => {
+    const deeper = parsed.filter((a) => a.p.nums.length > p.nums.length && p.nums.every((n, i) => a.p.nums[i] === n));
+    return !deeper.length || deeper.some((a) => !a.p.pre);
+  };
+  const stable = parsed.filter((x) => !x.p.pre && x.p.variant === variant && backed(x.p));
+  const byVersion = (a: { t: string; p: ParsedTag }, b: { t: string; p: ParsedTag }) => cmp(b.p.nums, a.p.nums) || b.p.nums.length - a.p.nums.length || a.t.localeCompare(b.t);
+  const newest = [...stable].sort(byVersion)[0];
+  const pre = parsed
+    .filter((x) => x.p.pre && (!newest || cmp(x.p.nums, newest.p.nums) > 0))
+    .sort((a, b) => cmp(b.p.nums, a.p.nums) || b.t.localeCompare(a.t, undefined, { numeric: true }))[0];
+  const probes: string[] = [];
+  const add = (t: string | undefined) => {
+    if (t && t !== tag && tags.includes(t) && !probes.includes(t) && probes.length < 4) probes.push(t);
+  };
+  if (newest) {
+    add(newest.t);
+    const pre0 = newest.p.prefix;
+    const suf = newest.p.suffix;
+    if (newest.p.nums.length > 1) add(`${pre0}${newest.p.nums[0]}${suf}`);
+    if (newest.p.nums.length > 2) add(`${pre0}${newest.p.nums.slice(0, 2).join('.')}${suf}`);
+  }
+  add('latest');
+  return { probes, ...(newest ? { newestStable: newest.t } : {}), ...(pre ? { prerelease: pre.t } : {}) };
 }
 
 const KIND_ORDER: Record<ImageFixCandidateKind, number> = { rebuild: 0, patch: 1, minor: 2, major: 3 };

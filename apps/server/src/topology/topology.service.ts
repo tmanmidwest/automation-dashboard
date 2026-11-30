@@ -323,7 +323,7 @@ export class TopologyService {
           graph.findings = buildFindings(input, graph, new Date(), intel, scans, versionCves, ct, hibp);
           // One fix card per vulnerable image, for Act Now (docs/act-now.md#fix-cards).
           const kevMap = intel?.kev ?? null;
-          graph.imageFixes = scans ? buildImageFixes({ input, graph, scans, kev: kevMap, candidates: await this.candidates.stored(), checking: this.candidates.checking() }) : undefined;
+          graph.imageFixes = scans ? buildImageFixes({ input, graph, scans, kev: kevMap, candidates: await this.candidates.stored(), checking: this.candidates.checking(), patchedRefs: await this.imageScan.patchedRefs() }) : undefined;
           // Scan the newer images of cards that are due (phase 2); rebuild when that stored anything.
           if (graph.imageFixes?.length)
             void this.candidates.refresh(graph.imageFixes, (id) => !!kevMap?.has(id.toUpperCase())).then((changed) => { if (changed) this.cache = null; }).catch(() => undefined);

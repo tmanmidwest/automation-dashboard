@@ -86,7 +86,14 @@ services:
       start_period: 40s
 
   db:
-    image: postgres:16-alpine
+    # postgres:16-alpine with its Alpine packages upgraded on every build (docker/db/Dockerfile),
+    # so base-system fixes land without waiting for the Postgres maintainers to rebuild.
+    image: cerebro-db:16-patched
+    pull_policy: build
+    build:
+      context: ./docker/db
+      pull: true
+      no_cache: true
     container_name: cerebro-db
     restart: unless-stopped
     environment:

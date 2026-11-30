@@ -79,7 +79,7 @@ export interface ActNowItem {
   /** Vulnerable container images: the fix card (what to do, how risky, the Update button). */
   imageFix?: ImageFix;
   /** Only on items in `snoozed`: until when and by whom. */
-  snoozed?: { until: string | null; note?: string | null; by?: string | null; at?: string | null };
+  snoozed?: { until: string | null; note?: string | null; by?: string | null; at?: string | null; /** Fix cards: hidden until a newer image that fixes something is published. */ untilRelease?: boolean };
 }
 
 export interface ActNowSourceStatus {

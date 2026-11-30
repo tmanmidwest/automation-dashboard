@@ -5,7 +5,7 @@ import { LoggingService } from '../logging/logging.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { listTags, remoteDigest } from '../connectors/docker/docker-registry';
 import { ImageScanService } from './image-scan.service';
-import { judge, parseTag, pickCandidates, scanKey, type CandidateStore, type StoredCheck } from './fix-candidates';
+import { judge, parseTag, pickCandidates, releaseProbes, scanKey, type CandidateStore, type StoredCheck } from './fix-candidates';
 
 /**
  * Phase 2 of fix cards (docs/act-now.md#verifying-a-fix): before you update, scan the newer
@@ -125,7 +125,8 @@ export class CandidateScanService {
     const remote = await remoteDigest(tagRef);
     const runningShas = running.map((d) => d.slice(d.indexOf('@') + 1));
     const rebuild = !!remote && !runningShas.includes(remote);
-    const tags = parseTag(f.tag!) ? await listTags(tagRef) : [];
+    // Listed for non-version tags too ("latest"): the release probes below need them.
+    const tags = await listTags(tagRef);
     const picks = pickCandidates(f.tag, tags ?? [], rebuild);
 
     const candidates: StoredCheck['candidates'] = [];
@@ -148,6 +149,21 @@ export class CandidateScanService {
       candidates.push({ kind: p.kind, tag: p.tag, ref, digest, ...(store.scans[key].error ? { error: store.scans[key].error } : {}) });
     }
 
+    // Which other tags are this very image, and what's newer but not stable yet: lets the card say
+    // "latest is the same image as 2.5.312" instead of suggesting a tag change that changes nothing.
+    const release: Pick<StoredCheck, 'aliases' | 'newestStable' | 'prerelease'> = {};
+    if (tags?.length) {
+      const r = releaseProbes(f.tag!, tags);
+      const aliases: string[] = [];
+      for (const t of r.probes) {
+        const d = await remoteDigest(`${f.repo}:${t}`).catch(() => null);
+        if (d && runningShas.includes(d)) aliases.push(t);
+      }
+      if (aliases.length) release.aliases = aliases;
+      if (r.newestStable) release.newestStable = r.newestStable;
+      if (r.prerelease) release.prerelease = r.prerelease;
+    }
+
     const note = picks.length
       ? undefined
       : tags === null
@@ -155,7 +171,7 @@ export class CandidateScanService {
         : !parseTag(f.tag!)
           ? `The registry has nothing newer for ${tagRef} than what runs, and "${f.tag}" isn't a version tag, so there's no newer release line to look in.`
           : `The registry has nothing newer than ${tagRef} in the same release line.`;
-    return { checkedAt: new Date().toISOString(), running, candidates, ...(note ? { note } : {}) };
+    return { checkedAt: new Date().toISOString(), running, candidates, ...release, ...(note ? { note } : {}) };
   }
 
   private async save(store: CandidateStore): Promise<void> {
