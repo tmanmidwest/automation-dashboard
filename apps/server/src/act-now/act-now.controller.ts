@@ -43,6 +43,12 @@ class ImageFixApplyDto {
 
   @IsBoolean()
   backupFirst!: boolean;
+
+  /** Where a stack with no backup set up gets its one-off backup (needed when there is more than one target). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  targetId?: string;
 }
 
 /**
@@ -69,7 +75,7 @@ export class ActNowController {
   @RequirePermissions('connectors:action')
   @SessionOnly()
   applyImageFix(@Body() dto: ImageFixApplyDto, @CurrentUser() user: SessionUser): Promise<ImageFixRun> {
-    return this.imageFixes.start(user, dto.key, dto.backupFirst);
+    return this.imageFixes.start(user, dto.key, dto.backupFirst, dto.targetId);
   }
 
   /** Fix card "Check the new image": scan the newer images for this card now (runs in the background). */

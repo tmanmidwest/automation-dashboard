@@ -241,4 +241,9 @@ export interface ImageFixRun {
 export interface ImageFixApplyRequest {
   key: string;
   backupFirst: boolean;
+  /**
+   * Where a stack with no backup set up gets its one-off backup when backupFirst is on.
+   * Optional when there is exactly one backup target.
+   */
+  targetId?: string;
 }

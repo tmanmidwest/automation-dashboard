@@ -101,7 +101,10 @@ Select machines on the Updates tab, or open one machine's page, and pick **Insta
   happens about a minute after the install finishes, and only if the install succeeded.
 - **Proxmox snapshot first:** shown for machines Cerebro can match to a Proxmox VM or container (by
   network card MAC). Cerebro takes a snapshot named `cerebro-pre-update-<date>-<time>` and keeps
-  only its last 2 per guest. If the snapshot fails, nothing is installed.
+  only its last 2 per guest. If the snapshot fails, nothing is installed. A run that wants a
+  snapshot also fails, rather than installing without one, when Cerebro can't find the guest at
+  install time: a run asked for by hand whose guest has gone missing, or a scheduled run while a
+  Proxmox connector can't be read. A machine that simply isn't a Proxmox guest installs as usual.
 - **When:** *Now* or *Later* at a date and time. A machine that's offline at that time gets up to
   4 hours to come back before the run is marked missed. A *Now* run waits 15 minutes.
 
