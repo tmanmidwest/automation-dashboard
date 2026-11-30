@@ -506,6 +506,16 @@ export const ALERT_TYPES: AlertTypeDef[] = [
     connectorScoped: true,
   },
   {
+    key: 'docker.image_fix_available',
+    label: 'Image fix published',
+    description: 'A container image on Act Now had no newer image that fixed its known-exploited or critical CVEs, and now one does: Cerebro scanned it and it clears them. Sent once per fix.',
+    category: 'Docker',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+  },
+  {
     key: 'docker.host_disk',
     label: 'Host root disk usage over threshold',
     description: 'The host root filesystem (/) usage percentage crossed the limit set on its page. Requires SSH configured.',

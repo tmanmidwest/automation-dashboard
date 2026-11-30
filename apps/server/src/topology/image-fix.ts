@@ -10,6 +10,8 @@ import type {
 import type { BuildInput } from './topology.builder';
 import type { ImageScanResult, ImageVuln } from './image-scan.service';
 import type { KevEntry } from '../vuln-intel/kev.service';
+import { IMAGE_FIX_CANDIDATE_LABEL, type ImageFixCheck } from '@cerebro/shared';
+import { judge, tagsUrl, type CandidateStore } from './fix-candidates';
 
 /**
  * Fix cards (docs/act-now.md#fix-cards): one per container image with serious CVEs,
@@ -91,9 +93,13 @@ export interface ImageFixInput {
   graph: Pick<TopologyGraph, 'nodes' | 'edges'>;
   scans: Record<string, ImageScanResult>;
   kev: Map<string, Pick<KevEntry, 'vulnerabilityName' | 'knownRansomwareCampaignUse'>> | null;
+  /** Phase 2: what scanning newer images found (candidate-scan.service.ts). */
+  candidates?: CandidateStore | null;
+  /** Card keys with a check running now. */
+  checking?: Set<string>;
 }
 
-export function buildImageFixes({ input, graph, scans, kev }: ImageFixInput): ImageFix[] {
+export function buildImageFixes({ input, graph, scans, kev, candidates, checking }: ImageFixInput): ImageFix[] {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   // Same reach rule as the image CVE findings in posture.ts: a port forward or tunnel name lands on it.
   const fromInternet = new Set(graph.edges.filter((e) => e.source === 'internet' && (e.type === 'forwards' || e.type === 'resolves')).map((e) => e.target));
@@ -170,6 +176,10 @@ export function buildImageFixes({ input, graph, scans, kev }: ImageFixInput): Im
       app: list.filter((v) => v.layer === 'app').length,
       product: list.filter((v) => v.layer === 'product').length,
     };
+    const running = [...g.scans.keys()].sort();
+    const currentIds = new Set(scanList.flatMap((s) => s.ids.map((x) => x.toUpperCase())));
+    const check = judge({ stored: candidates?.byKey[key], scans: candidates?.scans ?? {}, running, vulns: list, kevWithoutDetail, currentIds, isKev, running_now: checking?.has(key) });
+    const tu = tagsUrl(g.repo);
     const fix: Omit<ImageFix, 'plan'> = {
       key,
       image: g.tag ? `${g.repo}:${g.tag}` : g.repo,
@@ -186,6 +196,8 @@ export function buildImageFixes({ input, graph, scans, kev }: ImageFixInput): Im
       vulns: list,
       kevWithoutDetail,
       counts,
+      check,
+      ...(tu ? { tagsUrl: tu } : {}),
       scannedAt: scanList.map((s) => s.scannedAt).sort()[0],
     };
     out.push({ ...fix, plan: planFor(fix, g.pinned) });
@@ -202,8 +214,15 @@ function updateState(c: ConnectorResource): boolean | null {
   return null;
 }
 
-/** The suggested fix, its risk and what to check. */
+/** The suggested fix, its risk and what to check, refined by what scanning newer images found. */
 export function planFor(f: Omit<ImageFix, 'plan'>, pinned = false): ImageFixPlan {
+  return applyCheck(basePlan(f, pinned), f, f.check);
+}
+
+type BasePlan = Omit<ImageFixPlan, 'oneClick' | 'targetTag'>;
+
+/** Phase 1's plan, from the scan and the update check alone. */
+function basePlan(f: Omit<ImageFix, 'plan'>, pinned = false): BasePlan {
   const serious = f.vulns;
   const urgent = serious.filter((v) => v.kev || v.severity === 'CRITICAL');
   const focus = urgent.length ? urgent : serious;
@@ -229,7 +248,7 @@ export function planFor(f: Omit<ImageFix, 'plan'>, pinned = false): ImageFixPlan
     const prod = serious.filter((v) => v.layer === 'product');
     if (app.length) {
       const kinds = [...new Set(app.map((v) => v.layerName))].join(', ');
-      checks.push(`${plural(new Set(app.map((v) => v.id)).size, 'problem is', 'problems are')} in the app's own libraries (${kinds}). Only a new release of the app fixes ${app.length === 1 ? 'it' : 'those'}; a rebuild of the same version won't.`);
+      checks.push(`${plural(new Set(app.map((v) => v.id)).size, 'problem is', 'problems are')} in libraries bundled into the image (${kinds}). Only a newer image that ships newer copies fixes ${app.length === 1 ? 'it' : 'those'}; updating the base system won't.`);
     }
     if (prod.length) {
       const fixedIn = [...new Set(prod.map((v) => v.fixed).filter(Boolean))];
@@ -323,5 +342,74 @@ export function planFor(f: Omit<ImageFix, 'plan'>, pinned = false): ImageFixPlan
     riskWhy: 'Cerebro can\'t see what newer images exist for it.',
     summary: `${plural(fixable.length, 'fix is', 'fixes are')} published for packages in this image. Check whether a newer ${f.image} exists and update to it.`,
     checks,
+  };
+}
+
+const short = (ids: string[], n = 3) => `${ids.slice(0, n).join(', ')}${ids.length > n ? ` and ${ids.length - n} more` : ''}`;
+
+/**
+ * Phase 2: rewrite the plan with what scanning the newer images found. Only a scanned same-tag
+ * rebuild that clears something, adds no known-exploited CVE and isn't high risk earns the
+ * one-click Update; a tag change always goes through the compose file.
+ */
+export function applyCheck(p: BasePlan, f: Omit<ImageFix, 'plan'>, c: ImageFixCheck | undefined): ImageFixPlan {
+  const checks = [...p.checks];
+  const updatable = f.containers.filter((x) => x.updatable).length;
+  if (!c || c.status === 'unchecked') {
+    if (p.action === 'refresh') checks.unshift(c?.running ? 'Cerebro is scanning the newer image now.' : `Cerebro hasn't scanned the newer image yet. Press "Check the new image", or it runs with tonight's scan.${c?.note ? ` Last try: ${c.note}` : ''}`);
+    return { ...p, checks, oneClick: false };
+  }
+  if (c.status === 'no-candidates') {
+    if (c.note) checks.push(c.note);
+    return { ...p, checks, oneClick: false };
+  }
+  const focusN = (c.candidates[0]?.clears.length ?? 0) + (c.candidates[0]?.remains.length ?? 0);
+  if (c.status === 'none') {
+    const scanned = c.candidates.filter((x) => !x.error);
+    checks.push('Cerebro checks again every night and tells you when a newer image clears them (the "Image fix published" alert).');
+    return {
+      ...p,
+      action: 'wait',
+      summary: `Cerebro scanned ${scanned.length === 1 ? `the newer image (${scanned[0].ref}) and it doesn't clear` : `${scanned.length} newer images (${short(scanned.map((x) => x.tag))}) and none of them clears`} ${focusN === 1 ? 'this' : `these ${focusN}`} yet. ${f.exposed ? 'Reduce who can reach it until one does.' : 'There is nothing better to update to for now.'}`,
+      checks,
+      oneClick: false,
+    };
+  }
+
+  const best = c.candidates[c.best ?? 0];
+  const word = best.remains.length === 0 ? (focusN === 1 ? 'clears it' : `clears all ${focusN}`) : `clears ${best.clears.length} of ${focusN}`;
+  const kind = f.counts.kev ? (f.counts.critical ? 'known-exploited and critical' : 'known-exploited') : 'critical';
+  const what = focusN === 1 ? `${kind.replace(' and ', ' or ')} CVE` : `${kind} CVEs`;
+  const left = best.remains.length ? ` Still there: ${short(best.remains)}.` : '';
+  if (best.adds.length) checks.unshift(`That image has ${best.adds.length === 1 ? 'a' : best.adds.length} new known-exploited or critical CVE${best.adds.length === 1 ? '' : 's'} of its own (${short(best.adds)}).`);
+
+  if (best.kind === 'rebuild') {
+    const oneClick = updatable > 0 && best.clears.length > 0 && !best.adds.some((id) => f.vulns.some((v) => v.id === id && v.kev)) && p.risk !== 'high';
+    return {
+      ...p,
+      action: 'refresh',
+      summary: `Cerebro scanned the newest ${f.image} and it ${word} ${what}.${left} ${updatable ? `Update ${updatable === 1 ? (f.containers.length === 1 ? 'the container' : '1 container') : `${updatable} containers`} to it.` : ''}`.trim(),
+      checks: checks.filter((x) => !x.startsWith('After the update Cerebro rescans')),
+      oneClick,
+    };
+  }
+
+  const rebuild = c.candidates.find((x) => x.kind === 'rebuild' && !x.error);
+  const risk = best.kind === 'patch' ? 'low' : best.kind === 'minor' ? 'medium' : f.dataImage ? 'high' : 'medium';
+  const riskWhy =
+    best.kind === 'patch' ? 'A patch release in the same version line: usually fixes only.'
+      : best.kind === 'minor' ? 'A minor release: new features as well as fixes, so read the release notes.'
+        : f.dataImage ? 'A new major version of a database: its data needs a dump and restore, not just a new image.'
+          : 'A new major version: read the upgrade notes for breaking changes first.';
+  checks.unshift(`Change the image to ${best.ref} in the stack's compose file and redeploy it${f.dataImage ? ', after a backup' : ''}. Cerebro can't change the tag for you.`);
+  return {
+    ...p,
+    action: 'newer-tag',
+    risk,
+    riskWhy,
+    targetTag: best.tag,
+    summary: `Move to ${best.ref} (${IMAGE_FIX_CANDIDATE_LABEL[best.kind].toLowerCase()}): Cerebro scanned it and it ${word} ${what}.${left}${rebuild ? ` The newest image for ${f.tag} clears ${rebuild.clears.length ? `only ${rebuild.clears.length}` : 'none of them'}.` : ''}`,
+    checks,
+    oneClick: false,
   };
 }

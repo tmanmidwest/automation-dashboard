@@ -78,6 +78,25 @@ export class ImageFixRunService {
     };
   }
 
+  /** Scan this card's newer images now; the card updates when it finishes. */
+  async startCheck(user: SessionUser, key: string): Promise<{ started: boolean }> {
+    await this.fix(user, key);
+    if (this.pendingChecks.has(key) || this.topology.checkingImageFixes().includes(key)) return { started: false };
+    this.pendingChecks.add(key);
+    void this.topology.checkImageFix(key)
+      .then(() => this.actNow.invalidate())
+      .catch((err) => void this.logging.warn('act-now', `Fix check for ${key} failed: ${msg(err)}`))
+      .finally(() => this.pendingChecks.delete(key));
+    return { started: true };
+  }
+
+  /** Cards being checked: started here (until the rebuild after it is done) or by the background pass. */
+  checking(): string[] {
+    return [...new Set([...this.pendingChecks, ...this.topology.checkingImageFixes()])];
+  }
+
+  private pendingChecks = new Set<string>();
+
   get(id: string): ImageFixRun {
     const r = this.runs.get(id);
     if (!r) throw new NotFoundException('That run is not known (Cerebro may have restarted).');

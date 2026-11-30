@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Fix cards now check the newer image before you update.** For every vulnerable image with a
+  known-exploited or critical CVE, Cerebro scans the candidates with Trivy and compares each with
+  what runs. The candidates are the same tag rebuilt, the newest patch and minor release in the
+  same line, and the next major.
+  - The card says **Fix verified**, **Partial fix** or **No newer image fixes it**. It lists each
+    candidate with what it clears, what it still has and anything new it brings, and recommends
+    the lowest-risk one.
+  - When the fix is a different tag, the card becomes "Move postgres:16.4-alpine to 16.16-alpine"
+    with that change's risk.
+  - The Update button is the recommended action only when the scanned rebuild helps and isn't high
+    risk.
+  - New alert **Image fix published** when an image that had no fix gets one.
+  - **Check the new image** runs it on demand. See docs/act-now.md#verifying-a-fix.
+### Added
 - **Fix cards for vulnerable container images on Act Now.** Instead of "12 containers run an image
   with an actively exploited vulnerability", Act Now shows one card per image (for example
   `postgres:16-alpine` on 5 containers across 3 hosts). Each card shows:

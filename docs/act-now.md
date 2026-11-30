@@ -79,12 +79,14 @@ Each card answers three questions:
    end-of-life base system, CVEs the distro won't fix, and CVEs in the app's libraries or the
    product itself.
 
-Phase 1 doesn't yet check whether the newer image actually clears the CVEs. That is the next step
-(scan the candidate image before updating). Until then the card says so, and the rescan after an
-update shows what is left.
+Before you update, Cerebro scans the newer images and says what each would fix. See
+[Verifying a fix](#verifying-a-fix).
 
-**Update button** (`connectors:action`; shown on `refresh` cards for the containers that have a
-newer image):
+**Update button** (`connectors:action`; shown for the containers that have a newer image for their
+tag). It is the card's primary action only when the plan's `oneClick` is set: the same-tag
+rebuild was scanned, clears at least one known-exploited or critical CVE, adds no known-exploited
+one, and the risk isn't high. Otherwise it shows as **Update without checking** or **Update
+anyway**, with a line saying why it isn't recommended.
 
 1. **Back up first** (on by default with `backup:write`): runs each affected stack's Stack Backups
    policy and waits for it. If any backup fails, nothing is updated. Stacks with no backup set up
@@ -102,6 +104,54 @@ memory. The page polls it, and a restart forgets it. Fix cards snooze in Act Now
 Detail for known-exploited CVEs of any severity needs a scan made by this version. Older results
 are rescanned on the next scan run (nightly, or **Scan now** on the map). Until then the card
 lists those CVE ids without package detail.
+
+### Verifying a fix
+
+For every card with a known-exploited or critical CVE and a tag, Cerebro looks for newer images
+and scans each one with Trivy (`topology/candidate-scan.service.ts`). It checks up to 10 cards per
+pass, after each posture build. A card is checked again after a day, after 6 hours if the check
+failed, or straight away when its containers' digests change (for example after an update).
+**Check the new image** / **Check again** on the card runs it now.
+
+Candidates (`topology/fix-candidates.ts`, pure), lowest risk first:
+
+| Kind | Which tag | Risk |
+| --- | --- | --- |
+| Same tag, rebuilt | The tag itself, when the registry's digest differs from what runs | from the tag (low for `16-alpine`, medium for `latest`, high for `latest` on a database) |
+| Newer patch release | Newest tag that differs from the current one only after the second number (`1.2.3` → `1.2.9`) | low |
+| Newer minor release | Newest tag in the same major (`16.4-alpine` → `16.16-alpine`) | medium |
+| Next major release | Newest tag of the next major only, never several ahead | medium, high for a database |
+
+Only tags of the same shape count: the same number of version parts, the same `v` prefix and the
+same variant (`-alpine` and `-alpine3.21` are one variant; `-bookworm` is another).
+Pre-releases (`rc`, `beta`, `alpha`, `dev`…) and date tags are skipped. Tags that aren't versions
+(`latest`, `stable`) only get the rebuild.
+
+Each candidate is compared with what runs, using the card's known-exploited and critical CVEs. It
+**clears** the ones it no longer has, **still has** the rest, and **brings** any known-exploited
+or critical CVE the running image doesn't have. The card shows:
+
+- **Fix verified**: a candidate clears all of them and brings no new known-exploited CVE. The
+  lowest-risk such candidate is recommended.
+- **Partial fix**: the best candidate clears some. Ranking is: no new known-exploited CVE first,
+  then the most cleared, then the lowest risk.
+- **No newer image fixes it**: candidates were scanned and none clears any. The plan becomes
+  *wait*.
+- **Nothing newer to check** / **not checked yet**.
+
+When the recommended candidate is a different tag, the card becomes **Move \<image> to \<tag>**
+with that tag's risk. Cerebro can't change a compose file's tag, so the card says to change it
+and redeploy.
+
+**Alert** `docker.image_fix_available` ("Image fix published", on by default) fires when a card
+that had nothing fixing it (*none* or *nothing newer*) gets a verified or partial candidate. It
+fires once per candidate digest.
+
+Registry calls are anonymous (Docker Hub, GHCR, Quay, lscr.io…): the tag list and a manifest per
+candidate. Private registries show "couldn't list the tags". Trivy runs one at a time, shared with
+the nightly scan. The candidate results are kept in the setting `posture.imageScan.candidates`,
+and a candidate's scan is reused for 3 days. Turning the image scan off on the map also stops
+these checks.
 
 The rules live in `apps/server/src/topology/image-fix.ts` (pure). The cards are built with the
 posture findings and read through `TopologyService.peek()`.
@@ -156,6 +206,8 @@ restart the posture build may not be ready yet; the list says so and fills in wi
 | `GET /api/act-now/image-fix/backups?key=` | Fix card: the stacks the Update button would back up, and whether each has a backup. |
 | `POST /api/act-now/image-fix/apply` | `{ key, backupFirst }`: start an Update run (session only, `connectors:action`, plus `backup:write` to back up). Returns the run. |
 | `GET /api/act-now/image-fix/runs/:id` | The run's steps and final message. |
+| `POST /api/act-now/image-fix/check` | `{ key }`: scan this card's newer images now (`connectors:action`). Audited. |
+| `GET /api/act-now/image-fix/checking` | Card keys whose check is running. |
 
 MCP: `list_act_now` (any of the three read scopes) returns the same list, with each fix card's CVE
 list cut to 8. `get_image_fix` (`connectors:read`) returns one full fix card, or lists every card

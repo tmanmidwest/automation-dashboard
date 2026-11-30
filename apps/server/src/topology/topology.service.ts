@@ -9,6 +9,8 @@ import { SettingsService } from '../settings/settings.service';
 import { buildTopology, type BuildInput, type InstRef } from './topology.builder';
 import type { HibpBreach } from './hibp.service';
 import { buildImageFixes } from './image-fix';
+import { CandidateScanService } from './candidate-scan.service';
+import { KevService } from '../vuln-intel/kev.service';
 import { buildFindings, ctDomains, npmNameGuards, sortFindings, eolProducts, productVersions, wanIps, type CtInput, type VersionCveInput } from './posture';
 import { PostureTrackingService } from './posture-tracking.service';
 import { OutsideInService } from './outside-in.service';
@@ -70,6 +72,8 @@ export class TopologyService {
     private readonly settings: SettingsService,
     private readonly outsideIn: OutsideInService,
     private readonly imageScan: ImageScanService,
+    private readonly candidates: CandidateScanService,
+    private readonly kev: KevService,
     private readonly versionCve: VersionCveService,
     private readonly ctLog: CtLogService,
     private readonly hibp: HibpService,
@@ -187,6 +191,25 @@ export class TopologyService {
     await this.rebuild(true).catch(() => undefined);
   }
 
+  /**
+   * Fix card "Check the new image": scan the newer images for one card now, then rebuild.
+   * Resolves when done (a few minutes at most); false when no such card is built.
+   */
+  async checkImageFix(key: string): Promise<boolean> {
+    const fix = (this.cache?.graph.imageFixes ?? []).find((f) => f.key === key);
+    if (!fix) return false;
+    const kev = this.kev.peek();
+    await this.candidates.refresh([fix], (id) => !!kev?.has(id.toUpperCase()), { keys: [key] });
+    this.cache = null;
+    await this.rebuild(true).catch(() => undefined);
+    return true;
+  }
+
+  /** Card keys whose check runs now. */
+  checkingImageFixes(): string[] {
+    return [...this.candidates.checking()];
+  }
+
   async scanImagesNow(): Promise<void> {
     this.cache = null;
     void this.imageScan.scanAll(true).then(() => { this.cache = null; }).catch(() => undefined);
@@ -299,7 +322,11 @@ export class TopologyService {
         try {
           graph.findings = buildFindings(input, graph, new Date(), intel, scans, versionCves, ct, hibp);
           // One fix card per vulnerable image, for Act Now (docs/act-now.md#fix-cards).
-          graph.imageFixes = scans ? buildImageFixes({ input, graph, scans, kev: intel?.kev ?? null }) : undefined;
+          const kevMap = intel?.kev ?? null;
+          graph.imageFixes = scans ? buildImageFixes({ input, graph, scans, kev: kevMap, candidates: await this.candidates.stored(), checking: this.candidates.checking() }) : undefined;
+          // Scan the newer images of cards that are due (phase 2); rebuild when that stored anything.
+          if (graph.imageFixes?.length)
+            void this.candidates.refresh(graph.imageFixes, (id) => !!kevMap?.has(id.toUpperCase())).then((changed) => { if (changed) this.cache = null; }).catch(() => undefined);
           // Exposure paths use the findings for their hops; path combos become a finding too.
           graph.exposure = buildExposure(graph, graph.findings, npmNameGuards(input));
           graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture())]);
