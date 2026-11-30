@@ -426,7 +426,8 @@ can call these. No UI/scope-picker change was needed.
 |---|---|---|
 | `deploy_replicator_instance` | `replicator:write` | destructive; `redactKeys: ['secrets']`. Validates synchronously then builds in the background |
 | `redeploy_replicator_deployment` | `replicator:write` | `redactKeys: ['secrets']`; `edit:true` merges value/secret/port changes first |
-| `teardown_replicator_deployment` | `replicator:write` | destructive — stops the stack, removes ingress, deletes vault secrets |
+| `teardown_replicator_deployment` | `replicator:write` | destructive — schedules teardown after a 3-minute hold (stops the stack, removes ingress, deletes vault secrets) |
+| `cancel_replicator_deletion` | `replicator:write` | cancels a pending teardown while its hold is counting down |
 | `add_replicator_ingress`, `remove_replicator_ingress` | `replicator:write` | Cloudflare tunnel / NPM proxy-host routes (`remove` destructive) |
 | `get_replicator_deployment`, `list_replicator_targets`, `get_replicator_deploy_plan`, `list_replicator_ingress_options` | `replicator:read` | read companions: poll a deployment, discover targets, pick free host ports, list tunnels/certs |
 

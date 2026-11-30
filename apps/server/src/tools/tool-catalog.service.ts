@@ -893,11 +893,20 @@ export class ToolCatalogService {
       action({
         name: 'teardown_replicator_deployment',
         description:
-          'Tear down a deployment: stops and removes the stack, removes any ingress routes fronting it, and deletes its vault secrets. Irreversible.',
+          'Schedule a deployment for teardown. Nothing is removed right away: a 3-minute hold starts (shown as a countdown in the UI) and can be undone with cancel_replicator_deletion. When the hold runs out Cerebro stops and removes the stack, removes any ingress routes fronting it, and deletes its vault secrets — irreversible from then on. Calling it again during the hold keeps the original timer.',
         permission: 'replicator:write',
         destructive: true,
         inputSchema: { deploymentId: z.string().describe('Deployment id') },
-        run: ({ deploymentId }) => this.deployments.remove(deploymentId as string, actor),
+        run: ({ deploymentId }) => this.deployments.requestRemove(deploymentId as string, actor),
+      });
+
+      action({
+        name: 'cancel_replicator_deletion',
+        description:
+          'Cancel a pending teardown started by teardown_replicator_deployment (or the Delete button) while its hold is still counting down. The deployment is left exactly as it was.',
+        permission: 'replicator:write',
+        inputSchema: { deploymentId: z.string().describe('Deployment id') },
+        run: ({ deploymentId }) => this.deployments.cancelRemove(deploymentId as string, actor),
       });
 
       action({

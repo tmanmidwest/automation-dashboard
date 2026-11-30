@@ -7,6 +7,7 @@ import { PortAllocatorService } from './port-allocator.service';
 import { IngressService } from './ingress.service';
 import { IngressOps } from './ingress-ops.service';
 import { UpdateCheckService } from './update-check.service';
+import { DeletionHoldService } from './deletion-hold.service';
 import { DockerDeployTarget } from './docker-deploy-target';
 import { EcsDeployTarget } from './ecs-deploy-target';
 import { EcsBuilderService } from './ecs-builder.service';
@@ -22,7 +23,7 @@ import { PortainerImportService } from './portainer-import.service';
 @Module({
   imports: [ConnectorsModule],
   controllers: [AppReplicatorController],
-  providers: [ReplicatorService, DeploymentService, RepoIntrospectService, PortAllocatorService, IngressService, IngressOps, UpdateCheckService, DockerDeployTarget, EcsDeployTarget, EcsBuilderService, RemovedDeploymentsService, PortainerImportService],
+  providers: [ReplicatorService, DeploymentService, RepoIntrospectService, PortAllocatorService, IngressService, IngressOps, UpdateCheckService, DeletionHoldService, DockerDeployTarget, EcsDeployTarget, EcsBuilderService, RemovedDeploymentsService, PortainerImportService],
   // Exported so the shared tool catalog (assistant / MCP) can read apps, deployments, update
   // status, and drive deploy / redeploy / teardown / ingress (Computer-only write tools).
   // PortAllocatorService is also used by stack restore's port preflight — one

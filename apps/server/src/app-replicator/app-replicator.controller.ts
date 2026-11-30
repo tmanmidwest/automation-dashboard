@@ -171,8 +171,16 @@ export class AppReplicatorController {
   @Delete('deployments/:id')
   @RequirePermissions('replicator:write')
   @SessionOnly()
-  remove(@Param('id') id: string, @CurrentUser() user: SessionUser) {
-    return this.deployments.remove(id, { actorId: user.id, actorEmail: user.email });
+  remove(@Param('id') id: string, @Query('now') now: string | undefined, @CurrentUser() user: SessionUser) {
+    // Starts the delayed-deletion hold (default 3 min); `?now=true` skips the wait.
+    return this.deployments.requestRemove(id, { actorId: user.id, actorEmail: user.email }, { immediate: now === 'true' || now === '1' });
+  }
+
+  @Post('deployments/:id/cancel-delete')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  cancelRemove(@Param('id') id: string, @CurrentUser() user: SessionUser) {
+    return this.deployments.cancelRemove(id, { actorId: user.id, actorEmail: user.email });
   }
 
   // ── Recently removed (restore) ──

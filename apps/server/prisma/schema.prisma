@@ -487,12 +487,18 @@ model ReplicatorDeployment {
   availableCommit  String?
   /// ECS teardown handles (EcsDeploymentRefs) as JSON; null for a Docker deployment.
   ecs              Json?
+  /// Delayed-deletion hold: when set, the deployment is torn down once this time
+  /// passes (DeletionHoldService sweep). Cleared by Cancel. Null = not scheduled.
+  deleteAt         DateTime?
+  /// Who scheduled the pending deletion (email), for the row + audit trail.
+  deleteRequestedBy String?
   createdAt        DateTime            @default(now())
   updatedAt        DateTime            @updatedAt
   ingress          ReplicatorIngress[]
 
   @@index([appId])
   @@index([dockerInstanceId])
+  @@index([deleteAt])
 }
 
 /// What a removed App Replicator deployment looked like, kept so it can be put

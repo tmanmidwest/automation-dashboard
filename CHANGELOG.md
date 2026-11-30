@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **App Replicator: a 3-minute hold before a deployment is deleted.** Confirming Delete now
+  schedules the teardown instead of running it. The row shows a live countdown with **Cancel
+  deletion** and **Delete now**, and the app card shows a "pending deletion" chip. The hold is
+  stored in the database, so a Cerebro restart during it neither loses nor skips it. Redeploy,
+  edit and ingress are blocked while held. The assistant/MCP teardown tool uses the same hold, and
+  a new `cancel_replicator_deletion` tool cancels it (migration 0062).
 - **Import from Portainer** (App Replicator, step 1 of 3, docs/portainer-import.md). A new read-only
   **Portainer** connector lists your Portainer stacks. App Replicator → **Import from Portainer**
   reads a stack's compose from Portainer's editor, its env and Git settings, and drafts an app for
