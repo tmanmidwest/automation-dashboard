@@ -1,9 +1,11 @@
 import { Body, Controller, Delete, Get, Param, Post, Query } from '@nestjs/common';
-import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
-import type { ActNowList, ActNowSummary, SessionUser } from '@cerebro/shared';
+import { IsBoolean, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import type { ActNowList, ActNowSummary, ImageFixRun, SessionUser } from '@cerebro/shared';
 import { CurrentUser } from '../auth/decorators';
 import { AuditService } from '../logging/audit.service';
 import { ActNowService } from './act-now.service';
+import { ImageFixRunService, type ImageFixBackupPlan } from './image-fix-run.service';
+import { RequirePermissions, SessionOnly } from '../auth/decorators';
 
 class SnoozeDto {
   @IsString()
@@ -21,6 +23,15 @@ class SnoozeDto {
   note?: string;
 }
 
+class ImageFixApplyDto {
+  @IsString()
+  @MaxLength(500)
+  key!: string;
+
+  @IsBoolean()
+  backupFirst!: boolean;
+}
+
 /**
  * Act Now worklist (docs/act-now.md). Open to anyone signed in; each source is read only
  * with its own permission (fabric:read updates, connectors:read posture, backup:read backups).
@@ -30,7 +41,29 @@ export class ActNowController {
   constructor(
     private readonly actNow: ActNowService,
     private readonly audit: AuditService,
+    private readonly imageFixes: ImageFixRunService,
   ) {}
+
+  /** Fix card: which stacks the Update button would back up first, and whether each has a backup. */
+  @Get('image-fix/backups')
+  @RequirePermissions('connectors:read')
+  imageFixBackups(@Query('key') key: string, @CurrentUser() user: SessionUser): Promise<ImageFixBackupPlan> {
+    return this.imageFixes.backupPlan(user, key);
+  }
+
+  /** Fix card's Update button: back up (optional), recreate with a fresh pull, rescan. Returns the run to poll. */
+  @Post('image-fix/apply')
+  @RequirePermissions('connectors:action')
+  @SessionOnly()
+  applyImageFix(@Body() dto: ImageFixApplyDto, @CurrentUser() user: SessionUser): Promise<ImageFixRun> {
+    return this.imageFixes.start(user, dto.key, dto.backupFirst);
+  }
+
+  @Get('image-fix/runs/:id')
+  @RequirePermissions('connectors:read')
+  imageFixRun(@Param('id') id: string): ImageFixRun {
+    return this.imageFixes.get(id);
+  }
 
   @Get()
   list(@CurrentUser() user: SessionUser, @Query('refresh') refresh?: string): Promise<ActNowList> {

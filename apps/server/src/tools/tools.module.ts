@@ -1,3 +1,4 @@
+import { TopologyModule } from '../topology/topology.module';
 import { Module } from '@nestjs/common';
 import { ConnectorsModule } from '../connectors/connectors.module';
 import { MonitorsModule } from '../monitors/monitors.module';
@@ -16,7 +17,7 @@ import { ToolCatalogService } from './tool-catalog.service';
  * bodies call into. See docs/assistant-computer.md.
  */
 @Module({
-  imports: [ConnectorsModule, MonitorsModule, TimelineModule, AutomationsModule, NotificationsModule, AppReplicatorModule, StackBackupModule, OsUpdatesModule, ActNowModule],
+  imports: [ConnectorsModule, MonitorsModule, TimelineModule, AutomationsModule, NotificationsModule, AppReplicatorModule, StackBackupModule, OsUpdatesModule, ActNowModule, TopologyModule],
   providers: [ToolCatalogService],
   exports: [ToolCatalogService],
 })

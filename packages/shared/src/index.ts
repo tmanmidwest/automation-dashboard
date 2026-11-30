@@ -18,3 +18,4 @@ export * from './agent-catalog';
 export * from './local-login';
 export * from './topology';
 export * from './act-now';
+export * from './image-fix';

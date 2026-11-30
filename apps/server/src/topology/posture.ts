@@ -621,6 +621,12 @@ const shodanUrl = (ip: string) => `https://www.shodan.io/host/${encodeURICompone
 
 // ── container image CVEs (Trivy results + CISA KEV) ────────────────────────
 
+/** What a container runs, by name. Docker shows a bare sha256 once the tag moved to a newer pull; name the repo then. */
+function shownImage(image: string | null, repoDigest: string): string {
+  if (image && !/^sha256:[0-9a-f]+$/i.test(image)) return image;
+  return `${repoDigest.split('@')[0]} (older image; its tag now points to a newer pull)`;
+}
+
 function imageCveFindings(input: BuildInput, graph: TopologyGraph, scans: Record<string, ImageScanResult>, intel: OutsideInData | null): PostureFinding[] {
   const out: PostureFinding[] = [];
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
@@ -636,7 +642,7 @@ function imageCveFindings(input: BuildInput, graph: TopologyGraph, scans: Record
     if (!scan || scan.error) continue;
     const nodeId = `ctr:${d.inst.id}:${c.id.slice(0, 12)}`;
     const node = byId.get(nodeId);
-    rows.push({ label: c.name || node?.label || c.id.slice(0, 12), nodeId: node ? nodeId : undefined, exposed: fromInternet.has(nodeId), scan, image: str(c.details?.image) ?? rd!, host: d.inst.name });
+    rows.push({ label: c.name || node?.label || c.id.slice(0, 12), nodeId: node ? nodeId : undefined, exposed: fromInternet.has(nodeId), scan, image: shownImage(str(c.details?.image), rd!), host: d.inst.name });
   }
   const top = (s: ImageScanResult, pred: (v: ImageScanResult['vulns'][number]) => boolean) => s.vulns.find(pred);
   const example = (v?: ImageScanResult['vulns'][number]) => (v ? `e.g. ${v.id} in ${v.pkg} ${v.installed}${v.fixed ? ` → ${v.fixed}` : ' (no fix yet)'}` : '');
@@ -657,8 +663,12 @@ function imageCveFindings(input: BuildInput, graph: TopologyGraph, scans: Record
         why: "These CVEs are on CISA's Known Exploited Vulnerabilities list: attackers are using them now." + (kevRows.some((x) => x.r.exposed) ? ' At least one of these containers is reachable from the internet.' : ''),
         fix: 'Update the image (pull a newer tag or digest and recreate the container). If no fixed release exists yet, limit who can reach the container.',
         affected: kevRows.map(({ r, kev }) => {
+          // Name the package in the image. CISA's title names the product it filed the CVE under
+          // (often "Google Chromium" for a shared library), which reads as if Chromium were inside.
+          const v = r.scan.vulns.find((x) => x.id.toUpperCase() === kev[0].toUpperCase());
           const k = intel.kev.get(kev[0].toUpperCase());
-          return { label: r.label, nodeId: r.nodeId, url: nvd(kev[0]), note: `${kev.join(', ')}${k?.vulnerabilityName ? ` (${k.vulnerabilityName})` : ''} · ${r.image} · on ${r.host}${r.exposed ? ' · internet-facing' : ''}`, kev: true, ...(r.exposed ? { exposed: true } : {}) };
+          const what = v ? ` in ${v.pkg} ${v.installed}${v.fixed ? ` (fixed in ${v.fixed})` : ' (no fix yet)'}` : k?.vulnerabilityName ? ` (CISA: ${k.vulnerabilityName})` : '';
+          return { label: r.label, nodeId: r.nodeId, url: nvd(kev[0]), note: `${kev.join(', ')}${what} · ${r.image} · on ${r.host}${r.exposed ? ' · internet-facing' : ''}`, kev: true, ...(r.exposed ? { exposed: true } : {}) };
         }),
         source: 'Trivy + CISA KEV',
         kevCves: [...new Set(kevRows.flatMap((x) => x.kev.map((id) => id.toUpperCase())))],

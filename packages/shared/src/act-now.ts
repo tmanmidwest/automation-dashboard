@@ -1,3 +1,4 @@
+import type { ImageFix } from './image-fix';
 // Act Now — one worst-first worklist over Health → Updates, Posture and Stack Backups.
 // See docs/act-now.md.
 
@@ -39,7 +40,7 @@ export interface ActNowLink {
 
 /** How this item is set aside: each source keeps its own snooze where it has one. */
 export type ActNowSnoozeVia =
-  | { kind: 'act-now'; permission: 'fabric:manage' | 'backup:write' }
+  | { kind: 'act-now'; permission: 'fabric:manage' | 'backup:write' | 'connectors:action' }
   /** POST /api/posture/findings/:id/items with these labels. */
   | { kind: 'posture'; findingId: string; labels: string[] }
   /** PUT /api/stack-backup/coverage/:instanceId/:stackName/ignore ("no backup on purpose"). */
@@ -75,6 +76,8 @@ export interface ActNowItem {
   snooze: ActNowSnoozeVia;
   /** Set when the source data is old, e.g. "Last checked 3 days ago". */
   staleNote?: string;
+  /** Vulnerable container images: the fix card (what to do, how risky, the Update button). */
+  imageFix?: ImageFix;
   /** Only on items in `snoozed`: until when and by whom. */
   snoozed?: { until: string | null; note?: string | null; by?: string | null; at?: string | null };
 }

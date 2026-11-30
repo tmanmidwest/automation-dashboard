@@ -906,6 +906,9 @@ export class DockerConnector implements Connector {
           const rd = c.ImageID ? repoDigests.get(c.ImageID) : undefined;
           if (rd) r.details = { ...r.details, repo_digest: rd };
           if (c.Id && updates.get(c.Id) === true) r.tags = { ...r.tags, updates: 'available' };
+          // Fix cards (topology/image-fix.ts) tell "runs the newest image" apart from "couldn't check".
+          const known = c.Id ? updates.get(c.Id) : undefined;
+          if (typeof known === 'boolean') r.details = { ...r.details, update_available: known };
           return r;
         })
         .sort((a, b) => a.name.localeCompare(b.name));

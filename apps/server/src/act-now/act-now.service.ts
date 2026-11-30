@@ -20,6 +20,8 @@ import {
   compareItems,
   exposedNodeIds,
   hiddenCounts,
+  IMAGE_FIX_REPLACES,
+  imageFixItems,
   postureItems,
   updateItems,
   type BackupIn,
@@ -103,10 +105,15 @@ export class ActNowService {
   }
 
   async unsnooze(user: SessionUser, key: string): Promise<{ ok: true }> {
-    const perm = key.startsWith('update:') ? 'fabric:manage' : 'backup:write';
+    const perm = key.startsWith('update:') ? 'fabric:manage' : key.startsWith('image-fix:') ? 'connectors:action' : 'backup:write';
     this.requirePerm(user, perm);
     await this.prisma.actNowState.deleteMany({ where: { key } });
     return { ok: true };
+  }
+
+  /** Drop the cached lists so the next read rebuilds (after an Update run). */
+  invalidate(): void {
+    this.cache.clear();
   }
 
   private requirePerm(user: SessionUser, p: Permission) {
@@ -176,10 +183,26 @@ export class ActNowService {
 
     await run('posture', perms.posture, async () => {
       if (!peek) throw new Error('The security checks are still building. This list fills in within a minute or two.');
-      const r = postureItems(peek.graph.findings ?? [], exposed, now);
+      const findings = peek.graph.findings ?? [];
+      const fixes = peek.graph.imageFixes;
+      // Fix cards stand in for the grouped image CVE findings (those stay on the Posture page).
+      const r = postureItems(findings, exposed, now, fixes ? IMAGE_FIX_REPLACES : new Set());
       all.push(...r.items);
       postureSetAside.push(...r.setAside);
       lowerSeverityFindings = r.lowerSeverity;
+      if (fixes) {
+        // A card's "since" is when Posture first saw any of its containers with these CVEs.
+        const seen = new Map<string, string>();
+        for (const f of findings.filter((x) => IMAGE_FIX_REPLACES.has(x.id)))
+          for (const a of f.affected) if (a.firstSeenAt && (!seen.has(a.label) || a.firstSeenAt < seen.get(a.label)!)) seen.set(a.label, a.firstSeenAt);
+        const since = new Map<string, string>();
+        for (const fx of fixes) {
+          const ts = fx.containers.map((c) => seen.get(c.name)).filter((x): x is string => !!x).sort();
+          if (ts.length) since.set(fx.key, ts[0]);
+        }
+        const fi = imageFixItems(fixes, since, now);
+        all.push(...fi.items);
+      }
       return peek.builtAt.toISOString();
     });
 
