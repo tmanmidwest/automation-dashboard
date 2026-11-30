@@ -8,6 +8,7 @@ import type { ImageScanSummary } from '@cerebro/shared';
 import { SettingsService } from '../settings/settings.service';
 import { LoggingService } from '../logging/logging.service';
 import { ConnectorInstanceService } from '../connectors/connector-instance.service';
+import { KevService } from '../vuln-intel/kev.service';
 
 /**
  * CVE scan of the container images that are running, with Trivy (bundled in the Cerebro
@@ -22,8 +23,13 @@ const RESULTS_KEY = 'posture.imageScan.results';
 /** Rescan an unchanged digest after this long (the CVE database moves even when the image doesn't). */
 const RESCAN_MS = 24 * 3600_000;
 const SCAN_TIMEOUT_MS = 5 * 60_000;
-/** Keep this many CVEs per image (worst first); counts are always complete. */
-const KEEP_VULNS = 40;
+/** Keep detail for this many critical/high CVEs per image (worst first); counts are always complete. */
+const KEEP_VULNS = 150;
+/**
+ * Bumped when a scan keeps new fields. Results from an older format are rescanned on the next
+ * run, so fix cards get package detail without waiting for the 24h rescan.
+ */
+export const SCAN_FORMAT = 2;
 
 export interface ImageVuln {
   id: string;
@@ -32,6 +38,12 @@ export interface ImageVuln {
   fixed?: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'UNKNOWN';
   title?: string;
+  /** Trivy's class: OS packages from the base image, or language packages (the app's own libraries). */
+  cls?: 'os' | 'lang';
+  /** Trivy's type: "alpine", "debian", "npm", "gobinary", "jar", "python-pkg"… */
+  type?: string;
+  /** Trivy's status: "fixed", "affected", "will_not_fix", "fix_deferred", "end_of_life". */
+  status?: string;
 }
 
 export interface ImageScanResult {
@@ -42,6 +54,13 @@ export interface ImageScanResult {
   /** Every CVE id found (any severity), for the CISA KEV cross-check. */
   ids: string[];
   error?: string;
+  /** SCAN_FORMAT the result was written with (absent on the first format). */
+  v?: number;
+  /** Base OS, e.g. { family: "alpine", name: "3.20.3" }; eosl when it no longer gets fixes. */
+  os?: { family: string; name: string; eosl?: boolean };
+  /** org.opencontainers.image.version / .source labels. */
+  appVersion?: string;
+  source?: string;
 }
 
 interface Stored {
@@ -57,6 +76,7 @@ export class ImageScanService {
     private readonly settings: SettingsService,
     private readonly logging: LoggingService,
     private readonly instances: ConnectorInstanceService,
+    private readonly kev: KevService,
   ) {}
 
   private running: Promise<void> | null = null;
@@ -131,7 +151,7 @@ export class ImageScanService {
     const stored = (await this.settings.get<Stored>(RESULTS_KEY)) ?? { results: {} };
     const results: Record<string, ImageScanResult> = {};
     const now = Date.now();
-    const todo = refs.filter((r) => force || !stored.results?.[r] || stored.results[r].error || now - new Date(stored.results[r].scannedAt).getTime() > RESCAN_MS);
+    const todo = refs.filter((r) => force || !stored.results?.[r] || stored.results[r].error || (stored.results[r].v ?? 1) < SCAN_FORMAT || now - new Date(stored.results[r].scannedAt).getTime() > RESCAN_MS);
     for (const r of refs) if (!todo.includes(r) && stored.results?.[r]) results[r] = stored.results[r];
     this.progress = { done: 0, total: todo.length };
 
@@ -153,7 +173,9 @@ export class ImageScanService {
           ['image', '--image-src', 'remote', '--scanners', 'vuln', '--format', 'json', '--quiet', '--skip-db-update', '--cache-dir', cacheDir, '--timeout', '4m', ref],
           cacheDir,
         );
-        results[ref] = parseTrivy(ref, out);
+        // Known-exploited CVEs keep their package detail whatever their severity. Only the list
+        // already loaded for Posture is used (no lookup of its own, so the outside-in switch holds).
+        results[ref] = parseTrivy(ref, out, this.kev.peek());
       } catch (err) {
         results[ref] = { ref, scannedAt: new Date().toISOString(), counts: { critical: 0, high: 0, medium: 0, low: 0, fixable: 0 }, vulns: [], ids: [], error: (err instanceof Error ? err.message : String(err)).slice(0, 300) };
       }
@@ -197,30 +219,61 @@ export class ImageScanService {
   }
 }
 
-/** Trivy JSON → counts + the worst CVEs (deduped by CVE + package). */
-export function parseTrivy(ref: string, json: string): ImageScanResult {
-  const j = JSON.parse(json || '{}') as { Results?: { Vulnerabilities?: { VulnerabilityID?: string; PkgName?: string; InstalledVersion?: string; FixedVersion?: string; Severity?: string; Title?: string }[] }[] };
+interface TrivyJson {
+  Metadata?: {
+    OS?: { Family?: string; Name?: string; EOSL?: boolean };
+    ImageConfig?: { config?: { Labels?: Record<string, string> | null } };
+  };
+  Results?: {
+    Class?: string;
+    Type?: string;
+    Vulnerabilities?: { VulnerabilityID?: string; PkgName?: string; InstalledVersion?: string; FixedVersion?: string; Severity?: string; Title?: string; Status?: string }[];
+  }[];
+}
+
+/**
+ * Trivy JSON → counts + the worst CVEs (deduped by CVE + package). Detail is kept for every
+ * critical and high CVE (up to KEEP_VULNS) and for every CVE on `kev`, whatever its severity.
+ */
+export function parseTrivy(ref: string, json: string, kev?: Map<string, unknown> | null): ImageScanResult {
+  const j = JSON.parse(json || '{}') as TrivyJson;
   const seen = new Map<string, ImageVuln>();
   for (const r of j.Results ?? []) {
+    const cls = r.Class === 'os-pkgs' ? 'os' : r.Class === 'lang-pkgs' ? 'lang' : undefined;
     for (const v of r.Vulnerabilities ?? []) {
       if (!v.VulnerabilityID) continue;
       const key = `${v.VulnerabilityID}|${v.PkgName}`;
       if (seen.has(key)) continue;
       const sev = (String(v.Severity ?? 'UNKNOWN').toUpperCase() as ImageVuln['severity']) in SEV_ORDER ? (String(v.Severity).toUpperCase() as ImageVuln['severity']) : 'UNKNOWN';
-      seen.set(key, { id: v.VulnerabilityID, pkg: v.PkgName ?? '?', installed: v.InstalledVersion ?? '?', fixed: v.FixedVersion || undefined, severity: sev, title: v.Title?.slice(0, 160) });
+      seen.set(key, {
+        id: v.VulnerabilityID, pkg: v.PkgName ?? '?', installed: v.InstalledVersion ?? '?', fixed: v.FixedVersion || undefined, severity: sev, title: v.Title?.slice(0, 160),
+        ...(cls ? { cls } : {}), ...(r.Type ? { type: r.Type } : {}), ...(v.Status ? { status: v.Status } : {}),
+      });
     }
   }
+  const labels = j.Metadata?.ImageConfig?.config?.Labels ?? {};
+  const os = j.Metadata?.OS?.Family ? { family: j.Metadata.OS.Family, name: j.Metadata.OS.Name ?? '', ...(j.Metadata.OS.EOSL ? { eosl: true } : {}) } : undefined;
+  const isKev = (v: ImageVuln) => !!kev?.has(v.id.toUpperCase());
   const all = [...seen.values()];
   const count = (s: string) => all.filter((v) => v.severity === s).length;
+  const appVersion = labels['org.opencontainers.image.version']?.slice(0, 80);
+  const source = labels['org.opencontainers.image.source']?.slice(0, 300);
   return {
     ref,
+    v: SCAN_FORMAT,
     scannedAt: new Date().toISOString(),
+    ...(os ? { os } : {}),
+    ...(appVersion ? { appVersion } : {}),
+    ...(source && /^https?:\/\//.test(source) ? { source } : {}),
     counts: { critical: count('CRITICAL'), high: count('HIGH'), medium: count('MEDIUM'), low: count('LOW'), fixable: all.filter((v) => v.fixed).length },
-    // Detail for the worst ones (fixable first); `ids` keeps every CVE for the KEV check.
-    vulns: all
-      .filter((v) => v.severity === 'CRITICAL' || v.severity === 'HIGH')
-      .sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || Number(!a.fixed) - Number(!b.fixed) || a.id.localeCompare(b.id))
-      .slice(0, KEEP_VULNS),
+    // Detail for the worst ones (fixable first) plus every known-exploited one; `ids` keeps every CVE for the KEV check.
+    vulns: [
+      ...all
+        .filter((v) => (v.severity === 'CRITICAL' || v.severity === 'HIGH') && !isKev(v))
+        .sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || Number(!a.fixed) - Number(!b.fixed) || a.id.localeCompare(b.id))
+        .slice(0, KEEP_VULNS),
+      ...all.filter(isKev),
+    ].sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || Number(!a.fixed) - Number(!b.fixed) || a.id.localeCompare(b.id)),
     ids: [...new Set(all.map((v) => v.id))].sort(),
   };
 }

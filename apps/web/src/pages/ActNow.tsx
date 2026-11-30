@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, Clock, ExternalLink, Globe, RefreshCw, ShieldCheck } from 'lucide-react';
+import { ImageFixPanel } from '@/components/ImageFixPanel';
 import {
   ACT_NOW_SOURCE_LABEL,
   ACT_NOW_TIER_LABEL,
@@ -274,12 +275,16 @@ function Detail({ item, can, onBack, onChanged }: { item: ActNowItem; can: (p: P
         <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Why it’s here</h3>
         <p className="text-sm leading-relaxed max-w-prose">{item.why}</p>
       </section>
-      <section className="flex flex-col gap-1">
-        <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">How to fix</h3>
-        <p className="text-sm leading-relaxed max-w-prose">{item.fix}</p>
-      </section>
+      {item.imageFix ? (
+        <ImageFixPanel fix={item.imageFix} can={can} onDone={onChanged} />
+      ) : (
+        <section className="flex flex-col gap-1">
+          <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">How to fix</h3>
+          <p className="text-sm leading-relaxed max-w-prose">{item.fix}</p>
+        </section>
+      )}
 
-      {!!item.kevCves.length && (
+      {!!item.kevCves.length && !item.imageFix && (
         <section className="flex flex-col gap-1">
           <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Known-exploited CVEs</h3>
           <div className="flex flex-wrap gap-1.5">
@@ -294,7 +299,7 @@ function Detail({ item, can, onBack, onChanged }: { item: ActNowItem; can: (p: P
 
       {!!item.evidence.length && (
         <section className="flex flex-col gap-1.5">
-          <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">Details</h3>
+          <h3 className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">{item.imageFix ? 'Containers' : 'Details'}</h3>
           <div className="rounded-md border border-border divide-y divide-border">
             {item.evidence.map((e, i) => {
               const inner = (

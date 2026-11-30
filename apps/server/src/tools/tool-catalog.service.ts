@@ -27,6 +27,7 @@ import { StackBackupSetService } from '../stack-backup/stack-backup-set.service'
 import { StackRestoreService } from '../stack-backup/stack-restore.service';
 import { OsUpdatesService } from '../os-updates/os-updates.service';
 import { ActNowService } from '../act-now/act-now.service';
+import { TopologyService } from '../topology/topology.service';
 
 /**
  * One tool in the shared catalog: a name, an LLM-facing description, a zod input shape,
@@ -82,6 +83,7 @@ export class ToolCatalogService {
     private readonly stackBackupSets: StackBackupSetService,
     private readonly osUpdates: OsUpdatesService,
     private readonly actNow: ActNowService,
+    private readonly topology: TopologyService,
   ) {}
 
   /** Every tool the given user is permitted to use. */
@@ -397,7 +399,29 @@ export class ToolCatalogService {
         run: async ({ limit, refresh }) => {
           const l = await this.actNow.list(user, { fresh: refresh === true });
           const n = Math.min(Math.max(Number(limit) || 25, 1), 200);
-          return { ...l, items: l.items.slice(0, n), more: Math.max(0, l.items.length - n) };
+          // Fix cards carry every serious CVE; keep the list short and point at get_image_fix.
+          const slim = (i: (typeof l.items)[number]) => (i.imageFix ? { ...i, imageFix: { ...i.imageFix, vulns: i.imageFix.vulns.slice(0, 8), moreVulns: Math.max(0, i.imageFix.vulns.length - 8) } } : i);
+          return { ...l, items: l.items.slice(0, n).map(slim), snoozed: l.snoozed.map(slim), more: Math.max(0, l.items.length - n) };
+        },
+      });
+    }
+
+    // ── Fix cards for vulnerable container images (connectors:read) — docs/act-now.md#fix-cards ──
+    if (has('connectors:read')) {
+      read({
+        name: 'get_image_fix',
+        description:
+          'The fix card for one vulnerable container image: every container running it (host, stack, internet-facing, whether a newer image is published for its tag), every known-exploited, critical and high CVE with its package, installed and fixed version and where it lives (base system, app libraries, or the product itself), and the suggested plan (refresh / newer-tag / wait / investigate) with its risk and what to check. Pass the image as shown on Act Now (e.g. "postgres:16-alpine") or a card key. Without an image, lists every card in one line each.',
+        permission: 'connectors:read',
+        inputSchema: { image: z.string().optional().describe('Image name ("postgres:16-alpine") or card key ("image:postgres:16-alpine")') },
+        run: async ({ image }) => {
+          const peek = await this.topology.peek();
+          if (!peek) return { message: 'The security checks are still building. Try again in a minute or two.' };
+          const fixes = peek.graph.imageFixes ?? [];
+          const q = String(image ?? '').trim().toLowerCase();
+          if (!q) return fixes.map((f) => ({ key: f.key, image: f.image, containers: f.containers.length, hosts: f.hosts, exposed: f.exposed, counts: f.counts, action: f.plan.action, risk: f.plan.risk }));
+          const hit = fixes.find((f) => f.key.toLowerCase() === q || f.image.toLowerCase() === q) ?? fixes.find((f) => f.image.toLowerCase().includes(q));
+          return hit ?? { message: `No fix card for "${image}". Call get_image_fix without an image to list them.` };
         },
       });
     }

@@ -5,6 +5,8 @@ import {
   type ActNowHidden,
   type ActNowItem,
   type ActNowTier,
+  type ImageFix,
+  IMAGE_FIX_LAYER_LABEL,
   type OsUpdateMode,
   type OsUpdatePackage,
   type OsUpdatePriority,
@@ -186,12 +188,15 @@ const SKIP_POSTURE = (id: string) => id.startsWith('os-') || id.startsWith('back
 const VZDUMP = (id: string) => id.startsWith('backup-missing:') || id.startsWith('backup-stale:');
 const isOpen = (a: PostureFinding['affected'][number]) => !a.status || a.status === 'open';
 
-export function postureItems(findings: PostureFinding[], exposedNodes: Set<string>, now: Date = new Date()): { items: ActNowItem[]; setAside: ActNowItem[]; lowerSeverity: number } {
+/** Image CVE findings that fix cards replace on the list (they stay on the Posture page). */
+export const IMAGE_FIX_REPLACES = new Set(['image-cve-kev', 'image-cve-critical']);
+
+export function postureItems(findings: PostureFinding[], exposedNodes: Set<string>, now: Date = new Date(), skip: Set<string> = new Set()): { items: ActNowItem[]; setAside: ActNowItem[]; lowerSeverity: number } {
   const items: ActNowItem[] = [];
   const setAside: ActNowItem[] = [];
   let lowerSeverity = 0;
   for (const f of findings) {
-    if (f.status === 'fixed' || f.resolvedAt || SKIP_POSTURE(f.id)) continue;
+    if (f.status === 'fixed' || f.resolvedAt || SKIP_POSTURE(f.id) || skip.has(f.id)) continue;
     const open = f.affected.filter(isOpen);
     const pool = open.length ? open : f.affected;
     if (!pool.length) continue;
@@ -253,6 +258,72 @@ export function postureItems(findings: PostureFinding[], exposedNodes: Set<strin
     }
   }
   return { items, setAside, lowerSeverity };
+}
+
+// ── Vulnerable container images (fix cards) ────────────────────────────────
+
+const ACTION_TITLE: Record<ImageFix['plan']['action'], (f: ImageFix) => string> = {
+  refresh: (f) => `Update ${f.image} on ${plural(f.containers.filter((c) => c.updatable).length || f.containers.length, 'container')}`,
+  'newer-tag': (f) => `${f.image} needs a newer tag or rebuild`,
+  wait: (f) => `${f.image}: no fix published yet`,
+  investigate: (f) => `Check ${f.image} for a newer image`,
+};
+
+/**
+ * One item per image fix card (topology/image-fix.ts). Tiers follow the posture rules:
+ * known-exploited goes to 1 (internet-facing) or 2; a fixable critical goes to 4. Images
+ * with only high-severity problems are counted, not listed.
+ */
+export function imageFixItems(fixes: ImageFix[], since: Map<string, string>, now: Date = new Date()): { items: ActNowItem[]; lower: number } {
+  const items: ActNowItem[] = [];
+  let lower = 0;
+  for (const f of fixes) {
+    const kev = f.counts.kev > 0;
+    const critFix = f.vulns.some((v) => v.severity === 'CRITICAL' && v.fixed);
+    if (!kev && !critFix) {
+      lower += 1;
+      continue;
+    }
+    const tier: ActNowTier = kev ? (f.exposed ? 1 : 2) : 4;
+    const kevCves = [...new Set([...f.vulns.filter((v) => v.kev).map((v) => v.id.toUpperCase()), ...f.kevWithoutDetail])].sort();
+    const layers = (['base', 'app', 'product'] as const).filter((l) => f.counts[l] > 0).map((l) => IMAGE_FIX_LAYER_LABEL[l].toLowerCase());
+    const reason = [
+      kev ? plural(kevCves.length, 'known-exploited CVE') : null,
+      f.counts.critical ? `${f.counts.critical} critical` : null,
+      f.exposed ? 'internet-facing' : null,
+      layers.length ? `in ${layers.join(' + ')}` : null,
+      f.plan.action === 'refresh' ? 'newer image published' : f.plan.action === 'wait' ? 'no fix yet' : null,
+    ].filter(Boolean).join(' · ');
+    const first = since.get(f.key) ?? null;
+    items.push(finish({
+      key: `image-fix:${f.key}`,
+      tier,
+      source: 'posture',
+      title: ACTION_TITLE[f.plan.action](f),
+      reason,
+      why: kev
+        ? `${kevCves.length === 1 ? 'A CVE in this image is' : 'CVEs in this image are'} on CISA's Known Exploited Vulnerabilities list: attackers are using ${kevCves.length === 1 ? 'it' : 'them'} now.${f.exposed ? ' At least one of these containers is reachable from the internet.' : ''}`
+        : `Critical vulnerabilities with a published fix.${f.exposed ? ' At least one of these containers is reachable from the internet.' : ''}`,
+      fix: f.plan.summary,
+      since: first,
+      epss: null,
+      cvss: null,
+      kevCves,
+      exposed: f.exposed,
+      count: f.containers.length,
+      hosts: f.hosts,
+      evidence: f.containers.slice(0, 15).map((c) => ({
+        label: c.name,
+        note: [`on ${c.host}`, c.stack ? `stack ${c.stack}` : null, c.updateAvailable === true ? 'newer image published' : c.tagMoved ? 'newer image already pulled' : c.updateAvailable === false ? 'runs the newest image for its tag' : null].filter(Boolean).join(' · '),
+        url: c.nodeId ? `/map?node=${encodeURIComponent(c.nodeId)}` : undefined,
+        exposed: c.exposed || undefined,
+      })),
+      links: [{ label: 'Open in Posture', to: `/posture?f=${kev ? 'image-cve-kev' : 'image-cve-critical'}` }, { label: 'Docker Fleet', to: '/docker-fleet' }],
+      snooze: { kind: 'act-now', permission: 'connectors:action' },
+      imageFix: f,
+    }, now));
+  }
+  return { items, lower };
 }
 
 // ── Backups ────────────────────────────────────────────────────────────────

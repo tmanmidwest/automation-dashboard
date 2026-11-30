@@ -8,6 +8,7 @@ import { effectiveSshHost } from '../connectors/docker/docker-ssh';
 import { SettingsService } from '../settings/settings.service';
 import { buildTopology, type BuildInput, type InstRef } from './topology.builder';
 import type { HibpBreach } from './hibp.service';
+import { buildImageFixes } from './image-fix';
 import { buildFindings, ctDomains, npmNameGuards, sortFindings, eolProducts, productVersions, wanIps, type CtInput, type VersionCveInput } from './posture';
 import { PostureTrackingService } from './posture-tracking.service';
 import { OutsideInService } from './outside-in.service';
@@ -114,7 +115,8 @@ export class TopologyService {
     // Item snoozes / accepted risks are applied per request, so they show up without a rebuild.
     // Scan status is live too (progress while a scan runs).
     const imageScan = await this.imageScan.summary().catch(() => g.imageScan);
-    return { ...g, imageScan, findings: await this.tracking.annotate(g.findings ?? [], g) };
+    // Fix cards are read by Act Now (peek()); the map doesn't need them.
+    return { ...g, imageScan, imageFixes: undefined, findings: await this.tracking.annotate(g.findings ?? [], g) };
   }
 
   /**
@@ -172,6 +174,19 @@ export class TopologyService {
   }
 
   /** Start a scan of every running image now (returns at once; the map shows progress). */
+  /**
+   * After Act Now's Update button recreated containers: re-read those hosts' containers, scan
+   * the new digests (only unscanned ones), then rebuild so the fix cards show what is left.
+   */
+  async rescanAfterUpdate(instanceIds: string[]): Promise<void> {
+    for (const id of new Set(instanceIds)) await this.instances.listResources(id, 'container').catch(() => undefined);
+    // A scan already running may have started before the update: run once more for the new digests.
+    await this.imageScan.scanAll(false);
+    await this.imageScan.scanAll(false);
+    this.cache = null;
+    await this.rebuild(true).catch(() => undefined);
+  }
+
   async scanImagesNow(): Promise<void> {
     this.cache = null;
     void this.imageScan.scanAll(true).then(() => { this.cache = null; }).catch(() => undefined);
@@ -283,11 +298,14 @@ export class TopologyService {
         this.step('findings', 'running');
         try {
           graph.findings = buildFindings(input, graph, new Date(), intel, scans, versionCves, ct, hibp);
+          // One fix card per vulnerable image, for Act Now (docs/act-now.md#fix-cards).
+          graph.imageFixes = scans ? buildImageFixes({ input, graph, scans, kev: intel?.kev ?? null }) : undefined;
           // Exposure paths use the findings for their hops; path combos become a finding too.
           graph.exposure = buildExposure(graph, graph.findings, npmNameGuards(input));
           graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture())]);
           this.step('findings', 'done', `${graph.findings.length} finding${graph.findings.length === 1 ? '' : 's'}`);
         } catch (err) {
+          graph.imageFixes = undefined;
           void this.logging.warn('topology', `Posture findings failed: ${err instanceof Error ? err.message : String(err)}`);
           graph.findings = [];
           findingsOk = false;

@@ -7,6 +7,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **Fix cards for vulnerable container images on Act Now.** Instead of "12 containers run an image
+  with an actively exploited vulnerability", Act Now shows one card per image (for example
+  `postgres:16-alpine` on 5 containers across 3 hosts). Each card shows:
+  - Where each CVE lives (base system, the app's libraries, or the product itself) and the real
+    package, installed and fixed versions. CISA's catalogue title is now a side note.
+  - Whether a newer image is published for the tag, or already pulled but the container was never
+    recreated.
+  - A suggested fix with its risk: same-tag refresh, `latest` tags, database images.
+  - Things to check.
+  - An **Update** button that can back up each stack first, recreates the containers with Fleet's
+    safe recreate, then rescans and reports what is left.
+  - New MCP tool `get_image_fix`.
+
+  Image scans now keep package detail for known-exploited CVEs of any severity, plus the base OS
+  and the image's version/source labels. Older results are rescanned on the next scan run.
+  Containers that show only `sha256:` are named from their image digest on Posture. See
+  docs/act-now.md#fix-cards.
 ### Fixed
 - **A stuck apt no longer blocks OS updates silently.** When another apt or dpkg process holds the
   package lock, the run's output now names it (PID, command, how long it has run). If it has been

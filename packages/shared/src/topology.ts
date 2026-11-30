@@ -1,3 +1,4 @@
+import type { ImageFix } from './image-fix';
 /**
  * Architecture map ("topology") — one graph joined across connectors.
  *
@@ -106,6 +107,8 @@ export interface TopologyGraph {
   publicDnsResolver?: string;
   /** Every way in from the internet and what it reaches (see docs/architecture-map.md#exposure-paths). */
   exposure?: ExposureEntry[];
+  /** One fix card per vulnerable container image (docs/act-now.md#fix-cards). */
+  imageFixes?: ImageFix[];
 }
 
 /** A finding as it shows on one hop of an exposure path. */
