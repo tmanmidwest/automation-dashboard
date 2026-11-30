@@ -4,8 +4,11 @@ import { ReplicatorService } from './replicator.service';
 import { DeploymentService } from './deployment.service';
 import { IngressService } from './ingress.service';
 import { UpdateCheckService } from './update-check.service';
+import { RemovedDeploymentsService } from './removed-deployments.service';
+import { PortainerImportService } from './portainer-import.service';
 import type {
   SessionUser, IntrospectRepoInput, RegisterAppInput, DeployInput, RedeployInput, AddIngressInput,
+  PortainerDraftInput, PortainerRegisterInput,
 } from '@cerebro/shared';
 
 /**
@@ -20,6 +23,8 @@ export class AppReplicatorController {
     private readonly deployments: DeploymentService,
     private readonly ingress: IngressService,
     private readonly updates: UpdateCheckService,
+    private readonly removed: RemovedDeploymentsService,
+    private readonly portainer: PortainerImportService,
   ) {}
 
   // ── Catalog ──
@@ -69,6 +74,31 @@ export class AppReplicatorController {
   async removeApp(@Param('id') id: string) {
     await this.replicator.removeApp(id);
     return { ok: true };
+  }
+
+  // ── Import from Portainer (docs/portainer-import.md) ──
+  @Get('import/portainer/stacks')
+  @RequirePermissions('replicator:read')
+  portainerStacks() {
+    return this.portainer.list();
+  }
+
+  /** Read + map one stack into a draft app for review. Writes nothing. */
+  @Post('import/portainer/:instanceId/stacks/:stackId/draft')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  portainerDraft(@Param('instanceId') instanceId: string, @Param('stackId') stackId: string, @Body() body: PortainerDraftInput) {
+    return this.portainer.draft(instanceId, Number(stackId), body ?? {});
+  }
+
+  @Post('import/portainer/:instanceId/stacks/:stackId/register')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  portainerRegister(
+    @Param('instanceId') instanceId: string, @Param('stackId') stackId: string,
+    @Body() body: PortainerRegisterInput, @CurrentUser() user: SessionUser,
+  ) {
+    return this.portainer.register(instanceId, Number(stackId), body, { actorId: user.id, actorEmail: user.email });
   }
 
   // ── Targets / deploy planning ──
@@ -151,6 +181,27 @@ export class AppReplicatorController {
   @SessionOnly()
   cancelRemove(@Param('id') id: string, @CurrentUser() user: SessionUser) {
     return this.deployments.cancelRemove(id, { actorId: user.id, actorEmail: user.email });
+  }
+
+  // ── Recently removed (restore) ──
+  @Get('removed')
+  @RequirePermissions('replicator:read')
+  listRemoved(@Query('checkVolumes') checkVolumes?: string) {
+    return this.removed.list({ checkVolumes: checkVolumes !== 'false' });
+  }
+
+  @Post('removed/:id/restore')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  restoreRemoved(@Param('id') id: string, @CurrentUser() user: SessionUser) {
+    return this.removed.restore(id, { actorId: user.id, actorEmail: user.email });
+  }
+
+  @Delete('removed/:id')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  forgetRemoved(@Param('id') id: string, @CurrentUser() user: SessionUser) {
+    return this.removed.forget(id, { actorId: user.id, actorEmail: user.email });
   }
 
   // ── Ingress (Phase 2) ──

@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored in the database, so a Cerebro restart during it neither loses nor skips it. Redeploy,
   edit and ingress are blocked while held. The assistant/MCP teardown tool uses the same hold, and
   a new `cancel_replicator_deletion` tool cancels it (migration 0062).
+- **Import from Portainer** (App Replicator, step 1 of 3, docs/portainer-import.md). A new read-only
+  **Portainer** connector lists your Portainer stacks. App Replicator → **Import from Portainer**
+  reads a stack's compose from Portainer's editor, its env and Git settings, and drafts an app for
+  review: `stack.env` becomes `.env`, relative bind mounts become the host paths the containers
+  really use, data inside Portainer's own stack folder is flagged, and secret-looking env values
+  go to the vault. **Register** adds it to the catalog; **Deploy a copy** opens the Deploy dialog
+  with the stack's values filled in. Nothing in Portainer or on the host changes. MCP tool
+  `list_portainer_stacks`. Migration `0061_replicator_imported_from`.
+- **First deploys refuse a name another stack on the host already uses** (e.g. one Portainer
+  deployed), since `compose up` under the same name would take over its containers.
 - **Act Now says when no update fixes an image, and what you can do instead.** When nothing newer
   helps, the fix card says **No update fixes this yet** and explains why. It names the tags that
   are the very same image ("wiki:latest is the same image as wiki:2.5.312, wiki:2 and wiki:2.5"),

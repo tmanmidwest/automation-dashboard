@@ -395,6 +395,7 @@ No DB change, no new deps. Server + web + shared build clean.
 | Tool | Scope | Notes |
 |---|---|---|
 | `list_replicator_apps`, `get_replicator_app`, `list_replicator_deployments`, `check_replicator_update` | `replicator:read` | App Replicator catalog + deployment status + git-update check |
+| `list_portainer_stacks` | `replicator:read` | Portainer stacks as App Replicator import candidates (type, host match, import state) |
 | `list_monitor_types` | `monitors:read` | probe manifests, so an agent can build a valid `type` + `config` |
 | `create_monitor`, `update_monitor`, `delete_monitor` | `monitors:write` | full monitor CRUD (`update` is PUT-replace; `delete` destructive) |
 | `create_automation`, `update_automation`, `delete_automation` | `automations:write` | **rule authoring** — see the Phase 5 reversal below |

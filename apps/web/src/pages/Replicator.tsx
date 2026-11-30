@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2 } from 'lucide-react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
   IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, TargetKind,
   DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount, ReplicatorDeleteResult,
+  RemovedReplicatorDeployment, RestoreRemovedResult,
+  PortainerStackList, PortainerStackSummary, PortainerImportDraft, PortainerEnvEntry,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
@@ -15,6 +17,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
+import { Link } from 'react-router-dom';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -98,12 +101,16 @@ export function Replicator() {
 
   const [registering, setRegistering] = useState(false);
   const [deployFor, setDeployFor] = useState<ReplicatorApp | null>(null);
+  const [deployPrefill, setDeployPrefill] = useState<DeployPrefill | undefined>(undefined);
+  const [importing, setImporting] = useState(false);
   const [refreshFor, setRefreshFor] = useState<ReplicatorApp | null>(null);
   const [composeFor, setComposeFor] = useState<ReplicatorApp | null>(null);
   const [editFor, setEditFor] = useState<{ app: ReplicatorApp; d: ReplicatorDeployment } | null>(null);
   const [ingressFor, setIngressFor] = useState<ReplicatorDeployment | null>(null);
   const [envFor, setEnvFor] = useState<ReplicatorDeployment | null>(null);
   const [checking, setChecking] = useState(false);
+  const [removed, setRemoved] = useState<RemovedReplicatorDeployment[] | null>(null);
+  const [restoreNotes, setRestoreNotes] = useState<string[] | null>(null);
   // Apps whose details are expanded (collapsed is the default), remembered per browser.
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     try { return new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]') as string[]); } catch { return new Set(); }
@@ -141,8 +148,15 @@ export function Replicator() {
     }
   }
 
+  // Loaded on its own: it checks each host's volumes over SSH, which can be slow.
+  async function refreshRemoved() {
+    try { setRemoved(await api.get<RemovedReplicatorDeployment[]>('/api/replicator/removed')); }
+    catch { setRemoved([]); }
+  }
+
   useEffect(() => {
     void refresh();
+    void refreshRemoved();
     api.get<SecretSummary[]>('/api/secrets').then((s) => setGitSecrets(s.filter((x) => x.kind === 'git'))).catch(() => {});
   }, []);
 
@@ -187,6 +201,7 @@ export function Replicator() {
                 {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Check for updates
               </Button>
             )}
+            {canWrite && <Button variant="outline" onClick={() => setImporting(true)}><Import className="h-4 w-4" /> Import from Portainer</Button>}
             {canWrite && <Button onClick={() => setRegistering(true)}><Plus className="h-4 w-4" /> Register app</Button>}
           </>
         }
@@ -220,7 +235,7 @@ export function Replicator() {
               canWrite={canWrite}
               hasIngress={ingressTargets.length > 0}
               hostIps={hostIps}
-              onDeploy={() => setDeployFor(app)}
+              onDeploy={() => { setDeployPrefill(undefined); setDeployFor(app); }}
               onRefreshSchema={() => setRefreshFor(app)}
               onEditCompose={() => setComposeFor(app)}
               onEdit={(d) => setEditFor({ app, d })}
@@ -234,6 +249,25 @@ export function Replicator() {
         </div>
       )}
 
+      {removed && removed.length > 0 && (
+        <RecentlyRemoved
+          items={removed}
+          canWrite={canWrite}
+          setErr={setErr}
+          onRestored={(notes) => { setRestoreNotes(notes.length ? notes : null); void refresh(); void refreshRemoved(); }}
+          onForgotten={() => { void refreshRemoved(); }}
+        />
+      )}
+      {restoreNotes && (
+        <Card><CardContent className="py-3 text-sm space-y-1">
+          <div className="flex items-start justify-between gap-2">
+            <p className="font-medium">Restore started. To finish it:</p>
+            <Button variant="ghost" size="icon" className="h-6 w-6" aria-label="Dismiss" onClick={() => setRestoreNotes(null)}><X className="h-3.5 w-3.5" /></Button>
+          </div>
+          <ul className="list-disc pl-5 text-muted-foreground">{restoreNotes.map((n) => <li key={n}>{n}</li>)}</ul>
+        </CardContent></Card>
+      )}
+
       {registering && (
         <RegisterDialog
           gitSecrets={gitSecrets}
@@ -242,12 +276,22 @@ export function Replicator() {
           setErr={setErr}
         />
       )}
+      {importing && (
+        <PortainerImportDialog
+          gitSecrets={gitSecrets}
+          onClose={() => setImporting(false)}
+          onRegistered={() => { void refresh(); }}
+          onDeployCopy={(app, prefill) => { setImporting(false); setDeployPrefill(prefill); setDeployFor(app); void refresh(); }}
+          setErr={setErr}
+        />
+      )}
       {deployFor && (
         <DeployDialog
           app={deployFor}
           targets={targets}
-          onClose={() => setDeployFor(null)}
-          onDeployed={() => { setDeployFor(null); void refresh(); }}
+          prefill={deployPrefill}
+          onClose={() => { setDeployFor(null); setDeployPrefill(undefined); }}
+          onDeployed={() => { setDeployFor(null); setDeployPrefill(undefined); void refresh(); }}
           setErr={setErr}
         />
       )}
@@ -290,6 +334,89 @@ export function Replicator() {
         />
       )}
     </div>
+  );
+}
+
+// ── Recently removed ────────────────────────────────────────────────
+
+function RecentlyRemoved({ items, canWrite, setErr, onRestored, onForgotten }: {
+  items: RemovedReplicatorDeployment[];
+  canWrite: boolean;
+  setErr: (e: string | null) => void;
+  onRestored: (notes: string[]) => void;
+  onForgotten: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+
+  async function restore(r: RemovedReplicatorDeployment) {
+    const data = r.volumes == null
+      ? "Cerebro couldn't check the host for its data volumes."
+      : r.volumes.length
+        ? `Its data volumes are still there and will be reattached: ${r.volumes.join(', ')}.`
+        : 'No data volumes for it were found on the host, so it will start empty.';
+    if (!confirm(`Restore "${r.project}" on ${r.dockerInstanceName ?? 'its host'}? ${data}`)) return;
+    setBusy(r.id); setErr(null);
+    try {
+      const res = await api.post<RestoreRemovedResult>(`/api/replicator/removed/${encodeURIComponent(r.id)}/restore`, {});
+      onRestored(res.notes);
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Restore failed.'); }
+    finally { setBusy(null); }
+  }
+
+  async function forget(r: RemovedReplicatorDeployment) {
+    const what = r.source === 'history' ? 'its deploy history in Cerebro' : 'the saved copy of its settings and secrets';
+    if (!confirm(`Forget "${r.project}"? This deletes ${what}, so it can't be restored from here. Its volumes on the host are not touched.`)) return;
+    setBusy(r.id); setErr(null);
+    try { await api.delete(`/api/replicator/removed/${encodeURIComponent(r.id)}`); onForgotten(); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'Forget failed.'); }
+    finally { setBusy(null); }
+  }
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base flex items-center gap-2"><Undo2 className="h-4 w-4" /> Recently removed</CardTitle>
+        <CardDescription>
+          Removing a deployment keeps its data volumes on the host. Restore deploys it again under the same name with its old settings and secrets, which picks that data back up.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {items.map((r) => (
+          <div key={r.id} className="rounded-md border border-border/60 px-3 py-2 text-sm flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-medium">
+                <span className="font-mono">{r.project}</span>
+                <span className="text-muted-foreground font-normal"> · {r.appName} · {r.dockerInstanceName ?? r.dockerInstanceId}</span>
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {r.source === 'snapshot' ? 'Removed' : 'Last deployed'} {new Date(r.at).toLocaleString()}
+                {r.source === 'history' && ' · from deploy history'}
+                {r.hostPorts.length > 0 && ` · ports ${r.hostPorts.join(', ')}`}
+                {r.restoredSecrets.length > 0 && ` · ${r.restoredSecrets.length} secret${r.restoredSecrets.length === 1 ? '' : 's'} saved`}
+              </p>
+              <p className="text-xs flex items-center gap-1">
+                <Database className="h-3 w-3" />
+                {r.volumes == null
+                  ? <span className="text-muted-foreground">Couldn't check the host for its volumes</span>
+                  : r.volumes.length
+                    ? <span className="text-emerald-400">Data still on host: <span className="font-mono">{r.volumes.join(', ')}</span></span>
+                    : <span className="text-amber-400">No volumes for it on the host</span>}
+              </p>
+              {r.routes.length > 0 && <p className="text-xs text-muted-foreground">Routes: {r.routes.join(', ')}</p>}
+              {r.blocked && <p className="text-xs text-destructive">{r.blocked}</p>}
+            </div>
+            {canWrite && (
+              <div className="flex gap-1 shrink-0">
+                <Button size="sm" disabled={!!busy || !!r.blocked} onClick={() => restore(r)}>
+                  {busy === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />} Restore
+                </Button>
+                <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => forget(r)}>Forget</Button>
+              </div>
+            )}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -545,7 +672,7 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
               <p>
                 You are about to delete <span className="font-semibold">{d.project}</span>
                 {d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{where}</span>.
-                This stops the stack, removes any ingress routes, and deletes its secrets.
+                This stops the stack and removes its routes. Its data volumes stay on the host, and you can put it back later from Recently removed.
               </p>
               <p className="text-muted-foreground">
                 Nothing is removed right away. The deployment is held for <span className="font-semibold text-foreground">3 minutes</span> with
@@ -881,21 +1008,32 @@ const ECS_MEM = [
   { value: '4096', label: '4 GB' }, { value: '8192', label: '8 GB' },
 ];
 
-function DeployDialog({ app, targets, onClose, onDeployed, setErr }: {
-  app: ReplicatorApp; targets: ReplicatorTarget[]; onClose: () => void; onDeployed: () => void; setErr: (s: string | null) => void;
+/** Values carried into the Deploy dialog from an import (the Portainer stack's env). */
+interface DeployPrefill {
+  instanceId?: string;
+  name?: string;
+  values: Record<string, string>;
+  secrets: Record<string, string>;
+  extras: { name: string; value: string; secret: boolean }[];
+}
+
+function DeployDialog({ app, targets, prefill, onClose, onDeployed, setErr }: {
+  app: ReplicatorApp; targets: ReplicatorTarget[]; prefill?: DeployPrefill; onClose: () => void; onDeployed: () => void; setErr: (s: string | null) => void;
 }) {
   const deployable = targets.filter((t) => t.deployable);
-  const [instanceId, setInstanceId] = useState(deployable[0]?.instanceId ?? '');
+  const [instanceId, setInstanceId] = useState(
+    (prefill?.instanceId && deployable.some((t) => t.instanceId === prefill.instanceId) ? prefill.instanceId : undefined) ?? deployable[0]?.instanceId ?? '');
   const selected = deployable.find((t) => t.instanceId === instanceId);
   const targetKind: TargetKind = selected?.targetKind ?? 'docker';
   const isEcs = targetKind === 'ecs';
 
-  const [name, setName] = useState('');
+  const [name, setName] = useState(prefill?.name ?? '');
   const [plan, setPlan] = useState<DeployTargetInfo | null>(null);
   const [configured, setConfigured] = useState(false); // ECS: skips the port-preflight step
   const [values, setValues] = useState<Record<string, string>>({});
-  const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const [extras, setExtras] = useState<ExtraRow[]>([]);
+  const [secrets, setSecrets] = useState<Record<string, string>>(prefill?.secrets ?? {});
+  const [extras, setExtras] = useState<ExtraRow[]>(
+    () => (prefill?.extras ?? []).map((e) => ({ id: nextExtraRowId(), name: e.name, value: e.value, secret: e.secret, stored: false })));
   const [mounts, setMounts] = useState<MountRow[]>([]);
   const schemaNames = useMemo(() => new Set(app.variables.map((v) => v.name)), [app.variables]);
   const serviceOptions = useMemo(
@@ -933,6 +1071,8 @@ function DeployDialog({ app, targets, onClose, onDeployed, setErr }: {
   function seedValueDefaults() {
     const v: Record<string, string> = {};
     for (const fv of formVars) if ((fv.role === 'plain' || fv.role === 'host_ip') && fv.default != null) v[fv.name] = fv.default;
+    // Values carried over from an import win over the compose defaults.
+    for (const [k, val] of Object.entries(prefill?.values ?? {})) v[k] = val;
     setValues(v);
   }
 
@@ -967,7 +1107,7 @@ function DeployDialog({ app, targets, onClose, onDeployed, setErr }: {
 
   return (
     <Dialog open onClose={onClose} size="lg" title={`Deploy ${app.name}`}
-      description={isEcs ? 'Build the image, push to ECR, and run it on AWS Fargate.' : 'Materialize a new isolated instance onto a Docker host.'}
+      description={isEcs ? 'Build the image, push to ECR, and run it on AWS Fargate.' : prefill ? 'Deploy a new copy with the values carried over from Portainer. The Portainer stack keeps running; give this copy its own name and free ports.' : 'Materialize a new isolated instance onto a Docker host.'}
       footer={
         <>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
@@ -2211,5 +2351,311 @@ function VarField({ v, value, usedPorts, onChange, placeholder, hideRequired }: 
       {v.comment && <p className="text-xs text-muted-foreground mt-0.5">{v.comment}</p>}
       {conflict && <p className="text-xs text-destructive mt-0.5">Port {value} is already in use on this host.</p>}
     </div>
+  );
+}
+
+// ── Import from Portainer (docs/portainer-import.md) ────────────────
+
+const IMPORT_STATE: Record<PortainerStackSummary['state'], { label: string; cls: string }> = {
+  ready: { label: 'Ready', cls: 'bg-emerald-500/15 text-emerald-400' },
+  needs_input: { label: 'Needs input', cls: 'bg-amber-500/15 text-amber-400' },
+  unsupported: { label: "Can't import", cls: 'bg-muted text-muted-foreground' },
+  imported: { label: 'Imported', cls: 'bg-sky-500/15 text-sky-400' },
+};
+
+/** Host paths that are plumbing, not app data — sharing them between copies is fine. */
+const PLUMBING_BIND = /^\/(var\/run\/docker\.sock|run\/docker\.sock|etc\/localtime|etc\/timezone|etc\/hosts|etc\/resolv\.conf|proc|sys|dev)(\/|$)/;
+
+/** Absolute host paths bind-mounted by a compose (short and long syntax), minus plumbing. */
+function hostBindsOf(compose: string): string[] {
+  const out = new Set<string>();
+  for (const line of compose.split('\n')) {
+    const m = /^\s*-\s*["']?(\/[^:"'\s]+):/.exec(line) ?? /^\s*(?:-\s*)?source\s*:\s*["']?(\/[^"'\s#]+)/.exec(line);
+    if (m && !PLUMBING_BIND.test(m[1])) out.add(m[1]);
+  }
+  return [...out];
+}
+
+const ENV_USE: Record<PortainerEnvEntry['use'], string> = {
+  variable: 'Compose variable',
+  port: 'Host port (picked per deployment)',
+  managed: 'Set by Cerebro (not carried over)',
+  extra: 'Extra env',
+};
+
+/**
+ * Pick a Portainer stack → review the drafted app (compose with relative binds
+ * resolved, variables, ports, env split into values/secrets/extras) → register.
+ * Never touches the running stack; "Deploy a copy" opens the normal Deploy dialog
+ * with the stack's values carried over.
+ */
+function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, setErr }: {
+  gitSecrets: SecretSummary[];
+  onClose: () => void;
+  onRegistered: () => void;
+  onDeployCopy: (app: ReplicatorApp, prefill: DeployPrefill) => void;
+  setErr: (s: string | null) => void;
+}) {
+  const [list, setList] = useState<PortainerStackList | null>(null);
+  const [pick, setPick] = useState<PortainerStackSummary | null>(null);
+  const [draft, setDraft] = useState<PortainerImportDraft | null>(null);
+  const [name, setName] = useState('');
+  const [compose, setCompose] = useState('');
+  const [composeDirty, setComposeDirty] = useState(false);
+  const [gitCredKey, setGitCredKey] = useState('');
+  const [vars, setVars] = useState<ReplicatorVariable[]>([]);
+  const [fixedPorts, setFixedPorts] = useState<ReplicatorFixedPort[]>([]);
+  const [env, setEnv] = useState<PortainerEnvEntry[]>([]);
+  const [reveal, setReveal] = useState(false);
+  const [registered, setRegistered] = useState<ReplicatorApp | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [localErr, setLocalErr] = useState<string | null>(null);
+
+  async function load() {
+    setLocalErr(null);
+    try { setList(await api.get<PortainerStackList>('/api/replicator/import/portainer/stacks')); }
+    catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Could not read Portainer.'); setList({ stacks: [], errors: [], noConnectors: false }); }
+  }
+  useEffect(() => { void load(); }, []);
+
+  async function open(s: PortainerStackSummary, credKey = gitCredKey) {
+    setPick(s); setBusy(true); setLocalErr(null); setErr(null);
+    try {
+      const d = await api.post<PortainerImportDraft>(
+        `/api/replicator/import/portainer/${s.instanceId}/stacks/${s.stackId}/draft`, { gitCredKey: credKey || undefined });
+      setDraft(d); setName(d.name); setCompose(d.compose ?? ''); setComposeDirty(false);
+      setVars(d.variables); setFixedPorts(d.fixedPorts); setEnv(d.env);
+    } catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Could not read that stack.'); }
+    finally { setBusy(false); }
+  }
+
+  /** Re-read an edited compose so the variable/port schema follows the edit. */
+  async function reread() {
+    setBusy(true); setLocalErr(null);
+    try {
+      const r = await api.post<IntrospectResult>('/api/replicator/introspect', { compose });
+      const secretNames = new Set(env.filter((e) => e.secret).map((e) => e.name));
+      setVars(r.variables.map((v) => (v.role === 'plain' && secretNames.has(v.name) ? { ...v, secret: true, role: 'secret' as const } : v)));
+      setFixedPorts(r.fixedPorts ?? []);
+      setComposeDirty(false);
+    } catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'The compose could not be read.'); }
+    finally { setBusy(false); }
+  }
+
+  async function register() {
+    if (!draft || !pick) return;
+    setBusy(true); setLocalErr(null);
+    try {
+      const app = await api.post<ReplicatorApp>(`/api/replicator/import/portainer/${pick.instanceId}/stacks/${pick.stackId}/register`, draft.source === 'git'
+        ? { name, source: 'git', gitUrl: draft.gitUrl, gitRef: draft.gitRef, gitPath: draft.gitPath, gitCredKey: gitCredKey || null, variables: vars, fixedPorts }
+        : { name, source: 'compose', compose, variables: vars, fixedPorts });
+      setRegistered(app);
+      onRegistered();
+    } catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Register failed.'); }
+    finally { setBusy(false); }
+  }
+
+  /** The stack's env, split the way the Deploy dialog takes it. */
+  function prefillFor(app: ReplicatorApp): DeployPrefill {
+    const schema = new Map(app.variables.map((v) => [v.name, v]));
+    const values: Record<string, string> = {};
+    const secrets: Record<string, string> = {};
+    const extras: DeployPrefill['extras'] = [];
+    for (const e of env) {
+      const v = schema.get(e.name);
+      if (!v) { extras.push({ name: e.name, value: e.value, secret: e.secret }); continue; }
+      if (v.role === 'host_port' || v.role === 'image_tag' || v.role === 'container_name') continue;
+      if (v.secret) secrets[e.name] = e.value; else values[e.name] = e.value;
+    }
+    return { instanceId: pick?.target?.instanceId, name: `${pick?.name ?? app.name}-cerebro`, values, secrets, extras };
+  }
+
+  const groups = useMemo(() => {
+    const m = new Map<string, PortainerStackSummary[]>();
+    for (const s of list?.stacks ?? []) { const a = m.get(s.instanceName) ?? []; a.push(s); m.set(s.instanceName, a); }
+    return [...m.entries()];
+  }, [list]);
+
+  const blocked = !draft || draft.blockers.length > 0 || composeDirty || !name.trim();
+  // Host folders a copy would share with the running stack (two writers on one data dir can corrupt it).
+  const sharedBinds = useMemo(() => (draft?.source === 'compose' ? hostBindsOf(compose) : []), [draft, compose]);
+  const step = registered ? 'done' : draft ? 'review' : 'list';
+
+  return (
+    <Dialog open onClose={onClose} size="lg"
+      title={step === 'list' ? 'Import from Portainer' : step === 'review' ? `Import ${draft!.stack.name}` : 'Imported'}
+      description={step === 'list'
+        ? 'Pick a stack Portainer deploys. Cerebro reads its compose, env and Git settings and drafts an App Replicator app for you to review. Nothing in Portainer or on the host changes.'
+        : step === 'review'
+          ? `From ${draft!.stack.instanceName} · ${draft!.stack.endpointName}${draft!.stack.target ? ` → ${draft!.stack.target.name}` : ''}. Registering only adds the app to the catalog; the Portainer stack keeps running.`
+          : undefined}
+      footer={
+        <>
+          {step === 'review' && <Button variant="ghost" onClick={() => { setDraft(null); setPick(null); setLocalErr(null); }} disabled={busy}><ArrowLeft className="h-4 w-4" /> Back</Button>}
+          <Button variant="outline" onClick={onClose}>{step === 'done' ? 'Close' : 'Cancel'}</Button>
+          {step === 'review' && (composeDirty
+            ? <Button onClick={reread} disabled={busy}>{busy ? 'Reading…' : 'Re-read compose'}</Button>
+            : <Button onClick={register} disabled={busy || blocked}>{busy ? 'Registering…' : 'Register app'}</Button>)}
+          {step === 'done' && registered && (
+            <Button onClick={() => onDeployCopy(registered, prefillFor(registered))}><Rocket className="h-4 w-4" /> Deploy a copy…</Button>
+          )}
+        </>
+      }>
+      <div className="space-y-4">
+        {localErr && <p className="text-sm text-destructive">{localErr}</p>}
+
+        {step === 'list' && (list === null ? (
+          <p className="text-muted-foreground flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" /> Reading Portainer…</p>
+        ) : list.noConnectors ? (
+          <p className="text-sm text-muted-foreground">
+            Add a Portainer connector first (<Link className="underline" to="/connectors">Connectors</Link> → Portainer), with an access token from
+            Portainer's My account → Access tokens.
+          </p>
+        ) : (
+          <div className="space-y-4">
+            {list.errors.map((e) => <p key={e.instanceId} className="text-xs text-destructive">⚠ {e.instanceName}: {e.message}</p>)}
+            {!list.stacks.length && !list.errors.length && <p className="text-sm text-muted-foreground">No stacks found in Portainer.</p>}
+            {groups.map(([inst, stacks]) => (
+              <div key={inst} className="space-y-1.5">
+                <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{inst}</p>
+                {stacks.map((s) => {
+                  const st = IMPORT_STATE[s.state];
+                  const disabled = busy || s.state === 'unsupported';
+                  return (
+                    <button key={`${s.instanceId}:${s.stackId}`} type="button" disabled={disabled}
+                      onClick={() => { setGitCredKey(''); void open(s, ''); }}
+                      className="w-full text-left flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm hover:bg-muted/40 disabled:opacity-60 disabled:hover:bg-transparent">
+                      <span className="min-w-0">
+                        <span className="font-medium">{s.name}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {' '}· {s.endpointName}{s.target ? ` → ${s.target.name}` : ''} · {s.status === 'active' ? 'running' : s.status === 'inactive' ? 'stopped' : 'unknown'}
+                          {s.git ? <> · <GitBranch className="inline h-3 w-3" /> {s.git.ref}</> : ' · web editor'}
+                          {s.envCount ? ` · ${s.envCount} env` : ''}
+                        </span>
+                        {s.reason && <span className="block text-xs text-muted-foreground">{s.reason}</span>}
+                      </span>
+                      <span className={`shrink-0 rounded px-2 py-0.5 text-xs ${st.cls}`}>
+                        {busy && pick?.stackId === s.stackId && pick.instanceId === s.instanceId ? <Loader2 className="h-3 w-3 animate-spin" /> : st.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        ))}
+
+        {step === 'review' && draft && (
+          <div className="space-y-4">
+            {draft.blockers.map((b, i) => <p key={`b${i}`} className="text-sm text-destructive">✕ {b}</p>)}
+            {draft.warnings.map((w, i) => <p key={`w${i}`} className="text-xs text-amber-400">⚠ {w}</p>)}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div><Label>App name</Label><Input value={name} onChange={(e) => setName(e.target.value)} /></div>
+              {draft.source === 'git' && (
+                <div>
+                  <Label>Git credential <span className="text-muted-foreground font-normal">(private repos)</span></Label>
+                  <select className={selectCls} value={gitCredKey} disabled={busy}
+                    onChange={(e) => { setGitCredKey(e.target.value); if (pick) void open(pick, e.target.value); }}>
+                    <option value="">Public (none)</option>
+                    {gitSecrets.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {draft.source === 'git' ? (
+              <p className="text-xs text-muted-foreground">
+                Deployed from Git in Portainer: <code>{draft.gitUrl}</code> @ <code>{draft.gitRef}</code>
+                {draft.gitPath ? <> · <code>{draft.gitPath}</code></> : null}. The app registers as a Git app, so App Replicator shows when the repo has updates.
+              </p>
+            ) : (
+              <div className="space-y-1">
+                <Label>Compose <span className="text-muted-foreground font-normal">(from Portainer's editor, with the changes below)</span></Label>
+                <textarea className="w-full h-56 rounded-md border border-input bg-background/60 p-2 font-mono text-xs"
+                  value={compose} spellCheck={false}
+                  onChange={(e) => { setCompose(e.target.value); setComposeDirty(true); }} />
+                {composeDirty && <p className="text-xs text-amber-400">Edited — press Re-read compose to update the variables and ports before registering.</p>}
+                <details className="text-xs">
+                  <summary className="cursor-pointer text-muted-foreground">Show Portainer's original</summary>
+                  <pre className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/40 p-2 font-mono">{draft.originalCompose}</pre>
+                </details>
+              </div>
+            )}
+
+            {draft.changes.length > 0 && (
+              <div className="space-y-1">
+                <Label>Changes Cerebro made</Label>
+                {draft.changes.map((c, i) => (
+                  <div key={i} className="text-xs rounded-md border border-border/60 px-3 py-1.5">
+                    <span className="text-muted-foreground">{c.service ? `${c.service}: ` : ''}{c.kind === 'env-file' ? 'env file' : 'bind mount'}</span>{' '}
+                    <code>{c.from}</code> → <code>{c.to}</code>
+                    {c.note && <span className="block text-amber-400">⚠ {c.note}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {env.length > 0 && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <Label>Env from Portainer ({env.length})</Label>
+                  <Button size="sm" variant="ghost" onClick={() => setReveal((r) => !r)}>
+                    {reveal ? <><EyeOff className="h-3.5 w-3.5" /> Hide values</> : <><Eye className="h-3.5 w-3.5" /> Show values</>}
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Values aren't saved when you register; they're carried into "Deploy a copy". Secret ones go to the vault there.
+                </p>
+                <div className="rounded-md border border-border/60 divide-y divide-border/60">
+                  {env.map((e) => (
+                    <div key={e.name} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 px-3 py-1.5 text-xs">
+                      <span className="min-w-0 truncate"><code>{e.name}</code> <span className="text-muted-foreground">· {ENV_USE[e.use]}</span></span>
+                      <span className="min-w-0 truncate font-mono text-muted-foreground">{e.secret && !reveal ? '••••••••' : e.value || '(empty)'}</span>
+                      <label className="flex items-center gap-1 cursor-pointer">
+                        <input type="checkbox" checked={e.secret} disabled={e.use === 'port' || e.use === 'managed'}
+                          onChange={(ev) => {
+                            const on = ev.target.checked;
+                            setEnv((all) => all.map((x) => (x.name === e.name ? { ...x, secret: on } : x)));
+                            if (e.use === 'variable') {
+                              setVars((all) => all.map((v) => (v.name === e.name && (v.role === 'plain' || v.role === 'secret')
+                                ? { ...v, secret: on, role: on ? 'secret' as const : 'plain' as const } : v)));
+                            }
+                          }} />
+                        <Lock className="h-3 w-3" /> Secret
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(draft.source === 'git' || !composeDirty) && (
+              <>
+                <VariableSchemaEditor vars={vars} onChange={setVars} />
+                <FixedPortEditor ports={fixedPorts} onChange={setFixedPorts} />
+              </>
+            )}
+          </div>
+        )}
+
+        {step === 'done' && registered && (
+          <div className="space-y-2 text-sm">
+            <p className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-400" /> Registered <span className="font-medium">{registered.name}</span> in App Replicator.</p>
+            <p className="text-muted-foreground">
+              The Portainer stack is untouched and still running. "Deploy a copy" starts a second instance under a new name with the
+              values from Portainer, so you can try it side by side. Taking over the running stack itself (adopt in place) comes in the next step of this feature.
+            </p>
+            {sharedBinds.length > 0 && (
+              <p className="text-amber-400 text-xs">
+                ⚠ A copy would mount the same host folders as the running Portainer stack: {sharedBinds.map((b) => <code key={b} className="mr-1">{b}</code>)}.
+                Two instances writing the same data can corrupt it (databases especially). Stop the Portainer stack first, or point the copy at other
+                folders (edit the app's compose, or override them under Volume mounts) before deploying.
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    </Dialog>
   );
 }

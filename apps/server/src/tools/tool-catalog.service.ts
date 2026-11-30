@@ -19,9 +19,11 @@ import { TimelineService } from '../timeline/timeline.service';
 import { AutomationsService } from '../automations/automations.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ReplicatorService } from '../app-replicator/replicator.service';
+import { PortainerImportService } from '../app-replicator/portainer-import.service';
 import { DeploymentService } from '../app-replicator/deployment.service';
 import { UpdateCheckService } from '../app-replicator/update-check.service';
 import { IngressService } from '../app-replicator/ingress.service';
+import { RemovedDeploymentsService } from '../app-replicator/removed-deployments.service';
 import { StackBackupService } from '../stack-backup/stack-backup.service';
 import { StackBackupSetService } from '../stack-backup/stack-backup-set.service';
 import { StackRestoreService } from '../stack-backup/stack-restore.service';
@@ -78,12 +80,14 @@ export class ToolCatalogService {
     private readonly deployments: DeploymentService,
     private readonly updateCheck: UpdateCheckService,
     private readonly ingress: IngressService,
+    private readonly removedDeployments: RemovedDeploymentsService,
     private readonly stackBackups: StackBackupService,
     private readonly stackRestores: StackRestoreService,
     private readonly stackBackupSets: StackBackupSetService,
     private readonly osUpdates: OsUpdatesService,
     private readonly actNow: ActNowService,
     private readonly topology: TopologyService,
+    private readonly portainerImport: PortainerImportService,
   ) {}
 
   /** Every tool the given user is permitted to use. */
@@ -711,6 +715,15 @@ export class ToolCatalogService {
       });
 
       read({
+        name: 'list_portainer_stacks',
+        description:
+          'List the stacks in every connected Portainer instance as candidates for App Replicator import: type (compose/swarm/kubernetes), running or stopped, Portainer environment and the Cerebro Docker connector it maps to, Git source, and import state (ready, needs_input, unsupported, imported) with the reason. Read-only.',
+        permission: 'replicator:read',
+        inputSchema: {},
+        run: () => this.portainerImport.list(),
+      });
+
+      read({
         name: 'get_replicator_app',
         description: 'Full detail for one registered App Replicator app: repo, compose schema, variables, ports, secrets, and deploy target.',
         permission: 'replicator:read',
@@ -776,6 +789,15 @@ export class ToolCatalogService {
       });
 
       read({
+        name: 'list_removed_replicator_deployments',
+        description:
+          'List App Replicator deployments that were removed and can be put back with restore_replicator_deployment: app, host, project name, when, which values/secrets would come back (names only), whether its data volumes are still on the host, and anything blocking a restore. Includes deployments removed before restore snapshots existed, rebuilt from the stack\'s deploy history.',
+        permission: 'replicator:read',
+        inputSchema: {},
+        run: () => this.removedDeployments.list(),
+      });
+
+      read({
         name: 'list_replicator_ingress_options',
         description:
           'For a Cloudflare or NPM connector instance, list the ingress options a deployment can be fronted with: Cloudflare tunnels and NPM certificates. Use before add_replicator_ingress.',
@@ -829,6 +851,15 @@ export class ToolCatalogService {
             },
             actor,
           ),
+      });
+
+      action({
+        name: 'restore_replicator_deployment',
+        description:
+          'Put a removed App Replicator deployment back (id from list_removed_replicator_deployments): deploys it again on the same host under the same project name with its saved values and secrets, which reattaches its data volumes. Runs in the background; poll get_replicator_deployment.',
+        permission: 'replicator:write',
+        inputSchema: { removedId: z.string().describe('Id from list_removed_replicator_deployments (snap_… or hist_…)') },
+        run: (a) => this.removedDeployments.restore(a.removedId as string, actor),
       });
 
       action({
