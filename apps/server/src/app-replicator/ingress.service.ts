@@ -1,4 +1,5 @@
 import { BadGatewayException, BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { heldMessage } from './deletion-hold';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../logging/audit.service';
 import { ConnectorInstanceService } from '../connectors/connector-instance.service';
@@ -64,6 +65,7 @@ export class IngressService {
   async add(deploymentId: string, input: AddIngressInput, actor: ActorCtx): Promise<ReplicatorIngress> {
     const dep = await this.prisma.replicatorDeployment.findUnique({ where: { id: deploymentId } });
     if (!dep) throw new NotFoundException('Deployment not found.');
+    if (dep.deleteAt || dep.status === 'deleting') throw new BadRequestException(heldMessage(dep.project));
 
     const hostname = input.hostname?.trim();
     if (!hostname) throw new BadRequestException('A hostname is required.');

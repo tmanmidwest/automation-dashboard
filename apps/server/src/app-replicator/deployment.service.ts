@@ -17,11 +17,12 @@ import { sanitizeMounts } from './compose-override';
 import { parseDotenv } from './compose-introspect';
 import { runSsh, shellQuote } from '../connectors/docker/docker-ssh';
 import { bindSources, missingPathsCommand, parseMissingPaths } from './mount-preflight';
+import { deleteHoldSeconds, deleteRequestOutcome, formatCountdown, heldMessage, isDue, secondsLeft } from './deletion-hold';
 import type { DeployTarget, DestroyContext } from './deploy-target';
 import type {
   DeployInput, RedeployInput, ReplicatorVariable, ReplicatorPort, ReplicatorDeployment, ReplicatorDeploymentStatus, DeployTargetInfo, PortSuggestion,
   ReplicatorIngress, ReplicatorIngressKind, TargetKind, EcsDeploymentRefs, ExtraEnvEntry, ReplicatorMount,
-  DeploymentEnvView, DeploymentEnvEntry, DeploymentEnvOrigin, DeploymentEnvDrift, ReplicatorFixedPort,
+  DeploymentEnvView, DeploymentEnvEntry, DeploymentEnvOrigin, DeploymentEnvDrift, ReplicatorFixedPort, ReplicatorDeleteResult,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import type { ReplicatorApp as AppRow, ReplicatorDeployment as DeploymentRow, ReplicatorIngress as IngressRow } from '@prisma/client';
@@ -293,6 +294,8 @@ export class DeploymentService {
     if (row.status === 'pending' || row.status === 'updating') {
       throw new BadRequestException('This deployment is already in progress.');
     }
+    if (row.status === 'deleting') throw new BadRequestException(`"${row.project}" is being removed.`);
+    if (row.deleteAt) throw new BadRequestException(heldMessage(row.project));
     const targetKind: TargetKind = (row.targetKind as TargetKind) ?? 'docker';
     // Fast check (Docker): the SSH target must still be reachable/deployable. ECS
     // has no port preflight, so its target resolution happens in the worker.
@@ -625,6 +628,146 @@ export class DeploymentService {
 
   // ── Teardown (stack down + vault cleanup) ──────────────────────────
 
+  // ── Delayed-deletion hold ──────────────────────────────────────────
+  // A confirmed Delete schedules the teardown `deleteHoldSeconds()` out instead of
+  // running it, so a wrong click can be cancelled. The hold is a DB timestamp, so
+  // it survives a Cerebro restart; DeletionHoldService sweeps due rows.
+
+  /**
+   * Ask to delete a deployment. Starts the hold (default 3 min), or keeps the
+   * running one if already held. `immediate` (the row's "Delete now", or a hold
+   * of 0) skips the wait and tears down right away.
+   */
+  async requestRemove(id: string, actor: ActorCtx, opts: { immediate?: boolean } = {}): Promise<ReplicatorDeleteResult> {
+    const { row } = await this.load(id);
+    const outcome = deleteRequestOutcome(row);
+    if (outcome === 'deleting') throw new BadRequestException(`"${row.project}" is already being removed.`);
+    if (outcome === 'busy') throw new BadRequestException('A deploy is running on this deployment — wait for it to finish, then delete.');
+
+    const hold = deleteHoldSeconds();
+    if (opts.immediate || hold === 0) {
+      // Mark it ours before claiming, so a sweep that sees the new `deleting` status
+      // never mistakes it for a teardown orphaned by a restart.
+      if (this.tearingDown.has(row.id)) throw new BadRequestException(`"${row.project}" is already being removed.`);
+      this.tearingDown.add(row.id);
+      try {
+        if (!(await this.claimForTeardown(row.id, false))) throw new BadRequestException(`"${row.project}" is already being removed.`);
+        return await this.remove(row.id, actor);
+      } finally { this.tearingDown.delete(row.id); }
+    }
+
+    if (outcome === 'held') {
+      const left = secondsLeft(row.deleteAt);
+      return {
+        ok: true,
+        message: `"${row.project}" is already scheduled for deletion in ${formatCountdown(left ?? 0)}.`,
+        deleteAt: row.deleteAt!.toISOString(), deleteInSeconds: left,
+      };
+    }
+
+    const deleteAt = new Date(Date.now() + hold * 1000);
+    // Conditional write: only start a hold on a row that has none and isn't busy, so
+    // two quick clicks (or two tabs) can't stack timers.
+    const res = await this.prisma.replicatorDeployment.updateMany({
+      where: { id: row.id, deleteAt: null, status: { notIn: ['pending', 'updating', 'deleting'] } },
+      data: { deleteAt, deleteRequestedBy: actor.actorEmail ?? null },
+    });
+    if (res.count === 0) return this.requestRemove(id, actor, opts); // lost a race — re-evaluate
+    const { app } = await this.load(row.id);
+    await this.audit.record({ ...actor, action: 'replicator.remove_scheduled', target: `${app.name}/${row.project}`, meta: { deleteAt: deleteAt.toISOString(), holdSeconds: hold } });
+    void this.logging.info('replicator', `[${row.project}] scheduled for deletion at ${deleteAt.toISOString()} by ${actor.actorEmail ?? 'unknown'}`);
+    return {
+      ok: true,
+      message: `"${row.project}" will be deleted in ${formatCountdown(hold)}. Cancel before then to keep it.`,
+      deleteAt: deleteAt.toISOString(), deleteInSeconds: hold,
+    };
+  }
+
+  /** Cancel a pending deletion. Idempotent; refuses once the teardown has started. */
+  async cancelRemove(id: string, actor: ActorCtx): Promise<{ ok: boolean; message: string }> {
+    const { row, app } = await this.load(id);
+    const res = await this.prisma.replicatorDeployment.updateMany({
+      where: { id: row.id, deleteAt: { not: null }, status: { not: 'deleting' } },
+      data: { deleteAt: null, deleteRequestedBy: null },
+    });
+    if (res.count === 0) {
+      const fresh = await this.prisma.replicatorDeployment.findUnique({ where: { id: row.id } });
+      if (!fresh) throw new NotFoundException('Deployment not found — it was already removed.');
+      if (fresh.status === 'deleting') throw new BadRequestException(`Too late — "${row.project}" is already being removed.`);
+      return { ok: true, message: `"${row.project}" has no deletion pending.` };
+    }
+    await this.audit.record({
+      ...actor, action: 'replicator.remove_cancelled', target: `${app.name}/${row.project}`,
+      meta: { wasDueAt: row.deleteAt?.toISOString() ?? null, scheduledBy: row.deleteRequestedBy },
+    });
+    void this.logging.info('replicator', `[${row.project}] deletion cancelled by ${actor.actorEmail ?? 'unknown'}`);
+    return { ok: true, message: `Cancelled — "${row.project}" will not be deleted.` };
+  }
+
+  /** In-process set of teardowns running now, so a sweep never starts one twice. */
+  private readonly tearingDown = new Set<string>();
+
+  /**
+   * Flip a row to `deleting` (no more cancel). `fromHold` requires the timer to have
+   * run out; otherwise any non-busy row is claimed. Returns false if someone else
+   * got there first (cancel won, or another teardown started).
+   */
+  private async claimForTeardown(id: string, fromHold: boolean): Promise<boolean> {
+    const res = await this.prisma.replicatorDeployment.updateMany({
+      where: {
+        id,
+        status: { notIn: ['pending', 'updating', 'deleting'] },
+        ...(fromHold ? { deleteAt: { lte: new Date() } } : {}),
+      },
+      data: { status: 'deleting', phase: 'Removing…' },
+    });
+    return res.count === 1;
+  }
+
+  /**
+   * Sweep: tear down every deployment whose hold has run out. Also resumes a
+   * teardown that a restart interrupted (row left in `deleting` with nothing
+   * running here). Returns how many teardowns it started.
+   */
+  async runDueDeletions(now: Date = new Date()): Promise<number> {
+    const rows = await this.prisma.replicatorDeployment.findMany({
+      where: { OR: [{ deleteAt: { lte: now } }, { status: 'deleting' }] },
+    });
+    let started = 0;
+    for (const r of rows) {
+      if (this.tearingDown.has(r.id)) continue;
+      // Mark it ours before any await, so a concurrent sweep or "Delete now" can't
+      // also pick it up.
+      this.tearingDown.add(r.id);
+      if (r.status === 'deleting') {
+        // Orphaned by a restart mid-teardown (single Cerebro instance) — finish it.
+        void this.logging.warn('replicator', `[${r.project}] resuming a deletion interrupted by a restart`);
+      } else if (!isDue(r, now) || !(await this.claimForTeardown(r.id, true))) {
+        this.tearingDown.delete(r.id);
+        continue;
+      }
+      started++;
+      void this.remove(r.id, { actorId: null, actorEmail: r.deleteRequestedBy ?? null })
+        .then((res) => void this.logging.info('replicator', `[${r.project}] deletion hold ended: ${res.message}`))
+        .catch(async (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          void this.logging.warn('replicator', `[${r.project}] scheduled deletion failed: ${msg}`);
+          // Leave it visible (not silently stuck in "deleting"), with the hold cleared
+          // so the operator can retry Delete.
+          await this.prisma.replicatorDeployment.updateMany({
+            where: { id: r.id },
+            data: { status: 'error', phase: null, deleteAt: null, deleteRequestedBy: null, lastMessage: `Scheduled deletion failed: ${msg}` },
+          }).catch(() => undefined);
+        })
+        .finally(() => this.tearingDown.delete(r.id));
+    }
+    return started;
+  }
+
+  /**
+   * The actual teardown (ingress, backend, secrets, row). Callers go through
+   * requestRemove / the sweep so the hold applies; this runs immediately.
+   */
   async remove(id: string, actor: ActorCtx): Promise<{ ok: boolean; message: string }> {
     const { row, app } = await this.load(id);
     const problems: string[] = [];
@@ -894,6 +1037,9 @@ export class DeploymentService {
       updateAvailable: row.updateAvailable,
       availableCommit: row.availableCommit,
       ingress: ingress ?? [],
+      deleteAt: row.deleteAt ? row.deleteAt.toISOString() : null,
+      deleteInSeconds: secondsLeft(row.deleteAt),
+      deleteRequestedBy: row.deleteRequestedBy ?? null,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     };

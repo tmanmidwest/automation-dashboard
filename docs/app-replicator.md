@@ -542,6 +542,32 @@ infra). Every deploy/teardown writes an audit event → shows up in Ship's Log.
   Introduces a `DeployTarget` seam so the Docker path is unchanged. Full design + phasing in
   [app-replicator-ecs-target.md](app-replicator-ecs-target.md).
 
+## Delayed deletion
+
+Confirming **Delete** on a deployment no longer tears it down. It starts a **3-minute hold**:
+the row turns red with a live countdown ("Scheduled for deletion in 2:57 · by …"), a
+**Cancel deletion** button and a **Delete now** link, and the app card shows an "N pending
+deletion" chip even when collapsed. Cancel leaves the deployment exactly as it was; nothing on
+the host has been touched during the hold.
+
+- **Stored in the DB, not a timer** — `ReplicatorDeployment.deleteAt` (+ `deleteRequestedBy`,
+  migration 0062). `DeletionHoldService` sweeps every 5 s and tears down rows whose `deleteAt`
+  has passed. A Cerebro restart/redeploy during the hold doesn't lose it; if Cerebro was down when
+  it ran out, the first sweep after boot deletes it. A teardown cut off mid-way by a restart (row
+  left in `deleting`) is resumed.
+- **Once the timer runs out** the row goes to status `deleting` and can no longer be cancelled;
+  the teardown is the same as before (ingress → stack → secrets → row). If it fails, the row goes
+  to `error` with the hold cleared, so Delete can be retried.
+- **Delete again during the hold** keeps the original timer (no reset, no double delete).
+- **While held**, Redeploy / Edit & redeploy / Add ingress are refused (UI and API) — cancel first.
+- **Delete is refused while a deploy is running** (`pending`/`updating`).
+- **API**: `DELETE /api/replicator/deployments/:id` starts the hold (`?now=true` skips it);
+  `POST /api/replicator/deployments/:id/cancel-delete` cancels. MCP: `teardown_replicator_deployment`
+  starts the hold, `cancel_replicator_deletion` cancels.
+- **Audit**: `replicator.remove_scheduled`, `replicator.remove_cancelled`, then `replicator.remove`.
+- **Length**: `REPLICATOR_DELETE_HOLD_SECONDS` env var (default 180, 0 = old immediate behaviour,
+  max 3600). The confirm dialog's text says 3 minutes; the countdown always shows the real time.
+
 ## Safety & edge cases
 
 - **Preflight before mutate** — port conflict, `compose config -q`, ingress reachability all checked

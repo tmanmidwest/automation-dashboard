@@ -251,7 +251,8 @@ export interface ReplicatorMount {
   readOnly: boolean;
 }
 
-export type ReplicatorDeploymentStatus = 'pending' | 'deployed' | 'error' | 'updating' | 'stopped';
+/** `deleting` = the delayed-deletion hold ran out and the teardown is running. */
+export type ReplicatorDeploymentStatus = 'pending' | 'deployed' | 'error' | 'updating' | 'stopped' | 'deleting';
 
 /** One running instance of an app on a target host. */
 export interface ReplicatorDeployment {
@@ -296,8 +297,26 @@ export interface ReplicatorDeployment {
   availableCommit?: string | null;
   /** Ingress routes fronting this deployment's ports (Phase 2). */
   ingress?: ReplicatorIngress[];
+  /**
+   * Delayed-deletion hold: ISO time the deployment will be torn down, or null when
+   * no deletion is pending. Cancel clears it. See docs/app-replicator.md.
+   */
+  deleteAt?: string | null;
+  /** Seconds left on the hold when this response was built (avoids client clock skew). */
+  deleteInSeconds?: number | null;
+  /** Who scheduled the pending deletion. */
+  deleteRequestedBy?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Result of asking to delete a deployment (starts the hold, or deletes now). */
+export interface ReplicatorDeleteResult {
+  ok: boolean;
+  message: string;
+  /** Set when a hold was started (or was already running); absent after an immediate delete. */
+  deleteAt?: string | null;
+  deleteInSeconds?: number | null;
 }
 
 // ── DTOs ──────────────────────────────────────────────────────────

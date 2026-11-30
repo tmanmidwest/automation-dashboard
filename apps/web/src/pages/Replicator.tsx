@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown } from 'lucide-react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2 } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
   IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, TargetKind,
-  DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount,
+  DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount, ReplicatorDeleteResult,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
@@ -25,8 +25,31 @@ const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric
 
 const STATUS_COLOR: Record<string, string> = {
   deployed: 'text-emerald-400', pending: 'text-amber-400', updating: 'text-amber-400',
-  error: 'text-destructive', stopped: 'text-muted-foreground',
+  error: 'text-destructive', stopped: 'text-muted-foreground', deleting: 'text-destructive',
 };
+
+/** "2:59" countdown label for the delayed-deletion hold. */
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/**
+ * Seconds left on a deployment's deletion hold, ticking every second. Counts down
+ * from the server's `deleteInSeconds` at fetch time (not `deleteAt` vs the local
+ * clock), so a skewed browser clock can't show the wrong time.
+ */
+function useHoldSecondsLeft(d: ReplicatorDeployment, fetchedAt: number): number | null {
+  const [now, setNow] = useState(() => Date.now());
+  const held = d.deleteInSeconds != null;
+  useEffect(() => {
+    if (!held) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [held]);
+  if (d.deleteInSeconds == null) return null;
+  return Math.max(0, d.deleteInSeconds - Math.floor((now - fetchedAt) / 1000));
+}
 
 /**
  * Approximate monthly USD for a Fargate task (us-east-1 rates; excludes the shared
@@ -66,6 +89,8 @@ export function Replicator() {
 
   const [apps, setApps] = useState<ReplicatorApp[] | null>(null);
   const [deployments, setDeployments] = useState<ReplicatorDeployment[]>([]);
+  /** When the deployment list was last fetched — the base for hold countdowns. */
+  const [fetchedAt, setFetchedAt] = useState(() => Date.now());
   const [targets, setTargets] = useState<ReplicatorTarget[]>([]);
   const [ingressTargets, setIngressTargets] = useState<IngressTarget[]>([]);
   const [gitSecrets, setGitSecrets] = useState<SecretSummary[]>([]);
@@ -109,7 +134,7 @@ export function Replicator() {
         api.get<ReplicatorTarget[]>('/api/replicator/targets'),
         api.get<IngressTarget[]>('/api/replicator/ingress/targets'),
       ]);
-      setApps(a); setDeployments(d); setTargets(t); setIngressTargets(it);
+      setApps(a); setDeployments(d); setFetchedAt(Date.now()); setTargets(t); setIngressTargets(it);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : 'Failed to load.');
       setApps([]);
@@ -138,14 +163,17 @@ export function Replicator() {
     [targets],
   );
 
-  // While any deploy/redeploy is running in the background, poll so the row's
-  // phase + final status update on their own.
-  const inFlight = deployments.some((d) => d.status === 'pending' || d.status === 'updating');
+  // While any deploy/redeploy/teardown is running in the background, poll so the
+  // row's phase + final status update on their own. A pending deletion hold polls
+  // too (slower), so the row disappears when its timer runs out and a cancel from
+  // another tab or the assistant shows up here.
+  const inFlight = deployments.some((d) => d.status === 'pending' || d.status === 'updating' || d.status === 'deleting');
+  const anyHeld = deployments.some((d) => d.deleteAt);
   useEffect(() => {
-    if (!inFlight) return;
-    const t = setInterval(() => { void refresh(); }, 2500);
+    if (!inFlight && !anyHeld) return;
+    const t = setInterval(() => { void refresh(); }, inFlight ? 2500 : 5000);
     return () => clearInterval(t);
-  }, [inFlight]);
+  }, [inFlight, anyHeld]);
 
   return (
     <div className="space-y-6">
@@ -199,6 +227,7 @@ export function Replicator() {
               onIngress={setIngressFor}
               onEnv={setEnvFor}
               onChanged={refresh}
+              fetchedAt={fetchedAt}
               setErr={setErr}
             />
           ))}
@@ -266,24 +295,28 @@ export function Replicator() {
 
 // ── App card + its deployments ──────────────────────────────────────
 
-function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, hostIps, onDeploy, onRefreshSchema, onEditCompose, onEdit, onIngress, onEnv, onChanged, setErr }: {
+function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, hostIps, onDeploy, onRefreshSchema, onEditCompose, onEdit, onIngress, onEnv, onChanged, fetchedAt, setErr }: {
   app: ReplicatorApp; expanded: boolean; onToggle: () => void;
   deployments: ReplicatorDeployment[]; canWrite: boolean; hasIngress: boolean;
   /** Docker connector instance id → host IP/name from its SSH config. */
   hostIps: Map<string, string>;
   onDeploy: () => void; onRefreshSchema: () => void; onEditCompose: () => void; onEdit: (d: ReplicatorDeployment) => void;
   onIngress: (d: ReplicatorDeployment) => void; onEnv: (d: ReplicatorDeployment) => void;
-  onChanged: () => void; setErr: (s: string | null) => void;
+  onChanged: () => void; fetchedAt: number; setErr: (s: string | null) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const ports = app.variables.filter((v) => v.role === 'host_port').length;
   const secrets = app.variables.filter((v) => v.secret).length;
-  const isInFlight = (d: ReplicatorDeployment) => d.status === 'pending' || d.status === 'updating';
+  const isInFlight = (d: ReplicatorDeployment) => d.status === 'pending' || d.status === 'updating' || d.status === 'deleting';
+  /** A deletion hold is counting down, or the teardown is running — no other actions. */
+  const isHeld = (d: ReplicatorDeployment) => !!d.deleteAt || d.status === 'deleting';
   /** How many operator-added env entries an instance carries (shown on its row). */
   const extraCount = (d: ReplicatorDeployment) => Object.keys(d.extraEnv ?? {}).length + (d.extraSecretVars?.length ?? 0);
 
   /** The deployment whose Redeploy button was clicked, awaiting Confirm (guards against stray clicks). */
   const [confirmUpdate, setConfirmUpdate] = useState<ReplicatorDeployment | null>(null);
+  /** The deployment whose Delete button was clicked, awaiting Confirm. */
+  const [confirmDelete, setConfirmDelete] = useState<ReplicatorDeployment | null>(null);
 
   async function act(id: string, fn: () => Promise<unknown>) {
     setBusy(id); setErr(null);
@@ -296,6 +329,7 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
   const errors = deployments.filter((d) => d.status === 'error').length;
   const busyCount = deployments.filter(isInFlight).length;
   const updates = deployments.filter((d) => d.updateAvailable && !isInFlight(d)).length;
+  const pendingDeletes = deployments.filter((d) => d.deleteAt && d.status !== 'deleting').length;
   const detailsId = `replicator-app-${app.id}`;
 
   return (
@@ -318,6 +352,12 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
             )}
             {errors > 0 && (
               <span className="rounded-full bg-destructive/15 text-destructive px-2 py-0.5">{errors} error{errors === 1 ? '' : 's'}</span>
+            )}
+            {pendingDeletes > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-destructive/15 text-destructive px-2 py-0.5"
+                title="Deletion scheduled — expand to see the countdown or cancel">
+                <Timer className="h-3 w-3" /> {pendingDeletes} pending deletion{pendingDeletes === 1 ? '' : 's'}
+              </span>
             )}
             {updates > 0 && (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 text-amber-400 px-2 py-0.5">
@@ -366,7 +406,7 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
           ) : (
           <div className="rounded-lg border border-border/60 divide-y divide-border/60">
             {deployments.map((d) => (
-              <div key={d.id} className="px-3 py-2 text-sm">
+              <div key={d.id} className={`px-3 py-2 text-sm ${isHeld(d) ? 'bg-destructive/5' : ''}`}>
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="font-medium truncate flex items-center gap-2">
@@ -381,7 +421,7 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
                       ) : (
                         <span className={`text-xs ${STATUS_COLOR[d.status] ?? ''}`}>· {d.status}</span>
                       )}
-                      {d.updateAvailable && !isInFlight(d) && (
+                      {d.updateAvailable && !isInFlight(d) && !isHeld(d) && (
                         <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 text-amber-400 px-2 py-0.5 text-[0.65rem] font-semibold"
                           title={`Repo moved to ${d.availableCommit?.slice(0, 7) ?? '?'} — redeploy to update`}>
                           <ArrowUpCircle className="h-3 w-3" /> update available
@@ -410,25 +450,34 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
                       <>
                       {hasIngress && (
                         <Button variant="ghost" size="icon" aria-label="Manage ingress" title="Expose via Cloudflare / NPM"
-                          disabled={isInFlight(d)} onClick={() => onIngress(d)}><Globe className="h-4 w-4" /></Button>
+                          disabled={isInFlight(d) || isHeld(d)} onClick={() => onIngress(d)}><Globe className="h-4 w-4" /></Button>
                       )}
-                      <Button variant="ghost" size="icon" aria-label="Edit & redeploy" disabled={busy === d.id || isInFlight(d)}
+                      <Button variant="ghost" size="icon" aria-label="Edit & redeploy" disabled={busy === d.id || isInFlight(d) || isHeld(d)}
                         title="Edit values / secrets / ports / extra env, then redeploy"
                         onClick={() => onEdit(d)}><Pencil className="h-4 w-4" /></Button>
-                      <Button variant={d.updateAvailable ? 'default' : 'ghost'} size="icon" aria-label="Redeploy" disabled={busy === d.id || isInFlight(d)}
+                      <Button variant={d.updateAvailable && !isHeld(d) ? 'default' : 'ghost'} size="icon" aria-label="Redeploy" disabled={busy === d.id || isInFlight(d) || isHeld(d)}
                         title={d.updateAvailable ? 'Update available — pull latest & redeploy' : 'Pull latest & redeploy'}
                         onClick={() => setConfirmUpdate(d)}>
                         {busy === d.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCw className="h-4 w-4" />}
                       </Button>
-                      <Button variant="ghost" size="icon" aria-label="Delete deployment" disabled={busy === d.id || isInFlight(d)}
-                        title="Stop, remove & clean up secrets"
-                        onClick={() => { if (confirm(`Remove deployment "${d.project}"? This stops the stack, removes any ingress, and deletes its secrets.`)) act(d.id, () => api.delete(`/api/replicator/deployments/${d.id}`)); }}>
+                      <Button variant="ghost" size="icon" aria-label="Delete deployment" disabled={busy === d.id || isInFlight(d) || isHeld(d)}
+                        title={isHeld(d) ? 'Already scheduled for deletion' : 'Stop, remove & clean up secrets (after a short hold you can cancel)'}
+                        onClick={() => setConfirmDelete(d)}>
                         <Trash2 className="h-4 w-4 text-destructive" />
                       </Button>
                       </>
                     )}
                   </div>
                 </div>
+                {isHeld(d) && (
+                  <DeleteHoldBanner d={d} fetchedAt={fetchedAt} canWrite={canWrite} busy={busy === d.id}
+                    onCancel={() => act(d.id, () => api.post(`/api/replicator/deployments/${d.id}/cancel-delete`))}
+                    onDeleteNow={() => {
+                      if (confirm(`Delete "${d.project}" now, skipping the rest of the hold? This can't be undone.`)) {
+                        void act(d.id, () => api.delete(`/api/replicator/deployments/${d.id}?now=true`));
+                      }
+                    }} />
+                )}
                 {d.ingress && d.ingress.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 mt-1.5">
                     {d.ingress.map((ing) => (
@@ -477,7 +526,72 @@ function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, h
           </Dialog>
         );
       })()}
+      {confirmDelete && (() => {
+        const d = confirmDelete;
+        const where = d.targetKind === 'ecs'
+          ? (d.ecs?.cluster ? `ECS cluster ${d.ecs.cluster}` : 'ECS')
+          : (d.dockerInstanceName ?? d.dockerInstanceId);
+        const close = () => setConfirmDelete(null);
+        return (
+          <Dialog open onClose={close} title={`Delete ${d.project}?`}
+            footer={<>
+              <Button variant="ghost" autoFocus onClick={close}>Keep it</Button>
+              <Button variant="destructive" onClick={() => {
+                close();
+                void act(d.id, () => api.delete<ReplicatorDeleteResult>(`/api/replicator/deployments/${d.id}`));
+              }}><Timer className="h-4 w-4" /> Schedule deletion</Button>
+            </>}>
+            <div className="space-y-2 text-sm">
+              <p>
+                You are about to delete <span className="font-semibold">{d.project}</span>
+                {d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{where}</span>.
+                This stops the stack, removes any ingress routes, and deletes its secrets.
+              </p>
+              <p className="text-muted-foreground">
+                Nothing is removed right away. The deployment is held for <span className="font-semibold text-foreground">3 minutes</span> with
+                a countdown on its row, and you can <span className="font-semibold text-foreground">Cancel</span> any time before it runs out.
+              </p>
+            </div>
+          </Dialog>
+        );
+      })()}
     </Card>
+  );
+}
+
+/** The red "Deleting in 2:47 · Cancel" strip on a held deployment row. */
+function DeleteHoldBanner({ d, fetchedAt, canWrite, busy, onCancel, onDeleteNow }: {
+  d: ReplicatorDeployment; fetchedAt: number; canWrite: boolean; busy: boolean;
+  onCancel: () => void; onDeleteNow: () => void;
+}) {
+  const left = useHoldSecondsLeft(d, fetchedAt);
+  const tearingDown = d.status === 'deleting' || left === 0;
+  return (
+    <div role="status" aria-live="polite"
+      className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2">
+      <p className="text-xs text-destructive flex items-center gap-1.5">
+        {tearingDown ? (
+          <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Deleting… {d.status === 'deleting' && d.phase ? <span className="opacity-80">({d.phase})</span> : null}</>
+        ) : (
+          <>
+            <Timer className="h-3.5 w-3.5" />
+            Scheduled for deletion in <span className="font-mono font-semibold text-sm tabular-nums">{formatCountdown(left ?? 0)}</span>
+            {d.deleteRequestedBy && <span className="opacity-70">· by {d.deleteRequestedBy}</span>}
+          </>
+        )}
+      </p>
+      {canWrite && !tearingDown && (
+        <div className="flex items-center gap-1.5">
+          <Button size="sm" variant="outline" disabled={busy} onClick={onCancel}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />} Cancel deletion
+          </Button>
+          <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={onDeleteNow}
+            title="Skip the rest of the hold and delete now">
+            Delete now
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }
 
