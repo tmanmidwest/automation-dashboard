@@ -359,7 +359,7 @@ export class PortainerImportService {
     return new PortainerApi({
       baseUrl: String(ctx.config.baseUrl ?? ''),
       apiToken: String(ctx.config.apiToken ?? ''),
-      insecureSkipVerify: ctx.config.insecureSkipVerify === undefined ? true : ctx.config.insecureSkipVerify === true || ctx.config.insecureSkipVerify === 'true',
+      insecureSkipVerify: ctx.config.insecureSkipVerify === true || ctx.config.insecureSkipVerify === 'true',
     });
   }
 }

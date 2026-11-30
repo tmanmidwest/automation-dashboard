@@ -17,8 +17,8 @@ nothing on a Docker host, is changed.
 1. In Portainer: your user name → **My account** → **Access tokens** → Add access token. Use an
    admin user so every stack is visible.
 2. In Cerebro: **Connectors** → add **Portainer** with the URL (e.g. `https://portainer.lan:9443`)
-   and the token. "Accept self-signed certificate" is on by default, because Portainer serves a
-   self-signed certificate on :9443 unless you gave it your own.
+   and the token. Turn on "Accept self-signed certificate" only if Portainer still uses its
+   built-in self-signed certificate on :9443 (it's off by default).
 3. Each host the stacks run on also needs to be a **Docker** connector with SSH, because App
    Replicator deploys over SSH.
 

@@ -60,8 +60,8 @@ export class PortainerConnector implements Connector {
         label: 'Accept self-signed certificate',
         type: 'boolean',
         required: false,
-        default: true,
-        help: 'Portainer serves HTTPS on :9443 with a self-signed certificate unless you gave it your own.',
+        default: false,
+        help: 'Turn on only if Portainer uses its built-in self-signed certificate (HTTPS on :9443 unless you gave it your own).',
       },
     ],
     resourceKinds: KINDS,
@@ -91,7 +91,7 @@ export class PortainerConnector implements Connector {
     return {
       baseUrl: String(ctx.config.baseUrl ?? ''),
       apiToken: String(ctx.config.apiToken ?? ''),
-      insecureSkipVerify: ctx.config.insecureSkipVerify === undefined ? true : asBool(ctx.config.insecureSkipVerify),
+      insecureSkipVerify: asBool(ctx.config.insecureSkipVerify),
     };
   }
 
