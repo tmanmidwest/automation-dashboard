@@ -30,6 +30,6 @@ import { SettingsModule } from '../settings/settings.module';
   controllers: [StackBackupController],
   providers: [BackupTargetService, SecretCaptureService, StackBackupService, StackRestoreService, StackBackupScheduler, StackBackupSetService, StackBackupAssuranceService, StackHostRestoreService],
   // Exported for the shared tool catalog (assistant / MCP).
-  exports: [BackupTargetService, StackBackupService, StackRestoreService, StackBackupSetService, StackBackupAssuranceService, StackHostRestoreService],
+  exports: [BackupTargetService, StackBackupScheduler, StackBackupService, StackRestoreService, StackBackupSetService, StackBackupAssuranceService, StackHostRestoreService],
 })
 export class StackBackupModule {}

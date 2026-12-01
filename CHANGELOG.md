@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack now leave the proxy alone. The setup snippet adds an optional `io.cerebro.role:
   socket-proxy` label. Needs a database migration (0065). See `docs/cerebro-plumbing.md`.
 ### Fixed
+- **Backup repositories no longer get stuck "locked".** A restic command that timed out was
+  killed without removing its lock. After that, nightly retention, prune and integrity checks on
+  that repository failed with "repository is locked" every night until someone ran
+  `restic unlock`. Now a timed-out restic is cancelled cleanly and removes its own lock.
+  Listing and browsing snapshots take no lock at all. Retention, integrity checks, backups and
+  restores clear stale locks on their own and try again. Locks from a run that is still going are
+  never touched: retention retries hourly, and an integrity check shows *Skipped* instead of
+  *FAILED*. There's a new **Unlock** button per repository (and an MCP tool) as a manual fallback.
+  Snapshot listings get 10 minutes instead of 2, and restic's cache now survives redeploys (new
+  optional compose volume `cerebro_restic_cache`).
 - **Stack backups that miss files are no longer shown as successful.** When restic saves a
   snapshot but can't read some files (permission denied, a socket, a database file changing
   mid-backup), the run is now **Incomplete** (amber) instead of green, on the Stacks, Activity and
