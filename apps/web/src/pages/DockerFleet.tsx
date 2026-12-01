@@ -525,7 +525,15 @@ function StacksView(p: {
                     <span className="text-emerald-400">{h.metrics.running} up</span>
                     {h.metrics.unhealthy > 0 && <span className="text-destructive">{h.metrics.unhealthy} unhealthy</span>}
                     {h.metrics.stopped > 0 && <span>{h.metrics.stopped} stopped</span>}
-                    {h.metrics.updates > 0 && <span className="text-amber-400" title="Containers whose tag has a newer published image">{h.metrics.updates} to pull</span>}
+                    {(() => {
+                      // The socket proxy is updated from Cerebro plumbing, not pulled here: count it apart.
+                      const proxyUpd = h.stacks.flatMap((s) => s.members).filter((m) => m.plumbing && m.hasUpdate).length;
+                      const pull = Math.max(0, h.metrics.updates - proxyUpd);
+                      return <>
+                        {pull > 0 && <span className="text-amber-400" title="Containers whose tag has a newer published image">{pull} to pull</span>}
+                        {proxyUpd > 0 && <PlumbingUpdateLink />}
+                      </>;
+                    })()}
                     <span className="opacity-50">·</span>
                     {h.metrics.hostLoadPct != null && <span>CPU {h.metrics.hostLoadPct}%</span>}
                     {h.metrics.hostMemUsedPct != null && <span>MEM {h.metrics.hostMemUsedPct}%</span>}
@@ -558,7 +566,14 @@ function StacksView(p: {
                               <span className="font-medium truncate">{s.name}</span>
                               <span className={cn('text-[11px] rounded-full px-2 py-0.5 capitalize shrink-0', statusBadgeColor(s.status))}>{s.status}</span>
                               <span className="text-xs text-muted-foreground shrink-0">{s.running}/{s.containers}</span>
-                              {s.updates > 0 && <span title="Containers whose tag has a newer published image — open the stack to see what changed" className="text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0">{s.updates} to pull</span>}
+                              {(() => {
+                                const proxyUpd = s.members.filter((m) => m.plumbing && m.hasUpdate).length;
+                                const pull = Math.max(0, s.updates - proxyUpd);
+                                return <>
+                                  {pull > 0 && <span title="Containers whose tag has a newer published image — open the stack to see what changed" className="text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0">{pull} to pull</span>}
+                                  {proxyUpd > 0 && <PlumbingUpdateLink />}
+                                </>;
+                              })()}
                               {(() => {
                                 const based = s.members.filter((m) => m.update?.kind === 'base');
                                 if (!based.length) return null;
@@ -694,7 +709,7 @@ function MemberRow(p: {
           {m.ports}
         </span>
       )}
-      {m.update && <UpdateChip u={m.update} />}
+      {m.update && (m.plumbing && m.hasUpdate ? <PlumbingUpdateLink /> : <UpdateChip u={m.update} />)}
       <div className="ml-auto flex items-center gap-0.5 shrink-0"><MemberActions {...p} /></div>
     </div>
     {m.update && <UpdateLine u={m.update} className="ml-6" />}
@@ -835,6 +850,18 @@ function describeUpdate(u?: FleetImageUpdate): string | null {
 }
 
 /** One quiet chip for the states that need a decision; nothing for up-to-date / unknown. */
+/** A socket-proxy update: done from the Cerebro plumbing panel (tested first, rolled back on failure). */
+function PlumbingUpdateLink() {
+  return (
+    <button type="button"
+      title="Cerebro's socket proxy has a new image. Update it from Cerebro plumbing at the top of this page: Check tests it as a second proxy first, Update swaps it and rolls back on failure."
+      onClick={(e) => { e.stopPropagation(); document.getElementById('cerebro-plumbing')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}
+      className="text-[11px] rounded-md border border-primary/50 bg-primary/10 text-primary px-1.5 py-0.5 shrink-0 hover:bg-primary/20">
+      proxy update · open Cerebro plumbing
+    </button>
+  );
+}
+
 function UpdateChip({ u, className }: { u: FleetImageUpdate; className?: string }) {
   const title = describeUpdate(u) ?? undefined;
   if (u.kind === 'pull') return <span title={title} className={cn('text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0', className)}>new image</span>;
