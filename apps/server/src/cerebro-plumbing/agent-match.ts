@@ -18,6 +18,8 @@ export interface MatchAgent {
   invHostname?: string | null;
   status: string;
   online: boolean;
+  /** "endpoint" (the per-machine health agent) or "waypoint" (a Fabric network gateway). */
+  mode?: string;
 }
 
 export type MatchKind = 'ip' | 'hostname' | 'chosen';
@@ -77,7 +79,10 @@ export function matchAgent(host: string | null, resolved: string[], agents: Matc
   const pick = (list: MatchAgent[], kind: MatchKind): MatchResult | null => {
     if (list.length === 1) return { agent: list[0], match: kind, ambiguous: [] };
     if (list.length > 1) {
-      // Prefer the one that is online when only one is.
+      // A Waypoint and a health agent on the same machine: prefer the health agent.
+      const endpoints = list.filter((a) => a.mode !== 'waypoint');
+      if (endpoints.length === 1) return { agent: endpoints[0], match: kind, ambiguous: [] };
+      // Otherwise prefer the one that is online when only one is.
       const online = list.filter((a) => a.online);
       if (online.length === 1) return { agent: online[0], match: kind, ambiguous: [] };
       return { agent: null, match: null, ambiguous: list };

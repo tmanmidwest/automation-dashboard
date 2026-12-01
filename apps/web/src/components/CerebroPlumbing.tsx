@@ -223,7 +223,7 @@ const when = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : ''
 
 function HostRow(p: {
   h: PlumbingHost; canAct: boolean; canWrite: boolean; busy?: string; note?: { ok: boolean; text: string };
-  agents: { id: string; name: string; online: boolean }[];
+  agents: { id: string; name: string; online: boolean; kind: 'agent' | 'waypoint'; version: string | null }[];
   onRescue: (h: PlumbingHost) => void; onSetAgent: (h: PlumbingHost, agentId: string) => void;
   onRun: (h: PlumbingHost, kind: 'check' | 'update') => void;
   onHistory: (instanceId: string) => void; history: PlumbingRun[] | null; onCloseHistory: () => void;
@@ -252,8 +252,16 @@ function HostRow(p: {
                 ? (
                   <select className="bg-transparent text-[11px] text-muted-foreground" value={r.match === 'chosen' ? r.agentId ?? '' : ''}
                     onChange={(e) => p.onSetAgent(h, e.target.value)} aria-label={`Rescue agent for ${h.hostName}`}>
-                    <option value="">{r.agentId && r.match !== 'chosen' ? `${r.agentName} (matched by ${r.match})` : r.ambiguous.length ? 'several match: pick one' : 'no agent found: pick one'}</option>
-                    {p.agents.map((a) => <option key={a.id} value={a.id}>{a.name}{a.online ? '' : ' (offline)'}</option>)}
+                    <option value="">{r.agentId && r.match !== 'chosen' ? `${r.agentName} · ${r.agentKind === 'waypoint' ? 'Waypoint' : 'health agent'} (matched by ${r.match})` : r.ambiguous.length ? 'several match: pick one' : 'no agent found: pick one'}</option>
+                    {(['agent', 'waypoint'] as const).map((kind) => {
+                      const list = p.agents.filter((a) => a.kind === kind);
+                      if (!list.length) return null;
+                      return (
+                        <optgroup key={kind} label={kind === 'agent' ? 'Health agents (one per machine)' : 'Fabric Waypoints (network gateways)'}>
+                          {list.map((a) => <option key={a.id} value={a.id}>{a.name}{a.version ? ` · v${a.version}` : ''}{a.online ? '' : ' · offline'}</option>)}
+                        </optgroup>
+                      );
+                    })}
                   </select>
                 )
                 : <span>{r.agentName ?? 'no rescue agent'}</span>}

@@ -193,6 +193,8 @@ export interface PlumbingRescueInfo {
   agentName: string | null;
   agentOnline: boolean;
   agentVersion: string | null;
+  /** Health agent on the machine, or a Fabric Waypoint (network gateway) that also runs there. */
+  agentKind?: 'agent' | 'waypoint' | null;
   /** The agent is new enough to take the rescue command (0.11.0+). */
   agentSupports: boolean;
   /** How the agent was matched to this host: an IP it reports, its hostname, or the person picked it. */
@@ -218,7 +220,7 @@ export interface PlumbingOverview {
   canaryPort: number;
   hosts: PlumbingHost[];
   /** Health agents, for picking the rescue agent of a host by hand. */
-  agents?: { id: string; name: string; online: boolean }[];
+  agents?: { id: string; name: string; online: boolean; kind: 'agent' | 'waypoint'; version: string | null }[];
   core: { hostName: string; instanceId: string; stack: string | null; members: CerebroCoreMember[] } | null;
   checkedAt: string;
 }
