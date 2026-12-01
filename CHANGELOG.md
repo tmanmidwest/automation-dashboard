@@ -7,6 +7,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **Cerebro plumbing: guarded updates for the Docker socket proxies.** Docker Fleet has a new
+  **Cerebro plumbing** panel listing the socket proxy Cerebro reaches each host through (and
+  Cerebro's own stack), apart from ordinary containers. **Check** pulls the new proxy image, runs it
+  as a temporary test proxy on port 23750 and probes every call Cerebro needs (reads, events,
+  container actions, shell, remove), then puts everything back: verdict **Safe**, **Needs review**
+  (permissions widened, a flag the new image no longer reads, a major version bump) or **Blocked**
+  (a call that works today fails, or it won't start). **Update** does the same, then swaps the real
+  proxy *through the test proxy* and rolls back automatically if the real one fails its checks, so a
+  bad proxy image can no longer strand a host. A restart mid-update is recovered on boot. History per
+  host; new alerts **Socket proxy update available** (hourly, policy "Notify", the default) and
+  **Socket proxy update rolled back or failed**. Plain Recreate, Stop, Update outdated and Update
+  stack now leave the proxy alone. The setup snippet adds an optional `io.cerebro.role:
+  socket-proxy` label. Needs a database migration (0065). See `docs/cerebro-plumbing.md`.
 ### Fixed
 - **Backup repositories no longer get stuck "locked".** A restic command that timed out was
   killed without removing its lock. After that, nightly retention, prune and integrity checks on

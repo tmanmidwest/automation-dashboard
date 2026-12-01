@@ -423,6 +423,26 @@ export class DockerApi {
   connectNetwork(networkId: string, containerId: string, endpointConfig: Record<string, unknown>): Promise<void> {
     return this.requestJson<void>('POST', `/networks/${encodeURIComponent(networkId)}/connect`, { Container: containerId, EndpointConfig: endpointConfig });
   }
+  /**
+   * The HTTP status one call gets, without throwing: 0 when the endpoint can't be
+   * reached at all. A 2xx whose body isn't a single JSON document (the /events
+   * stream) still counts as its 2xx. Used by the Cerebro plumbing contract probe,
+   * which needs "did the proxy let this through?", not the payload.
+   */
+  async probeStatus(method: string, path: string, body?: unknown, timeoutMs = 10_000): Promise<number> {
+    try {
+      await this.request<unknown>(method, path, body === undefined ? undefined : JSON.stringify(body), timeoutMs);
+      return 200;
+    } catch (err) {
+      return err instanceof DockerApiError && typeof err.status === 'number' ? err.status : 0;
+    }
+  }
+
+  /** Tag an image (by id or ref) as repo:tag. */
+  tagImage(image: string, repo: string, tag: string): Promise<void> {
+    return this.request<void>('POST', `/images/${encodeURIComponent(image)}/tag?repo=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}`);
+  }
+
   /** Full untyped inspect — recreate needs the complete Config/HostConfig the trimmed type omits. */
   inspectContainerFull(id: string): Promise<RawInspect> {
     return this.request<RawInspect>('GET', `/containers/${encodeURIComponent(id)}/json`);
@@ -571,7 +591,7 @@ export class DockerApi {
   }
 
   /** The old image's Config (for leaving its defaults to the new image). */
-  private async inspectImageConfig(ref: string): Promise<Record<string, unknown> | null> {
+  async inspectImageConfig(ref: string): Promise<Record<string, unknown> | null> {
     const img = await this.request<{ Config?: Record<string, unknown> | null }>('GET', `/images/${encodeURIComponent(ref)}/json`);
     return img?.Config ?? null;
   }

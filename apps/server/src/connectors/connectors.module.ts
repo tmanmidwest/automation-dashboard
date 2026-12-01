@@ -39,7 +39,7 @@ import { VmNameService } from './backblaze/vm-name.service';
     BackupRunService, BackupSchedulerService, BackupStateService, VmNameService,
     DockerStackService, NpmAuditPollService,
   ],
-  exports: [ConnectorRegistry, ConnectorInstanceService, ConsoleService, DockerStackService],
+  exports: [ConnectorRegistry, ConnectorInstanceService, ConsoleService, DockerStackService, JobService],
 })
 export class ConnectorsModule implements OnModuleInit {
   constructor(

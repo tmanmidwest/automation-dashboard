@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Loader2, RefreshCw, Server, ChevronRight, ChevronDown, Play, Square, RotateCw,
-  Boxes, Terminal, ScrollText, ArrowUpCircle, Search, X, Rocket, History, GitCompare, Pencil, Hammer, GitBranch, ExternalLink, SearchCheck,
+  Boxes, Terminal, ScrollText, ArrowUpCircle, Search, X, Rocket, History, GitCompare, Pencil, Hammer, GitBranch, ExternalLink, SearchCheck, ShieldCheck,
 } from 'lucide-react';
 import type { DockerFleet, FleetHost, FleetStack, FleetMember, FleetImageUpdate, ConnectorManifest, ConnectorOperation, ConnectorJobStatus } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
@@ -12,6 +12,7 @@ import { OperationDialog } from '@/components/OperationDialog';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { CerebroPlumbing } from '@/components/CerebroPlumbing';
 import { cn } from '@/lib/utils';
 import { statusBadgeColor } from '@/lib/utils';
 
@@ -188,9 +189,13 @@ export function DockerFleet() {
     matchesFocus(m, focus) &&
     (!query || m.name.toLowerCase().includes(query) || m.image.toLowerCase().includes(query) || stack.name.toLowerCase().includes(query));
 
-  const outdated = allMembers.filter((x) => x.m.hasUpdate);
+  // Cerebro's own plumbing never goes through the bulk update: the socket proxy has its
+  // guarded update (Cerebro plumbing panel), and Cerebro can't replace its own stack.
+  const outdated = allMembers.filter((x) => x.m.hasUpdate && !x.m.plumbing);
   const unhealthy = allMembers.filter((x) => x.m.status === 'unhealthy');
   const selectedMembers = allMembers.filter((x) => selected.has(memberKey(x.m)));
+  // Stopping the socket proxy would cut Cerebro off from that host with no way to start it again.
+  const stoppable = selectedMembers.filter((x) => x.m.plumbing !== 'socket-proxy');
 
   // ── actions ──────────────────────────────────────────────────────
   const withBusy = async (keys: string[], fn: () => Promise<void>, okMsg?: string) => {
@@ -301,13 +306,15 @@ export function DockerFleet() {
   // One-click "update the whole stack": pull the latest image + recreate every member.
   // Works on ANY stack (no compose needed) — the fit for externally-deployed stacks.
   const stackUpdate = (s: FleetStack) => {
-    if (!s.members.length) return;
-    const local = s.members.filter((m) => !shouldPull(m)).length;
+    // Cerebro's own plumbing is skipped: the socket proxy has its guarded update.
+    const members = s.members.filter((m) => !m.plumbing);
+    if (!members.length) return;
+    const local = members.filter((m) => !shouldPull(m)).length;
     const note = local
-      ? `\nPulls the latest image for ${s.members.length - local} and recreates each. ${local} built on this host ${local === 1 ? 'is' : 'are'} recreated without pulling.`
+      ? `\nPulls the latest image for ${members.length - local} and recreates each. ${local} built on this host ${local === 1 ? 'is' : 'are'} recreated without pulling.`
       : '\nPulls the latest image and recreates each.';
-    if (!confirm(`Update all ${s.members.length} container${s.members.length === 1 ? '' : 's'} in "${s.name}"?${note}`)) return;
-    return runUpdates(s.members, `Update "${s.name}"`);
+    if (!confirm(`Update all ${members.length} container${members.length === 1 ? '' : 's'} in "${s.name}"?${note}`)) return;
+    return runUpdates(members, `Update "${s.name}"`);
   };
   // One-click force-rebuild (managed stacks): git pull + `build --no-cache --pull` + recreate.
   const stackForceRebuild = (s: FleetStack) => {
@@ -426,6 +433,8 @@ export function DockerFleet() {
         {focus && <Button variant="ghost" size="sm" onClick={() => setFocus(null)}>Clear filter: {focus} <X className="h-3.5 w-3.5" /></Button>}
       </div>
 
+      <CerebroPlumbing canAct={canAct} canWrite={can('connectors:write')} onChanged={() => void load(true)} />
+
       {/* Fleet bulk actions */}
       {canAct && (
         <div className="flex flex-wrap items-center gap-2 mb-4">
@@ -441,7 +450,7 @@ export function DockerFleet() {
             <div className="flex items-center gap-1 ml-auto rounded-md border border-primary/40 bg-primary/5 px-2 py-1">
               <span className="text-xs text-muted-foreground mr-1">{selected.size} selected</span>
               <Button variant="ghost" size="sm" onClick={() => bulk(selectedMembers, (m) => containerAction(m, 'start'), 'Start')}><Play className="h-4 w-4" /></Button>
-              <Button variant="ghost" size="sm" onClick={() => bulk(selectedMembers, (m) => containerAction(m, 'stop'), 'Stop')}><Square className="h-4 w-4" /></Button>
+              <Button variant="ghost" size="sm" onClick={() => bulk(stoppable, (m) => containerAction(m, 'stop'), 'Stop')}><Square className="h-4 w-4" /></Button>
               <Button variant="ghost" size="sm" onClick={() => bulk(selectedMembers, (m) => containerAction(m, 'restart'), 'Restart')}><RotateCw className="h-4 w-4" /></Button>
               <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}><X className="h-4 w-4" /></Button>
             </div>
@@ -574,7 +583,7 @@ function StacksView(p: {
                                 </>}
                                 {/* Unmanaged stacks: one-click update (pull+recreate every member) + import path. */}
                                 {!s.managed && <>
-                                  <IconBtn title="Update stack (pull latest image + recreate every container)" onClick={() => p.stackUpdate(s)}><ArrowUpCircle className={cn('h-4 w-4', s.updates > 0 && 'text-amber-400')} /></IconBtn>
+                                  {s.members.some((m) => !m.plumbing) && <IconBtn title="Update stack (pull latest image + recreate every container)" onClick={() => p.stackUpdate(s)}><ArrowUpCircle className={cn('h-4 w-4', s.updates > 0 && 'text-amber-400')} /></IconBtn>}
                                   <IconBtn title="Import to manage (paste compose or point at a git repo)" onClick={() => p.openOp('deploy-stack', s.instanceId, undefined, { name: s.id })}><Rocket className="h-4 w-4" /></IconBtn>
                                 </>}
                                 {/* Whole-stack lifecycle — works on ANY stack (acts on its containers). */}
@@ -582,7 +591,8 @@ function StacksView(p: {
                                   ? <IconBtn title="Start stack" onClick={() => p.stackAction(s, 'start')}><Play className="h-4 w-4" /></IconBtn>
                                   : <>
                                     <IconBtn title="Restart stack" onClick={() => p.stackAction(s, 'restart')}><RotateCw className="h-4 w-4" /></IconBtn>
-                                    <IconBtn title="Stop stack" onClick={() => p.stackAction(s, 'stop')}><Square className="h-4 w-4" /></IconBtn>
+                                    {/* Stopping the stack that holds the socket proxy would cut Cerebro off from this host. */}
+                                    {!s.members.some((m) => m.plumbing === 'socket-proxy') && <IconBtn title="Stop stack" onClick={() => p.stackAction(s, 'stop')}><Square className="h-4 w-4" /></IconBtn>}
                                   </>}
                               </div>
                             )}
@@ -696,20 +706,35 @@ function MemberActions(p: {
   const isBusy = p.busy.has(p.memberKey(m));
   if (isBusy) return <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />;
   const running = RUNNING_LIKE.has(m.status);
+  const isProxy = m.plumbing === 'socket-proxy';
   return (
     <>
+      {m.plumbing && (
+        <button title={PLUMBING_TITLE[m.plumbing]} onClick={() => document.getElementById('cerebro-plumbing')?.scrollIntoView({ behavior: 'smooth' })}
+          className="inline-flex items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[11px] text-primary mr-1">
+          <ShieldCheck className="h-3 w-3" />{m.plumbing === 'canary' ? 'test proxy' : 'Cerebro'}
+        </button>
+      )}
       {running
-        ? <IconBtn title="Stop" onClick={() => p.containerAction(m, 'stop')}><Square className="h-4 w-4" /></IconBtn>
+        ? !isProxy && <IconBtn title="Stop" onClick={() => p.containerAction(m, 'stop')}><Square className="h-4 w-4" /></IconBtn>
         : <IconBtn title="Start" onClick={() => p.containerAction(m, 'start')}><Play className="h-4 w-4" /></IconBtn>}
       <IconBtn title="Restart" onClick={() => p.containerAction(m, 'restart')}><RotateCw className="h-4 w-4" /></IconBtn>
-      <IconBtn title={recreateTitle(m)} onClick={() => p.containerRecreate(m)}>
-        <ArrowUpCircle className={cn('h-4 w-4', m.hasUpdate && 'text-amber-400')} />
-      </IconBtn>
+      {!m.plumbing && (
+        <IconBtn title={recreateTitle(m)} onClick={() => p.containerRecreate(m)}>
+          <ArrowUpCircle className={cn('h-4 w-4', m.hasUpdate && 'text-amber-400')} />
+        </IconBtn>
+      )}
       <IconBtn title="Shell" onClick={() => p.openConsole(m, 'shell')}><Terminal className="h-4 w-4" /></IconBtn>
       <IconBtn title="Logs" onClick={() => p.openConsole(m, 'logs')}><ScrollText className="h-4 w-4" /></IconBtn>
     </>
   );
 }
+
+const PLUMBING_TITLE: Record<string, string> = {
+  'socket-proxy': 'The socket proxy Cerebro reaches this host through. Update it from Cerebro plumbing (tested first, rolled back on failure); stopping it here is disabled.',
+  'cerebro-core': 'Part of Cerebro itself. Update it on its host with docker compose; Cerebro can\'t replace its own containers.',
+  canary: 'A guarded update\'s temporary test proxy. Removed automatically when the update finishes.',
+};
 
 function IconBtn({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }) {
   return (

@@ -290,6 +290,7 @@ function buildStacks(instanceId: string, stacks: ConnectorResource[], containers
       ports: str(c.details?.ports) || undefined,
       status: c.status ?? 'unknown',
       hasUpdate: c.tags?.updates === 'available',
+      ...(isPlumbing(c.details?.plumbing) ? { plumbing: c.details!.plumbing as FleetMember['plumbing'] } : {}),
       ...(update ? { update } : {}),
     });
     membersByStack.set(project, arr);
@@ -321,6 +322,10 @@ function buildStacks(instanceId: string, stacks: ConnectorResource[], containers
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function isPlumbing(v: unknown): boolean {
+  return v === 'socket-proxy' || v === 'cerebro-core' || v === 'canary';
 }
 
 function str(v: unknown): string {
