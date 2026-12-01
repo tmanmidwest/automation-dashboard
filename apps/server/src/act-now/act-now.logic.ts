@@ -184,7 +184,8 @@ export function updateItems(machines: UpdateMachineIn[], now: Date = new Date())
 // ── Posture ────────────────────────────────────────────────────────────────
 
 /** Posture's own OS-update findings repeat the update items (per machine, with CVEs). */
-const SKIP_POSTURE = (id: string) => id.startsWith('os-') || id.startsWith('backup-orphan:');
+/** …and the stack-backup "missing files" finding repeats the per-stack partial backup items. */
+const SKIP_POSTURE = (id: string) => id.startsWith('os-') || id.startsWith('backup-orphan:') || id === 'stack-backup-partial';
 const VZDUMP = (id: string) => id.startsWith('backup-missing:') || id.startsWith('backup-stale:');
 const isOpen = (a: PostureFinding['affected'][number]) => !a.status || a.status === 'open';
 
@@ -365,6 +366,8 @@ export interface BackupPolicyIn {
   verifiedAt: Date | null;
   /** False when the hourly coverage sweep no longer sees the stack on its host. */
   present: boolean;
+  /** When lastStatus is `partial`: how many paths the latest run could not read, and the first few. */
+  partial?: { count: number; sample: string[]; at: Date | null } | null;
 }
 
 export interface UnprotectedStackIn {
@@ -453,22 +456,38 @@ export function backupItems(b: BackupIn, now: Date = new Date()): ActNowItem[] {
         hosts: [p.hostName],
         evidence: p.lastMessage ? [{ label: 'Last run', note: p.lastMessage }] : [],
       }, now));
-    } else if (p.frequency !== 'off' && p.intervalMs > 0) {
+    } else if (p.frequency !== 'off' && p.intervalMs > 0 && now.getTime() - (p.lastSuccess ?? p.createdAt).getTime() > p.intervalMs * BACKUP_STALE_FACTOR) {
       const ref = p.lastSuccess ?? p.createdAt;
-      if (now.getTime() - ref.getTime() > p.intervalMs * BACKUP_STALE_FACTOR)
-        out.push(finish({
-          ...base,
-          key: `backup-policy:${p.id}`,
-          tier: 4,
-          title: p.lastSuccess ? `${p.stackName} hasn’t backed up since ${p.lastSuccess.toISOString().slice(0, 10)}` : `${p.stackName} has never backed up`,
-          reason: [`On ${p.hostName}`, `scheduled ${p.scheduleText.toLowerCase()}`, lastGood].join(' · '),
-          why: 'The schedule should have produced a backup by now, but nothing has succeeded. A scheduled backup that silently stops is only noticed when you need it.',
-          fix: 'Check the stack on Stack Backups: run Back up now and look at the result.',
-          since: iso(ref),
-          count: 1,
-          hosts: [p.hostName],
-          evidence: [],
-        }, now));
+      out.push(finish({
+        ...base,
+        key: `backup-policy:${p.id}`,
+        tier: 4,
+        title: p.lastSuccess ? `${p.stackName} hasn’t backed up since ${p.lastSuccess.toISOString().slice(0, 10)}` : `${p.stackName} has never backed up`,
+        reason: [`On ${p.hostName}`, `scheduled ${p.scheduleText.toLowerCase()}`, lastGood].join(' · '),
+        why: 'The schedule should have produced a backup by now, but nothing has succeeded. A scheduled backup that silently stops is only noticed when you need it.',
+        fix: 'Check the stack on Stack Backups: run Back up now and look at the result.',
+        since: iso(ref),
+        count: 1,
+        hosts: [p.hostName],
+        evidence: [],
+      }, now));
+    } else if (p.lastStatus === 'partial') {
+      // A snapshot exists but is missing files (restic exit 3): not a clean restore point.
+      const n = Math.max(p.partial?.count ?? 0, 1);
+      out.push(finish({
+        ...base,
+        key: `backup-partial:${p.id}`,
+        tier: 4,
+        title: `${p.stackName} backup is missing files`,
+        reason: [`On ${p.hostName}`, `${plural(n, 'path')} could not be read`, p.partial?.at ? `last run ${ago(p.partial.at, now)}` : null].filter(Boolean).join(' · '),
+        why: `The latest backup of ${p.stackName} to ${p.targetName} saved a snapshot, but restic could not read ${n === 1 ? 'one path' : `${n} paths`} (permission denied, a socket, or a file changing mid-backup). Those files are not in the snapshot, so a restore will not bring them back.`,
+        fix: 'Open the run on Stack Backups to see which paths. Fix their permissions, set the backup to stop the stack (or add a dump hook) for databases, or exclude paths you never need back.',
+        since: iso(p.partial?.at ?? null),
+        count: 1,
+        hosts: [p.hostName],
+        evidence: (p.partial?.sample ?? []).slice(0, 5).map((path) => ({ label: path, note: 'could not be read' })),
+        links: [{ label: 'Open the stack on Stack Backups', to: `/backups?q=${encodeURIComponent(p.stackName)}` }],
+      }, now));
     }
     if (p.verifyStatus === 'error')
       out.push(finish({

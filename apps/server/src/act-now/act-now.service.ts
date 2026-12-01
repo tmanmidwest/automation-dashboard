@@ -28,6 +28,8 @@ import {
   type BackupIn,
   type UpdateMachineIn,
 } from './act-now.logic';
+import { SNAPSHOT_STATUSES } from '../stack-backup/run-status';
+import { loadPartialBackups } from '../stack-backup/partial-findings';
 
 const CACHE_MS = 60_000;
 /** While the posture build is still running, look again sooner. */
@@ -244,15 +246,19 @@ export class ActNowService {
     // Last success and the current failure streak per policy, from the last 60 days of runs.
     const runs = policies.length
       ? await this.prisma.stackBackupRun.findMany({
-        where: { policyId: { in: policies.map((p) => p.id) }, status: { in: ['success', 'error'] }, startedAt: { gte: new Date(now.getTime() - 60 * 86_400_000) } },
+        where: { policyId: { in: policies.map((p) => p.id) }, status: { in: [...SNAPSHOT_STATUSES, 'error'] }, startedAt: { gte: new Date(now.getTime() - 60 * 86_400_000) } },
         orderBy: { startedAt: 'desc' },
         select: { policyId: true, status: true, startedAt: true },
       })
       : [];
     const runsBy = new Map<string, typeof runs>();
     for (const r of runs) if (r.policyId) runsBy.set(r.policyId, [...(runsBy.get(r.policyId) ?? []), r]);
-    const olderSuccess = await this.prisma.stackBackupRun.groupBy({ by: ['policyId'], where: { status: 'success' }, _max: { startedAt: true } });
+    const olderSuccess = await this.prisma.stackBackupRun.groupBy({ by: ['policyId'], where: { status: { in: SNAPSHOT_STATUSES } }, _max: { startedAt: true } });
     const lastSuccessAll = new Map(olderSuccess.map((r) => [r.policyId, r._max.startedAt]));
+
+    // What the latest run of each `partial` stack could not read.
+    const partialBy = new Map((await loadPartialBackups(this.prisma as unknown as Parameters<typeof loadPartialBackups>[0]).catch(() => []))
+      .map((x) => [x.policyId, { count: x.unreadableCount, sample: x.sample, at: x.at }]));
 
     const policyIn = policies
       .filter((p) => hostName.has(p.connectorInstanceId))
@@ -286,6 +292,7 @@ export class ActNowService {
           verifyMessage: p.verifyMessage,
           verifiedAt: p.verifiedAt,
           present: !entry || now.getTime() - entry.lastSeenAt.getTime() < PRESENT_MS,
+          partial: partialBy.get(p.id) ?? null,
         };
       });
 

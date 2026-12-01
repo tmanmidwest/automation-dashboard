@@ -22,6 +22,16 @@ export const ALERT_TYPES: AlertTypeDef[] = [
     connectorScoped: true,
   },
   {
+    key: 'backup.partial',
+    label: 'Backup incomplete',
+    description: 'A stack backup saved a snapshot, but some files could not be read (permission denied, a socket, a file locked mid-write), so they are missing from it.',
+    category: 'Backups',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+  {
     key: 'backup.success',
     label: 'Backup succeeded',
     description: 'A scheduled or manual backup completed successfully.',

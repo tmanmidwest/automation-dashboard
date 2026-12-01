@@ -20,7 +20,7 @@ import { SecretCaptureService, detectFileSecrets, redactCompose } from './secret
 import { bindSlug, inspectStack, manifestOf, type StackInspection } from './stack-inspect';
 import { synthesizeCompose } from './compose-synth';
 import { appendHostFiles, removeHostDir, runHelper, writeHostDir, type HelperMount } from './helper-runner';
-import { friendlyRestic, parseBackupSummary, resticEnv, runResticLocalTolerant } from './restic-cli';
+import { friendlyRestic, parseBackupSummary, parseUnreadable, resticEnv, runResticLocalTolerant, type UnreadablePath } from './restic-cli';
 import { quiesceStack, runHooks, type Resume } from './quiesce';
 import { cleanOverrides, inheritedColumns, setSealKey, transferFor } from './set-inherit';
 import {
@@ -771,9 +771,10 @@ export class StackBackupService {
 
       const summary = parseBackupSummary(res.stdout);
       // restic exits 3 when the snapshot was written but some source files could not
-      // be read (a permission-denied corner of a bind mount, a socket). That is a
-      // warning about coverage, not a failed backup — record it as such rather than
-      // throwing away a snapshot that exists.
+      // be read (a permission-denied corner of a bind mount, a socket, a file locked
+      // mid-write). The snapshot exists, so this is not a failure — but it is not a
+      // clean restore point either: it is recorded as `partial`, with the paths, and
+      // alerts on its own (docs/stack-backup.md#partial-backups).
       const warned = res.code === 3 && !!summary.snapshotId;
       if (res.code !== 0 && !warned) {
         const err = friendlyRestic({ stderr: res.stderr || res.stdout, message: `helper exited ${res.code}` });
@@ -783,14 +784,21 @@ export class StackBackupService {
         throw err;
       }
 
+      const unreadable = warned ? unreadableOf(res, captureRoot, includedBinds.map((b) => b.path)) : null;
+      const skipped = unreadable ? Math.max(unreadable.total, 1) : 0;
       const message = summary.snapshotId
         ? `Snapshot ${summary.snapshotId.slice(0, 8)} — ${fmtBytes(summary.bytesAdded)} added of ${fmtBytes(summary.bytesTotal)} processed.` +
-          (warned ? ' Some files could not be read — see the log.' : '')
+          (warned ? ` Incomplete: ${skipped} ${skipped === 1 ? 'path' : 'paths'} could not be read${unreadable?.paths[0] ? ` (${unreadable.paths[0].path}${skipped > 1 ? ', …' : ''})` : ''}.` : '')
         : 'Backup completed.';
       say(message);
+      if (unreadable?.paths.length) {
+        say(`Could not read (${unreadable.total}):`);
+        for (const u of unreadable.paths) say(`  ${u.path} — ${u.error}`);
+        if (unreadable.total > unreadable.paths.length) say(`  …and ${unreadable.total - unreadable.paths.length} more.`);
+      }
 
       await this.finish(runId, policyId, {
-        status: 'success',
+        status: warned ? 'partial' : 'success',
         message,
         snapshotId: summary.snapshotId ?? null,
         bytesAdded: summary.bytesAdded,
@@ -801,8 +809,10 @@ export class StackBackupService {
         binds: bindCount,
         durationMs: Date.now() - started,
         log: log.join('\n'),
+        unreadable: unreadable?.paths ?? null,
+        unreadableCount: warned ? skipped : null,
       });
-      void this.logging.info('stack-backup', `[${host.name}/${policy.stackName}] ${message}`);
+      void this.logging[warned ? 'warn' : 'info']('stack-backup', `[${host.name}/${policy.stackName}] ${message}`);
     } catch (err) {
       const message = msg(err);
       say(`Failed: ${message}`);
@@ -826,6 +836,7 @@ export class StackBackupService {
     data: {
       status: string; message: string; snapshotId?: string | null; bytesAdded?: number; bytesTotal?: number;
       filesNew?: number; filesTotal?: number; volumes?: number; binds?: number; durationMs: number; log: string;
+      unreadable?: UnreadablePath[] | null; unreadableCount?: number | null;
     },
   ): Promise<void> {
     await this.prisma.stackBackupRun.update({
@@ -842,6 +853,8 @@ export class StackBackupService {
         binds: data.binds ?? 0,
         durationMs: data.durationMs,
         log: data.log.slice(-MAX_LOG_CHARS),
+        unreadable: data.unreadable ? (data.unreadable as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+        unreadableCount: data.unreadableCount ?? null,
         finishedAt: new Date(),
       },
     }).catch(() => { /* the run row may have been deleted mid-flight */ });
@@ -853,15 +866,16 @@ export class StackBackupService {
     // Alerting lives here rather than at each call site, so a scheduled run and a
     // manual one notify identically.
     const where = policy ? `${policy.stackName}` : 'a stack';
-    await this.notifications.dispatchAlert(
-      data.status === 'success' ? 'backup.success' : 'backup.failure',
-      {
-        title: data.status === 'success' ? `Stack backup succeeded: ${where}` : `Stack backup FAILED: ${where}`,
-        body: data.message,
-        dedupeKey: `stack-backup:${policyId}:${data.status}`,
-        connectorId: policy?.connectorInstanceId,
-      },
-    ).catch(() => { /* a notification failure must never fail the run */ });
+    const alert = ALERT_OF[data.status] ?? ALERT_OF.error;
+    await this.notifications.dispatchAlert(alert.key, {
+      title: `${alert.title}: ${where}`,
+      body: data.status === 'partial'
+        ? `${data.message}\n\nThe snapshot was saved, but the files listed in the run log are missing from it, so a restore will not bring them back. ` +
+          'Open the run on Stack Backups to see which paths, then fix their permissions, stop or dump what was writing to them, or exclude them on purpose.'
+        : data.message,
+      dedupeKey: `stack-backup:${policyId}:${data.status}`,
+      connectorId: policy?.connectorInstanceId,
+    }).catch(() => { /* a notification failure must never fail the run */ });
   }
 
   // ── Helpers ───────────────────────────────────────────────────────
@@ -1041,6 +1055,7 @@ export class StackBackupService {
       trigger: string; status: string; snapshotId: string | null; bytesAdded: bigint | null; bytesTotal: bigint | null;
       filesNew: number | null; filesTotal: number | null; volumes: number; binds: number; durationMs: number | null;
       message: string | null; startedAt: Date; finishedAt: Date | null;
+      unreadable?: Prisma.JsonValue | null; unreadableCount?: number | null;
     },
     hostName?: string,
   ): StackBackupRun {
@@ -1062,6 +1077,8 @@ export class StackBackupService {
       binds: row.binds,
       durationMs: row.durationMs,
       message: row.message,
+      unreadable: Array.isArray(row.unreadable) ? (row.unreadable as unknown as UnreadablePath[]) : null,
+      unreadableCount: row.unreadableCount ?? null,
       startedAt: row.startedAt.toISOString(),
       finishedAt: row.finishedAt?.toISOString() ?? null,
     };
@@ -1132,4 +1149,33 @@ function fmtBytes(n?: number): string {
   let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
   return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+/** Which alert a finished run raises. */
+const ALERT_OF: Record<string, { key: string; title: string }> = {
+  success: { key: 'backup.success', title: 'Stack backup succeeded' },
+  partial: { key: 'backup.partial', title: 'Stack backup INCOMPLETE' },
+  error: { key: 'backup.failure', title: 'Stack backup FAILED' },
+};
+
+/**
+ * The paths a `partial` run could not read, relative to what the user knows:
+ * `/volumes/<name>/…` stays (describeUnreadablePath makes it friendly in the UI)
+ * and `/binds/<slug>/…` goes back to the real host path the slug stands for.
+ */
+export function unreadableOf(
+  res: { stdout: string; stderr: string },
+  captureRoot: string,
+  bindPaths: string[],
+): { paths: UnreadablePath[]; total: number } {
+  const parsed = parseUnreadable(res.stdout, res.stderr, captureRoot);
+  const bySlug = new Map(bindPaths.map((p) => [bindSlug(p), p]));
+  return {
+    total: parsed.total,
+    paths: parsed.paths.map((u) => {
+      const m = /^\/binds\/([^/]+)(\/.*)?$/.exec(u.path);
+      const host = m ? bySlug.get(m[1]) : undefined;
+      return host ? { ...u, path: `${host.replace(/\/+$/, '')}${m![2] ?? ''}` } : u;
+    }),
+  };
 }

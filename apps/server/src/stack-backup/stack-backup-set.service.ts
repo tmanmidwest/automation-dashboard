@@ -17,6 +17,7 @@ import { hostAccess } from './docker-host';
 import { StackBackupService } from './stack-backup.service';
 import { StackBackupScheduler } from './stack-backup-scheduler.service';
 import { cleanOverrides, inheritedColumns, setSealKey, transferFor } from './set-inherit';
+import { SNAPSHOT_STATUSES } from './run-status';
 
 const DOCKER = 'docker';
 const PROJECT_LABEL = 'com.docker.compose.project';
@@ -344,7 +345,7 @@ export class StackBackupSetService {
     const entryOf = new Map(entries.map((e) => [`${e.connectorInstanceId}/${e.stackName}`, e]));
 
     const totals = Object.fromEntries(
-      (['protected', 'pending', 'manual', 'stale', 'failing', 'disabled', 'unprotected', 'ignored', 'missing'] as CoverageStatus[]).map((k) => [k, 0]),
+      (['protected', 'pending', 'manual', 'stale', 'partial', 'failing', 'disabled', 'unprotected', 'ignored', 'missing'] as CoverageStatus[]).map((k) => [k, 0]),
     ) as Record<CoverageStatus, number>;
 
     const out: HostCoverage[] = [];
@@ -574,7 +575,7 @@ export class StackBackupSetService {
   private async lastSuccessByPolicy(): Promise<Map<string, Date>> {
     const rows = await this.prisma.stackBackupRun.groupBy({
       by: ['policyId'],
-      where: { status: 'success', policyId: { not: null } },
+      where: { status: { in: SNAPSHOT_STATUSES }, policyId: { not: null } },
       _max: { startedAt: true },
     });
     const out = new Map<string, Date>();
@@ -672,10 +673,12 @@ export function coverageStatus(a: {
   if (a.reachable && !a.present) return 'missing';
   if (!a.policy.enabled) return 'disabled';
   if (a.policy.lastStatus === 'error') return 'failing';
-  if (a.policy.frequency === 'off') return 'manual';
-  const window = a.schedule ? intervalMs(a.schedule as Parameters<typeof intervalMs>[0]) * STALE_FACTOR : 0;
+  const window = a.policy.frequency !== 'off' && a.schedule ? intervalMs(a.schedule as Parameters<typeof intervalMs>[0]) * STALE_FACTOR : 0;
   const since = now - (a.lastSuccess ?? a.policy.createdAt).getTime();
   if (window && since > window) return 'stale';
+  // A snapshot exists but is missing files: never shown as protected.
+  if (a.policy.lastStatus === 'partial') return 'partial';
+  if (a.policy.frequency === 'off') return 'manual';
   // Never call a stack protected before a backup of it has actually succeeded.
   return a.lastSuccess ? 'protected' : 'pending';
 }

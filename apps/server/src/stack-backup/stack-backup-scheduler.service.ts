@@ -8,6 +8,7 @@ import { BackupTargetService } from './backup-target.service';
 import { runResticLocal, ResticError, listSnapshots } from './restic-cli';
 import { orphanRetentionGroups } from './orphan-retention';
 import { describeSchedule, intervalMs } from '../common/backup-schedule';
+import { SNAPSHOT_STATUSES } from './run-status';
 
 /** How long after a schedule's own interval a missing backup becomes an alert. */
 const STALE_FACTOR = 2.5;
@@ -299,7 +300,7 @@ export class StackBackupScheduler {
       if (!window) continue;
 
       const lastGood = await this.prisma.stackBackupRun.findFirst({
-        where: { policyId: policy.id, status: 'success' },
+        where: { policyId: policy.id, status: { in: SNAPSHOT_STATUSES } },
         orderBy: { startedAt: 'desc' },
         select: { startedAt: true },
       }).catch(() => null);

@@ -34,6 +34,7 @@ const STATUS_META: Record<CoverageStatus, { label: string; cls: string; hint: st
   pending: { label: 'no backup yet', cls: 'text-sky-400 border-sky-500/40', hint: 'Scheduled, but no backup of it has succeeded yet.' },
   manual: { label: 'manual only', cls: 'text-sky-400 border-sky-500/40', hint: 'A backup exists, but nothing runs it on a schedule.' },
   stale: { label: 'overdue', cls: 'text-amber-400 border-amber-500/40', hint: 'Scheduled, but no success for well past its interval.' },
+  partial: { label: 'incomplete', cls: 'text-amber-400 border-amber-500/40', hint: 'The last backup saved a snapshot, but some files could not be read — they are missing from it. Open the run on the Stacks tab to see which.' },
   failing: { label: 'failing', cls: 'text-destructive border-destructive/50', hint: 'The last backup failed.' },
   disabled: { label: 'switched off', cls: 'text-muted-foreground border-border', hint: 'The backup exists but is turned off.' },
   unprotected: { label: 'no backup', cls: 'text-destructive border-destructive/50', hint: 'Nothing backs this stack up.' },
@@ -41,7 +42,7 @@ const STATUS_META: Record<CoverageStatus, { label: string; cls: string; hint: st
   missing: { label: 'not on host', cls: 'text-amber-400 border-amber-500/40', hint: 'A backup is configured, but the stack is no longer on this host. Its runs will fail.' },
 };
 
-const ATTENTION: CoverageStatus[] = ['unprotected', 'failing', 'stale', 'missing'];
+const ATTENTION: CoverageStatus[] = ['unprotected', 'failing', 'partial', 'stale', 'missing'];
 
 function StatusChip({ status }: { status: CoverageStatus }) {
   const m = STATUS_META[status];
@@ -350,6 +351,7 @@ export function SetsCard({ sets, targets, hosts, policies, canWrite, onEdit, onC
             {sets.map((s) => {
               const isOpen = open.has(s.id);
               const failing = s.members.filter((m) => m.lastStatus === 'error').length;
+              const partial = s.members.filter((m) => m.lastStatus === 'partial').length;
               return (
                 <div key={s.id} className="py-3">
                   <div className="flex items-center gap-3 flex-wrap">
@@ -367,6 +369,7 @@ export function SetsCard({ sets, targets, hosts, policies, canWrite, onEdit, onC
                           {s.name}
                           <span className="text-muted-foreground font-normal"> · {s.members.length} stack(s){s.hostName ? ` on ${s.hostName}` : ' across hosts'}</span>
                           {failing > 0 && <span className="text-destructive font-normal text-xs ml-2">{failing} failing</span>}
+                          {partial > 0 && <span className="text-amber-400 font-normal text-xs ml-2" title="Their last backup saved a snapshot but some files could not be read">{partial} incomplete</span>}
                         </div>
                         <div className="text-xs text-muted-foreground mt-0.5 flex items-center gap-2 flex-wrap">
                           <span>→ {s.targetName}</span>
@@ -439,8 +442,8 @@ export function SetsCard({ sets, targets, hosts, policies, canWrite, onEdit, onC
                               <span className="text-xs text-amber-400 ml-2">own {m.setOverrides.map((o) => OVERRIDE_LABEL[o] ?? o).join(', ')}</span>
                             )}
                           </div>
-                          <span className={`text-xs ${m.lastStatus === 'success' ? 'text-emerald-400' : m.lastStatus === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
-                            {m.lastStatus}
+                          <span className={`text-xs ${m.lastStatus === 'success' ? 'text-emerald-400' : m.lastStatus === 'partial' ? 'text-amber-400' : m.lastStatus === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
+                            {m.lastStatus === 'partial' ? 'incomplete' : m.lastStatus}
                           </span>
                           <span className="text-xs text-muted-foreground hidden sm:inline">{fmtWhen(m.lastRunAt)}</span>
                           {canWrite && (

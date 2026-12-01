@@ -1308,8 +1308,13 @@ model StackBackupRun {
   targetId            String
   /// 'manual' | 'schedule'.
   trigger String @default("manual")
-  /// running | success | error.
+  /// running | success | partial | error. `partial` = restic exit 3: the snapshot
+  /// was written but some source files could not be read (see `unreadable`).
   status  String
+  /// Paths restic could not read on a `partial` run: [{ path, error }], capped.
+  unreadable      Json?
+  /// How many unreadable paths restic reported (the list above may be capped).
+  unreadableCount Int?
   /// The restic snapshot id, once the backup succeeds.
   snapshotId String?
   /// restic summary counters (bytes are BigInt; DTOs convert with Number()).

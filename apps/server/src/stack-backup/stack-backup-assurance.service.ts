@@ -11,6 +11,7 @@ import { StackRestoreService } from './stack-restore.service';
 import { StackBackupScheduler } from './stack-backup-scheduler.service';
 import { runResticLocalTolerant } from './restic-cli';
 import { describeSchedule, isDue, nextRunAt, type BackupSchedule } from '../common/backup-schedule';
+import { SNAPSHOT_STATUSES } from './run-status';
 
 const SCHEDULE_KEY = 'stackBackup.verifySchedule';
 const LAST_KEY = 'stackBackup.verifyLast';
@@ -137,7 +138,7 @@ export class StackBackupAssuranceService {
       // Oldest-tested first, so every stack comes round in turn and a newly added
       // one (never tested) goes to the front of the line.
       const due = await this.prisma.stackBackupPolicy.findMany({
-        where: { enabled: true, lastStatus: 'success' },
+        where: { enabled: true, lastStatus: { in: SNAPSHOT_STATUSES } },
         orderBy: [{ verifiedAt: { sort: 'asc', nulls: 'first' } }, { stackName: 'asc' }],
         take: s.stacksPerRun,
       });
@@ -181,7 +182,7 @@ export class StackBackupAssuranceService {
 
     try {
       const last = await this.prisma.stackBackupRun.findFirst({
-        where: { policyId: policy.id, status: 'success', snapshotId: { not: null } },
+        where: { policyId: policy.id, status: { in: SNAPSHOT_STATUSES }, snapshotId: { not: null } },
         orderBy: { startedAt: 'desc' },
       });
       if (!last?.snapshotId) {
