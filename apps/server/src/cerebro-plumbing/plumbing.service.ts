@@ -242,7 +242,7 @@ export class PlumbingService implements OnModuleInit {
       successfulUpdates: await this.prisma.plumbingUpdate.count({ where: { kind: 'update', status: 'updated' } }),
       canaryPort: canaryPort(),
       hosts,
-      agents: agentList.filter((x) => x.status !== 'revoked' && x.status !== 'deleting').map((x) => ({ id: x.id, name: x.name, online: x.online })).sort((x, y) => x.name.localeCompare(y.name)),
+      agents: agentList.filter((x) => x.status !== 'revoked' && x.status !== 'deleting').map((x) => ({ id: x.id, name: x.name, online: x.online, kind: x.mode === 'waypoint' ? 'waypoint' as const : 'agent' as const, version: (x as MatchAgent & { agentVersion?: string | null }).agentVersion ?? null })).sort((x, y) => x.name.localeCompare(y.name)),
       core,
       checkedAt: new Date().toISOString(),
     };
@@ -419,7 +419,7 @@ export class PlumbingService implements OnModuleInit {
 
   private async matchAgents(): Promise<MatchAgent[]> {
     const rows = await this.prisma.agent.findMany({
-      select: { id: true, name: true, hostname: true, localIp: true, status: true, agentVersion: true, health: { select: { inventory: true } } },
+      select: { id: true, name: true, hostname: true, localIp: true, status: true, agentVersion: true, mode: true, health: { select: { inventory: true } } },
     });
     return rows.map((r) => {
       const inv = (r.health?.inventory ?? null) as { hostname?: unknown; ips?: unknown } | null;
@@ -431,6 +431,7 @@ export class PlumbingService implements OnModuleInit {
         ips: Array.isArray(inv?.ips) ? inv!.ips.filter((x): x is string => typeof x === 'string') : [],
         invHostname: typeof inv?.hostname === 'string' ? inv.hostname : null,
         status: r.status,
+        mode: r.mode,
         online: this.agents.isOnline(r.id),
         agentVersion: r.agentVersion,
       } as MatchAgent & { agentVersion: string | null };
@@ -462,6 +463,7 @@ export class PlumbingService implements OnModuleInit {
       agentSupports: versionAtLeast(agent?.agentVersion, RESCUE_MIN_AGENT),
       match: m.match,
       ambiguous: m.ambiguous.map((x) => ({ id: x.id, name: x.name })),
+      agentKind: agent ? (agent.mode === 'waypoint' ? 'waypoint' : 'agent') : null,
       proxyName,
       port: Number(connectorEndpointPort(endpoint)) || null,
     };

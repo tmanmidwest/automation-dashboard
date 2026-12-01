@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- **Cerebro plumbing: rescue-agent picker says what each agent is.** The list is grouped into
+  *Health agents* and *Fabric Waypoints* (with version and offline state), the matched one says which
+  it is, and when a Waypoint and a health agent share a machine the health agent is picked automatically.
 - **Cerebro plumbing: Check/Update missing on hosts with a `tcp://` endpoint.** `tcp://host:2375` without
   TLS certificates is a plain socket proxy, but it was treated as a direct TLS daemon, so only hosts
   using `http://` got the buttons. A host that really can't be updated now says why on its row.
