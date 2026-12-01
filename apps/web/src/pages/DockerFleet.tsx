@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Loader2, RefreshCw, Server, ChevronRight, ChevronDown, Play, Square, RotateCw,
-  Boxes, Terminal, ScrollText, ArrowUpCircle, Search, X, Rocket, History, GitCompare, Pencil, Hammer, ShieldCheck,
+  Boxes, Terminal, ScrollText, ArrowUpCircle, Search, X, Rocket, History, GitCompare, Pencil, Hammer, GitBranch, ExternalLink, SearchCheck, ShieldCheck,
 } from 'lucide-react';
-import type { DockerFleet, FleetHost, FleetStack, FleetMember, ConnectorManifest, ConnectorOperation, ConnectorJobStatus } from '@cerebro/shared';
+import type { DockerFleet, FleetHost, FleetStack, FleetMember, FleetImageUpdate, ConnectorManifest, ConnectorOperation, ConnectorJobStatus } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
@@ -223,6 +223,8 @@ export function DockerFleet() {
     return null;
   };
   const runUpdates = async (items: FleetMember[], label: string) => {
+    // Never pull over an image built on the host (compose `build:` / App Replicator from git):
+    // the registry tag under the same name is upstream's image, not this build.
     if (!items.length) return;
     const keys = items.map(memberKey);
     setBusy((b) => new Set([...b, ...keys])); setMsg(null); setErr(null); setUpdateReport(null);
@@ -230,7 +232,7 @@ export function DockerFleet() {
       setMsg(`${label}: updating ${items.length} container${items.length === 1 ? '' : 's'} (one at a time per host)…`);
       const results = await Promise.all(items.map(async (m) => {
         try {
-          const { jobId } = await api.post<{ jobId: string }>(`/api/connectors/instances/${m.instanceId}/operations/recreate-container`, { resourceId: m.id, values: { pullLatest: true, confirm: true } });
+          const { jobId } = await api.post<{ jobId: string }>(`/api/connectors/instances/${m.instanceId}/operations/recreate-container`, { resourceId: m.id, values: { pullLatest: shouldPull(m), confirm: true } });
           const job = await waitForJob(m.instanceId, jobId);
           setBusy((b) => { const n = new Set(b); n.delete(memberKey(m)); return n; });
           if (!job) return { m, ok: true, message: 'started (result not available)' };
@@ -250,7 +252,48 @@ export function DockerFleet() {
       setBusy((b) => { const n = new Set(b); keys.forEach((k) => n.delete(k)); return n; });
     }
   };
-  const containerRecreate = (m: FleetMember) => runUpdates([m], `Update ${m.name}`);
+  const containerRecreate = (m: FleetMember) => runUpdates([m], m.hasUpdate ? `Pull & recreate ${m.name}` : `Recreate ${m.name}`);
+  // Check every online host's images against their registries now (instead of the 6h cache).
+  const [checking, setChecking] = useState(false);
+  const checkUpdates = async () => {
+    const hosts = (fleet?.hosts ?? []).filter((h) => h.online);
+    if (!hosts.length) return;
+    setChecking(true); setErr(null); setUpdateReport(null);
+    setMsg(`Checking images on ${hosts.length} host${hosts.length === 1 ? '' : 's'}…`);
+    try {
+      const results = await Promise.all(hosts.map(async (h) => {
+        try {
+          const { jobId } = await api.post<{ jobId: string }>(`/api/connectors/instances/${h.instanceId}/operations/check-image-updates`, { values: {} });
+          const job = await waitForJob(h.instanceId, jobId);
+          return { name: h.name, ok: job?.status === 'success', message: job?.message ?? 'No result.' };
+        } catch (e) {
+          return { name: h.name, ok: false, message: e instanceof ApiError ? e.message : 'Could not check.' };
+        }
+      }));
+      setMsg(null);
+      const failed = results.filter((r) => !r.ok);
+      setUpdateReport({
+        summary: `Checked ${results.length - failed.length} of ${results.length} hosts against their registries.`,
+        failures: failed.map((r) => ({ name: r.name, message: r.message })),
+      });
+      await load(true);
+    } finally { setChecking(false); }
+  };
+  // App Replicator builds whose git repo moved: rebuild from the new commit (not a registry pull).
+  const canReplicate = can('replicator:write');
+  const redeployFromGit = (s: FleetStack, rebuild = false) => {
+    const r = s.replicator;
+    if (!r) return;
+    const what = rebuild
+      ? `Rebuild "${r.name}"?\nPulls the repo and the newer base image, rebuilds without cache and recreates the stack.`
+      : `Redeploy "${r.name}" from git${r.availableCommit ? ` (${r.deployedCommit ?? '?'} → ${r.availableCommit})` : ''}?\nPulls the repo, rebuilds the image and recreates the stack.`;
+    if (!confirm(what)) return;
+    return withBusy(
+      [`${s.instanceId}::${s.id}`],
+      () => api.post(`/api/replicator/deployments/${r.deploymentId}/redeploy`, rebuild ? { forceRebuild: true } : {}),
+      `${rebuild ? 'Rebuilding' : 'Redeploying'} "${r.name}" from git — follow it on App Replicator.`,
+    );
+  };
   // Stack-level lifecycle (start/stop/restart the whole stack) — works on ANY stack, managed or not.
   const stackAction = (s: FleetStack, actionId: string) => {
     if (actionId === 'stop' && !confirm(`Stop all containers in stack "${s.name}"?`)) return;
@@ -266,7 +309,11 @@ export function DockerFleet() {
     // Cerebro's own plumbing is skipped: the socket proxy has its guarded update.
     const members = s.members.filter((m) => !m.plumbing);
     if (!members.length) return;
-    if (!confirm(`Update all ${members.length} container${members.length === 1 ? '' : 's'} in "${s.name}"?\nPulls the latest image and recreates each.`)) return;
+    const local = members.filter((m) => !shouldPull(m)).length;
+    const note = local
+      ? `\nPulls the latest image for ${members.length - local} and recreates each. ${local} built on this host ${local === 1 ? 'is' : 'are'} recreated without pulling.`
+      : '\nPulls the latest image and recreates each.';
+    if (!confirm(`Update all ${members.length} container${members.length === 1 ? '' : 's'} in "${s.name}"?${note}`)) return;
     return runUpdates(members, `Update "${s.name}"`);
   };
   // One-click force-rebuild (managed stacks): git pull + `build --no-cache --pull` + recreate.
@@ -302,7 +349,7 @@ export function DockerFleet() {
     { key: 'unhealthy', label: 'Unhealthy', value: t?.unhealthy ?? 0, tone: 'bad' },
     { key: 'stopped', label: 'Stopped', value: t?.stopped ?? 0 },
     { key: null, label: 'Stacks', value: t?.stacks ?? 0, view: 'stacks' },
-    { key: 'updates', label: 'Updates', value: t?.updates ?? 0, tone: 'warn' },
+    { key: 'updates', label: 'To pull', value: t?.updates ?? 0, tone: 'warn' },
     { key: null, label: 'Disk', value: t?.diskUsedGb ?? 0 },
   ];
 
@@ -313,6 +360,11 @@ export function DockerFleet() {
           <div className="flex items-center gap-2">
             {live && <span className="flex items-center gap-1.5 text-xs text-emerald-400"><span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />Live</span>}
             {loadedAt && <span className="text-xs text-muted-foreground hidden sm:inline">Updated {loadedAt.toLocaleTimeString()}</span>}
+            {canAct && (
+              <Button variant="outline" onClick={() => void checkUpdates()} disabled={checking} title="Ask every registry now instead of waiting for the 6-hour cache">
+                <SearchCheck className={cn('h-4 w-4', checking && 'animate-pulse')} /> Check for updates
+              </Button>
+            )}
             <Button variant="outline" onClick={() => load(true)} disabled={refreshing}>
               <RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} /> Refresh
             </Button>
@@ -389,8 +441,10 @@ export function DockerFleet() {
           <Button variant="outline" size="sm" disabled={!unhealthy.length} onClick={() => bulk(unhealthy, (m) => containerAction(m, 'restart'), 'Restart')}>
             <RotateCw className="h-4 w-4" /> Restart unhealthy ({unhealthy.length})
           </Button>
-          <Button variant="outline" size="sm" disabled={!outdated.length} onClick={() => { if (confirm(`Update ${outdated.length} container${outdated.length === 1 ? '' : 's'} across the fleet?`)) void runUpdates(outdated.map((x) => x.m), 'Update outdated'); }}>
-            <ArrowUpCircle className="h-4 w-4 text-amber-400" /> Update outdated ({outdated.length})
+          <Button variant="outline" size="sm" disabled={!outdated.length}
+            title="Pull & recreate every container whose tag has a newer published image. Images built on a host are never included."
+            onClick={() => { if (confirm(`Pull the new image and recreate ${outdated.length} container${outdated.length === 1 ? '' : 's'} across the fleet?`)) void runUpdates(outdated.map((x) => x.m), 'Pull updates'); }}>
+            <ArrowUpCircle className="h-4 w-4 text-amber-400" /> Pull updates ({outdated.length})
           </Button>
           {selected.size > 0 && (
             <div className="flex items-center gap-1 ml-auto rounded-md border border-primary/40 bg-primary/5 px-2 py-1">
@@ -405,7 +459,7 @@ export function DockerFleet() {
       )}
 
       {view === 'stacks'
-        ? <StacksView fleet={fleet!} {...{ query, focus, memberVisible, collapsedHosts, setCollapsedHosts, expandedStacks, setExpandedStacks, selected, setSelected, busy, canAct, containerAction, containerRecreate, openOp, stackAction, stackUpdate, stackForceRebuild, openConsole, memberKey, refreshHost, hostBusy }} />
+        ? <StacksView fleet={fleet!} {...{ query, focus, memberVisible, collapsedHosts, setCollapsedHosts, expandedStacks, setExpandedStacks, selected, setSelected, busy, canAct, containerAction, containerRecreate, openOp, stackAction, stackUpdate, stackForceRebuild, openConsole, memberKey, refreshHost, hostBusy, canReplicate, redeployFromGit }} />
         : <ContainersView members={allMembers.filter((x) => memberVisible(x.m, x.stack))} {...{ selected, setSelected, busy, canAct, containerAction, containerRecreate, openConsole, memberKey }} />}
 
       {activeOp && (
@@ -437,6 +491,7 @@ function StacksView(p: {
   openConsole: (m: FleetMember, mode: 'shell' | 'logs') => void;
   memberKey: (m: FleetMember) => string;
   refreshHost: (instanceId: string) => void; hostBusy: Set<string>;
+  canReplicate: boolean; redeployFromGit: (s: FleetStack, rebuild?: boolean) => void;
 }) {
   const toggle = (set: Set<string>, setter: (s: Set<string>) => void, id: string) => {
     const n = new Set(set); n.has(id) ? n.delete(id) : n.add(id); setter(n);
@@ -464,7 +519,7 @@ function StacksView(p: {
                     <span className="text-emerald-400">{h.metrics.running} up</span>
                     {h.metrics.unhealthy > 0 && <span className="text-destructive">{h.metrics.unhealthy} unhealthy</span>}
                     {h.metrics.stopped > 0 && <span>{h.metrics.stopped} stopped</span>}
-                    {h.metrics.updates > 0 && <span className="text-amber-400">{h.metrics.updates} updates</span>}
+                    {h.metrics.updates > 0 && <span className="text-amber-400" title="Containers whose tag has a newer published image">{h.metrics.updates} to pull</span>}
                     <span className="opacity-50">·</span>
                     {h.metrics.hostLoadPct != null && <span>CPU {h.metrics.hostLoadPct}%</span>}
                     {h.metrics.hostMemUsedPct != null && <span>MEM {h.metrics.hostMemUsedPct}%</span>}
@@ -497,15 +552,32 @@ function StacksView(p: {
                               <span className="font-medium truncate">{s.name}</span>
                               <span className={cn('text-[11px] rounded-full px-2 py-0.5 capitalize shrink-0', statusBadgeColor(s.status))}>{s.status}</span>
                               <span className="text-xs text-muted-foreground shrink-0">{s.running}/{s.containers}</span>
-                              {s.updates > 0 && <span className="text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0">{s.updates} update{s.updates === 1 ? '' : 's'}</span>}
+                              {s.updates > 0 && <span title="Containers whose tag has a newer published image — open the stack to see what changed" className="text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0">{s.updates} to pull</span>}
+                              {(() => {
+                                const based = s.members.filter((m) => m.update?.kind === 'base');
+                                if (!based.length) return null;
+                                const refs = [...new Set(based.map((m) => m.update?.base?.ref).filter(Boolean))].join(', ');
+                                return <span title={`Built on this host from ${refs}, which has a newer image. Rebuild to pick up its fixes — pulling wouldn't.`} className="text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0">base updated</span>;
+                              })()}
+                              {s.replicator?.sourceUpdate && <span title={`App Replicator: the git repo moved${s.replicator.availableCommit ? ` (${s.replicator.deployedCommit ?? '?'} → ${s.replicator.availableCommit})` : ''}. Redeploy from git to rebuild.`} className="text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0">source changed</span>}
                             </button>
                             {p.canAct && (
                               <div className="flex items-center gap-0.5 shrink-0">
+                                {s.replicator?.sourceUpdate && p.canReplicate && (
+                                  <IconBtn title={`Redeploy from git${s.replicator.availableCommit ? ` (${s.replicator.deployedCommit ?? '?'} → ${s.replicator.availableCommit})` : ''}`} onClick={() => p.redeployFromGit(s)}><GitBranch className="h-4 w-4 text-sky-400" /></IconBtn>
+                                )}
+                                {s.members.some((m) => m.update?.kind === 'base') && (
+                                  s.replicator && p.canReplicate
+                                    ? <IconBtn title="Rebuild from git with the newer base image (build --no-cache --pull)" onClick={() => p.redeployFromGit(s, true)}><Hammer className="h-4 w-4 text-sky-400" /></IconBtn>
+                                    : s.managed
+                                      ? null /* the stack's own Force rebuild button lights up below */
+                                      : <span title="Cerebro doesn't hold this stack's compose. Rebuild on the host: docker compose build --pull && docker compose up -d" className="h-7 w-7 inline-flex items-center justify-center text-sky-400/60"><Hammer className="h-4 w-4" /></span>
+                                )}
                                 {/* Compose management — only for Cerebro-managed stacks (we hold their compose). */}
                                 {s.managed && <>
-                                  <IconBtn title="Edit & redeploy" onClick={() => p.openOp('edit-stack', s.instanceId, s.id)}><Pencil className="h-4 w-4" /></IconBtn>
+                                  <IconBtn title={editTitle(s)} onClick={() => p.openOp('edit-stack', s.instanceId, s.id)}><Pencil className="h-4 w-4" /></IconBtn>
                                   <IconBtn title="Redeploy (pull / recreate options)" onClick={() => p.openOp('redeploy-stack', s.instanceId, s.id)}><Rocket className="h-4 w-4" /></IconBtn>
-                                  <IconBtn title="Force rebuild (pull + build --no-cache + recreate)" onClick={() => p.stackForceRebuild(s)}><Hammer className="h-4 w-4" /></IconBtn>
+                                  <IconBtn title={s.members.some((m) => m.update?.kind === 'base') && !s.replicator ? 'Rebuild with the newer base image (build --no-cache --pull + recreate)' : 'Force rebuild (pull + build --no-cache + recreate)'} onClick={() => p.stackForceRebuild(s)}><Hammer className={cn('h-4 w-4', s.members.some((m) => m.update?.kind === 'base') && !s.replicator && 'text-sky-400')} /></IconBtn>
                                   <IconBtn title="Roll back to previous" onClick={() => p.openOp('rollback-stack', s.instanceId, s.id)}><History className="h-4 w-4" /></IconBtn>
                                   <IconBtn title="Check drift" onClick={() => p.openOp('stack-check-drift', s.instanceId, s.id)}><GitCompare className="h-4 w-4" /></IconBtn>
                                 </>}
@@ -580,7 +652,7 @@ function ContainersView(p: {
                 <td className="px-3 py-2 font-medium">{m.name}</td>
                 <td className="px-3 py-2 text-muted-foreground">{host.name}</td>
                 <td className="px-3 py-2 text-muted-foreground">{stack.name}</td>
-                <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{m.image}{m.hasUpdate && <span className="ml-2 text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5">update</span>}</td>
+                <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{m.image}{m.update && <UpdateChip u={m.update} className="ml-2" />}{m.update && <UpdateLine u={m.update} />}</td>
                 <td className="px-3 py-2 font-mono text-xs text-muted-foreground whitespace-nowrap">{m.ports || '—'}</td>
                 <td className="px-3 py-2"><span className={cn('text-[11px] rounded-full px-2 py-0.5 capitalize', statusBadgeColor(m.status))}>{m.status}</span></td>
                 <td className="px-3 py-2"><div className="flex items-center justify-end gap-0.5"><MemberActions m={m} {...p} /></div></td>
@@ -602,7 +674,8 @@ function MemberRow(p: {
 }) {
   const { m } = p; const k = p.memberKey(m);
   return (
-    <div className="flex items-center gap-2 py-1">
+    <div className="py-1">
+    <div className="flex items-center gap-2">
       {p.canAct && <input type="checkbox" className="shrink-0" checked={p.selected.has(k)} onChange={() => {
         const n = new Set(p.selected); n.has(k) ? n.delete(k) : n.add(k); p.setSelected(n);
       }} />}
@@ -615,8 +688,10 @@ function MemberRow(p: {
           {m.ports}
         </span>
       )}
-      {m.hasUpdate && <span className="text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0">update</span>}
+      {m.update && <UpdateChip u={m.update} />}
       <div className="ml-auto flex items-center gap-0.5 shrink-0"><MemberActions {...p} /></div>
+    </div>
+    {m.update && <UpdateLine u={m.update} className="ml-6" />}
     </div>
   );
 }
@@ -645,7 +720,7 @@ function MemberActions(p: {
         : <IconBtn title="Start" onClick={() => p.containerAction(m, 'start')}><Play className="h-4 w-4" /></IconBtn>}
       <IconBtn title="Restart" onClick={() => p.containerAction(m, 'restart')}><RotateCw className="h-4 w-4" /></IconBtn>
       {!m.plumbing && (
-        <IconBtn title={m.hasUpdate ? 'Recreate (pull latest)' : 'Recreate'} onClick={() => p.containerRecreate(m)}>
+        <IconBtn title={recreateTitle(m)} onClick={() => p.containerRecreate(m)}>
           <ArrowUpCircle className={cn('h-4 w-4', m.hasUpdate && 'text-amber-400')} />
         </IconBtn>
       )}
@@ -674,4 +749,134 @@ function statusDot(status: string): string {
   if (status === 'unhealthy' || STOPPED_LIKE.has(status)) return status === 'unhealthy' ? 'bg-destructive' : 'bg-muted-foreground';
   if (status === 'running') return 'bg-emerald-400';
   return 'bg-amber-400';
+}
+
+// ── Image update states (see FleetUpdateKind in @cerebro/shared) ──
+
+/** Pull before recreating — except images built on the host, where the tag is upstream's image. */
+function shouldPull(m: FleetMember): boolean {
+  const k = m.update?.kind;
+  return k !== 'local' && k !== 'source' && k !== 'base';
+}
+
+function recreateTitle(m: FleetMember): string {
+  if (m.hasUpdate) return `Pull & recreate — ${describeUpdate(m.update) ?? 'a newer image is published'}`;
+  if (!shouldPull(m)) return 'Recreate (no pull — this image was built on the host)';
+  return 'Recreate (pulls the tag first; already up to date if nothing changed)';
+}
+
+function ago(iso?: string): string | null {
+  if (!iso) return null;
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return null;
+  const m = Math.round(ms / 60_000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+
+function shortDate(iso?: string): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+/**
+ * "1.4.2 (Nov 12)" — version label when it tells the two images apart, else short digest; plus
+ * build date. Base images leak their own version label (ollama says "24.04"), so a version that's
+ * the same on both sides is ignored.
+ */
+function imageLabel(x?: { digest?: string; created?: string; version?: string }, other?: { version?: string }): string | null {
+  if (!x) return null;
+  const useVersion = !!x.version && !!other?.version && x.version !== other.version;
+  const id = (useVersion ? x.version : undefined) ?? x.digest;
+  const when = shortDate(x.created);
+  if (!id && !when) return null;
+  return [id, when && (id ? `(${when})` : when)].filter(Boolean).join(' ');
+}
+
+function describeUpdate(u?: FleetImageUpdate): string | null {
+  if (!u) return null;
+  const checked = ago(u.checkedAt);
+  const tail = checked ? ` Checked ${checked}.` : '';
+  switch (u.kind) {
+    case 'pull': {
+      const from = imageLabel(u.current, u.available); const to = imageLabel(u.available, u.current);
+      return `New image published${u.registry ? ` on ${u.registry}` : ''}${from || to ? `: ${from ?? 'running'} → ${to ?? 'newer'}` : ''}.${newerNote(u)}${tail}`;
+    }
+    case 'source':
+      return `Built from git by App Replicator and the repo moved${u.commits?.to ? ` (${u.commits.from ?? '?'} → ${u.commits.to})` : ''}. Redeploy from git to rebuild — pulling would replace the build with upstream's image.${tail}`;
+    case 'base':
+      return `Built on this host from ${u.base?.ref ?? 'a base image'}, which ${u.base?.how === 'pulled' ? 'has a newer copy on this host' : 'has a newer published image'}. Rebuild to pick up its fixes — pulling wouldn't.${tail}`;
+    case 'local':
+      return `Built on this host${u.base ? ` from ${u.base.ref} (still current)` : ''}. Nothing to pull — rebuild to update.${tail}`;
+    case 'current':
+      return `Up to date with ${u.registry ?? 'its registry'}.${newerNote(u)}${tail}`;
+    case 'unknown':
+      return `Couldn't check the registry${u.reason ? ` (${u.reason})` : ' (private, offline or rate-limited)'}.${newerNote(u)}${tail}`;
+    default:
+      return 'Not checked yet.';
+  }
+}
+
+/** One quiet chip for the states that need a decision; nothing for up-to-date / unknown. */
+function UpdateChip({ u, className }: { u: FleetImageUpdate; className?: string }) {
+  const title = describeUpdate(u) ?? undefined;
+  if (u.kind === 'pull') return <span title={title} className={cn('text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0', className)}>new image</span>;
+  if (u.kind === 'source') return <span title={title} className={cn('text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0', className)}>source changed</span>;
+  if (u.kind === 'base') return <span title={title} className={cn('text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0', className)}>base updated</span>;
+  if (u.kind === 'local') return <span title={title} className={cn('text-[11px] text-muted-foreground/70 shrink-0', className)}>built here</span>;
+  if (u.newer && (u.kind === 'current' || u.kind === 'unknown' || u.kind === 'checking')) {
+    return <span title={title} className={cn('text-[11px] rounded-md border border-border bg-muted/40 text-muted-foreground px-1.5 py-0.5 shrink-0', className)}>newer version</span>;
+  }
+  return null;
+}
+
+/** What the update actually is — only for states with something to do. */
+function UpdateLine({ u, className }: { u: FleetImageUpdate; className?: string }) {
+  const newerOnly = !!u.newer && (u.kind === 'current' || u.kind === 'unknown' || u.kind === 'checking');
+  if (u.kind !== 'pull' && u.kind !== 'source' && u.kind !== 'base' && !newerOnly) return null;
+  const checked = ago(u.checkedAt);
+  const when = shortDate(u.base?.usedCreated);
+  return (
+    <div className={cn('flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground font-sans', className)}>
+      {u.kind === 'pull' && <>
+        <span><span className="font-mono">{imageLabel(u.current, u.available) ?? 'running'}</span> → <span className="font-mono text-amber-400">{imageLabel(u.available, u.current) ?? 'newer image'}</span></span>
+        {u.registry && <span>· {u.registry}</span>}
+      </>}
+      {u.kind === 'source' && <>
+        <span>git <span className="font-mono">{u.commits?.from ?? '?'}</span> → <span className="font-mono text-sky-400">{u.commits?.to ?? 'newer'}</span></span>
+        <span>· redeploy from git to rebuild</span>
+      </>}
+      {u.kind === 'base' && <>
+        <span>built from <span className="font-mono">{u.base?.ref}</span>{when ? ` (${when})` : ''} → <span className="text-sky-400">{u.base?.how === 'pulled' ? 'newer copy on host' : 'newer image published'}</span></span>
+        <span>· rebuild to pick it up</span>
+      </>}
+      {u.newer && (
+        <span title="Pinned tag — never changed automatically. Edit the compose to move to it.">
+          {u.kind === 'pull' ? '· ' : ''}newer version <span className="font-mono text-foreground/80">{u.newer.tag}</span> ({u.newer.kind}){u.nextMajor ? <> · next major <span className="font-mono">{u.nextMajor}</span></> : null}
+          {newerOnly ? ' · change the tag to move' : ''}
+        </span>
+      )}
+      {u.notesUrl && (
+        <a href={u.notesUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 hover:text-foreground underline-offset-2 hover:underline">
+          · release notes <ExternalLink className="h-3 w-3" />
+        </a>
+      )}
+      {checked && <span className="opacity-70">· checked {checked}</span>}
+    </div>
+  );
+}
+
+function newerNote(u: FleetImageUpdate): string {
+  if (!u.newer) return '';
+  return ` A newer ${u.newer.kind} release is out: ${u.newer.tag}${u.nextMajor ? ` (next major: ${u.nextMajor})` : ''} — change the tag to move to it.`;
+}
+
+/** Edit button title — mentions newer pinned versions so the edit is the obvious next step. */
+function editTitle(s: FleetStack): string {
+  const newer = s.members.filter((m) => m.update?.newer).map((m) => `${m.service || m.name} → ${m.update!.newer!.tag}`);
+  return newer.length ? `Edit & redeploy — newer version${newer.length === 1 ? '' : 's'}: ${newer.join(', ')}` : 'Edit & redeploy';
 }

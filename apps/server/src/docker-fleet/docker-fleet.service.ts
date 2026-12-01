@@ -10,6 +10,7 @@ import type {
   DockerFleet,
   FleetHost,
   FleetHostMetrics,
+  FleetImageUpdate,
   FleetMember,
   FleetStack,
   FleetTotals,
@@ -151,10 +152,11 @@ export class DockerFleetService implements OnModuleInit {
 
   private async host(instanceId: string, name: string, address: string): Promise<FleetHost> {
     try {
-      const [overview, stacks, containers] = await Promise.all([
+      const [overview, stacks, containers, deployments] = await Promise.all([
         this.instances.connectorOverview(instanceId),
         this.instances.listResources(instanceId, 'stack').catch(() => [] as ConnectorResource[]),
         this.instances.listResources(instanceId, 'container').catch(() => [] as ConnectorResource[]),
+        this.replicatorDeployments(instanceId),
       ]);
       return {
         instanceId,
@@ -162,7 +164,7 @@ export class DockerFleetService implements OnModuleInit {
         address: address || undefined,
         online: true,
         metrics: metricsFrom(overview.metrics),
-        stacks: buildStacks(instanceId, stacks, containers),
+        stacks: buildStacks(instanceId, stacks, containers, deployments),
       };
     } catch (err) {
       return {
@@ -174,6 +176,19 @@ export class DockerFleetService implements OnModuleInit {
         metrics: emptyMetrics(),
         stacks: [],
       };
+    }
+  }
+
+  /** App Replicator deployments on this host, by compose project — for "Source changed" (git moved). */
+  private async replicatorDeployments(instanceId: string): Promise<Map<string, ReplicatorRef>> {
+    try {
+      const rows = await this.prisma.replicatorDeployment.findMany({
+        where: { dockerInstanceId: instanceId, targetKind: 'docker' },
+        select: { id: true, name: true, project: true, updateAvailable: true, deployedCommit: true, availableCommit: true },
+      });
+      return new Map(rows.map((r) => [r.project, r]));
+    } catch {
+      return new Map();
     }
   }
 
@@ -214,11 +229,58 @@ function emptyMetrics(): FleetHostMetrics {
   return { running: 0, stopped: 0, unhealthy: 0, restarting: 0, updates: 0 };
 }
 
-function buildStacks(instanceId: string, stacks: ConnectorResource[], containers: ConnectorResource[]): FleetStack[] {
+type ReplicatorRef = { id: string; name: string; project: string; updateAvailable: boolean; deployedCommit: string | null; availableCommit: string | null };
+
+/** Read the connector's flattened `update_*` details back into one update state. */
+export function imageUpdateFrom(c: ConnectorResource, rep?: ReplicatorRef): FleetImageUpdate | undefined {
+  const d = c.details ?? {};
+  const raw = str(d.update_state);
+  if (!raw && c.tags?.updates !== 'available') return undefined;
+  let kind: FleetImageUpdate['kind'] =
+    raw === 'update' || (!raw && c.tags?.updates === 'available') ? 'pull'
+    : raw === 'current' || raw === 'local' || raw === 'unknown' || raw === 'checking' ? raw
+    : 'unknown';
+  const u: FleetImageUpdate = {
+    kind,
+    checkedAt: str(d.update_checked_at) || undefined,
+    registry: str(d.update_registry) || undefined,
+    notesUrl: str(d.update_notes_url) || undefined,
+    reason: str(d.update_reason) || undefined,
+  };
+  const current = { digest: str(d.update_current_digest) || undefined, created: str(d.update_current_created) || undefined, version: str(d.update_current_version) || undefined };
+  if (current.digest || current.created || current.version) u.current = current;
+  const available = { digest: str(d.update_available_digest) || undefined, created: str(d.update_available_created) || undefined, version: str(d.update_available_version) || undefined };
+  if (kind === 'pull' && (available.digest || available.created || available.version)) u.available = available;
+  const baseRef = str(d.update_base_ref);
+  if (baseRef) {
+    u.base = {
+      ref: baseRef,
+      moved: d.update_base_moved === 'yes',
+      ...(str(d.update_base_how) === 'registry' || str(d.update_base_how) === 'pulled' ? { how: str(d.update_base_how) as 'registry' | 'pulled' } : {}),
+      ...(str(d.update_base_created) ? { usedCreated: str(d.update_base_created) } : {}),
+    };
+    if (kind === 'local' && u.base.moved) { kind = 'base'; u.kind = kind; }
+  }
+  const newerTag = str(d.update_newer_tag);
+  const newerKind = str(d.update_newer_kind);
+  if (newerTag && (newerKind === 'patch' || newerKind === 'minor')) u.newer = { tag: newerTag, kind: newerKind };
+  if (str(d.update_next_major)) u.nextMajor = str(d.update_next_major);
+  // A Replicator build whose git repo moved: the fix is a redeploy from git, not a pull.
+  if (rep?.updateAvailable && kind !== 'pull') {
+    // (A moved base is also picked up by the git redeploy's rebuild.)
+    kind = 'source';
+    u.kind = kind;
+    u.commits = { from: rep.deployedCommit?.slice(0, 7) || undefined, to: rep.availableCommit?.slice(0, 7) || undefined };
+  }
+  return u;
+}
+
+function buildStacks(instanceId: string, stacks: ConnectorResource[], containers: ConnectorResource[], deployments: Map<string, ReplicatorRef> = new Map()): FleetStack[] {
   const membersByStack = new Map<string, FleetMember[]>();
   for (const c of containers) {
     const project = str(c.details?.stack) || 'ungrouped';
     const arr = membersByStack.get(project) ?? [];
+    const update = imageUpdateFrom(c, deployments.get(project));
     arr.push({
       instanceId,
       id: c.id,
@@ -229,6 +291,7 @@ function buildStacks(instanceId: string, stacks: ConnectorResource[], containers
       status: c.status ?? 'unknown',
       hasUpdate: c.tags?.updates === 'available',
       ...(isPlumbing(c.details?.plumbing) ? { plumbing: c.details!.plumbing as FleetMember['plumbing'] } : {}),
+      ...(update ? { update } : {}),
     });
     membersByStack.set(project, arr);
   }
@@ -236,6 +299,7 @@ function buildStacks(instanceId: string, stacks: ConnectorResource[], containers
   return stacks
     .map((s): FleetStack => {
       const members = (membersByStack.get(s.id) ?? []).sort((a, b) => a.name.localeCompare(b.name));
+      const rep = deployments.get(s.id);
       return {
         instanceId,
         id: s.id,
@@ -246,6 +310,15 @@ function buildStacks(instanceId: string, stacks: ConnectorResource[], containers
         updates: num(s.details?.updates) ?? members.filter((m) => m.hasUpdate).length,
         managed: s.details?.managed === true,
         members,
+        ...(rep ? {
+          replicator: {
+            deploymentId: rep.id,
+            name: rep.name,
+            sourceUpdate: rep.updateAvailable,
+            deployedCommit: rep.deployedCommit?.slice(0, 7) || undefined,
+            availableCommit: rep.availableCommit?.slice(0, 7) || undefined,
+          },
+        } : {}),
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
