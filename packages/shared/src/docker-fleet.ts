@@ -139,7 +139,7 @@ export interface PlumbingRun {
   instanceId: string;
   hostName: string;
   containerName: string;
-  kind: 'check' | 'update';
+  kind: 'check' | 'update' | 'rescue';
   status: string;
   verdict?: PlumbingVerdict | null;
   reasons?: string[];
@@ -183,6 +183,25 @@ export interface PlumbingHost {
   lastCheck?: PlumbingRun | null;
   lastUpdate?: PlumbingRun | null;
   running?: PlumbingRun | null;
+  /** The health agent on this machine that can bring the proxy back when Cerebro can't reach the host. */
+  rescue?: PlumbingRescueInfo;
+  lastRescue?: PlumbingRun | null;
+}
+
+export interface PlumbingRescueInfo {
+  agentId: string | null;
+  agentName: string | null;
+  agentOnline: boolean;
+  agentVersion: string | null;
+  /** The agent is new enough to take the rescue command (0.11.0+). */
+  agentSupports: boolean;
+  /** How the agent was matched to this host: an IP it reports, its hostname, or the person picked it. */
+  match: 'ip' | 'hostname' | 'chosen' | null;
+  /** Several agents matched equally well; pick one. */
+  ambiguous: { id: string; name: string }[];
+  /** The proxy container the agent would bring back, as last seen. */
+  proxyName: string | null;
+  port: number | null;
 }
 
 export interface CerebroCoreMember {
@@ -198,6 +217,8 @@ export interface PlumbingOverview {
   successfulUpdates: number;
   canaryPort: number;
   hosts: PlumbingHost[];
+  /** Health agents, for picking the rescue agent of a host by hand. */
+  agents?: { id: string; name: string; online: boolean }[];
   core: { hostName: string; instanceId: string; stack: string | null; members: CerebroCoreMember[] } | null;
   checkedAt: string;
 }

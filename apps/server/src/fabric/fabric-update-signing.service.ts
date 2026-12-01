@@ -220,4 +220,21 @@ export class FabricUpdateSigningService {
     const signature = edSign(null, msg, createPrivateKey(pem)).toString('base64');
     return { issuedAt, signature };
   }
+
+  /**
+   * Sign a proxy-rescue command (docs/cerebro-plumbing.md): bring back the socket
+   * proxy container named `container`, reached on `port`. Binds the run id, the
+   * container name and the port: "proxy-rescue:<credHash>:<issuedAt>:<runId>:<container>:<port>".
+   * Vault mode only; null otherwise.
+   */
+  async signProxyRescueToken(credHash: string, runId: string, container: string, port: number): Promise<{ issuedAt: number; signature: string } | null> {
+    const meta = await this.settings.get<SigningMeta>(META_KEY);
+    if (!meta?.publicKey || meta.mode !== 'vault') return null;
+    const pem = await this.settings.getSecret(PRIV_SECRET);
+    if (!pem) return null;
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const msg = Buffer.from(`proxy-rescue:${credHash}:${issuedAt}:${runId}:${container}:${port}`, 'utf8');
+    const signature = edSign(null, msg, createPrivateKey(pem)).toString('base64');
+    return { issuedAt, signature };
+  }
 }

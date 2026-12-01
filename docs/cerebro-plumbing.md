@@ -74,6 +74,39 @@ never does, because it talks through the canary.
   name) through it, waits for the proxy, then removes the canary.
 - Hourly, any canary older than 10 minutes with no run in progress is removed.
 
+## Proxy rescue (when the host can't be reached)
+
+If both the proxy and the test proxy stop answering, Cerebro has no Docker way back into the host.
+The Cerebro health agent on the same machine still has its own connection, so Cerebro sends it one
+fixed, signed command, `proxy-rescue`, naming the proxy container and the port Cerebro connects on
+(agent 0.11.0+, `agent/proxyrescue.go`). Through its local Docker socket the agent does exactly one of:
+
+1. if an update left the previous proxy renamed aside (`<name>-cerebro-old-*`): remove the new one
+   and put the previous one back under its name, then start it;
+2. otherwise, if the proxy is stopped: start it;
+3. otherwise: restart it.
+
+It then checks `http://127.0.0.1:<port>/_ping` from the machine itself and reports back. Cerebro
+waits until it reaches the host again and removes any test proxy. Each rescue is a run of kind
+`rescue` in the host's history, and sends an alert either way.
+
+**When it runs:** automatically after a guarded update fails and neither proxy answers, and at
+boot when an interrupted run finds neither answering; by hand with **Rescue** on the host row, which
+shows when the host is unreachable, its proxy is not running, or a test proxy was left behind.
+
+**Safety:** the agent runs no command line and acts only on a container that mounts the Docker
+socket and is a Cerebro socket proxy (label `io.cerebro.role=socket-proxy`, or publishing the port
+in the command); the name must be a plain container name. In vault signing mode the command is
+signed over `proxy-rescue:<credHash>:<issuedAt>:<runId>:<container>:<port>` and an agent with a
+pinned key refuses an unsigned or altered one. A box can opt out with `CEREBRO_PROXY_RESCUE=off`
+in the agent's `config.env`.
+
+**Which agent:** the one reporting an IP the connector endpoint points at (resolving a hostname
+endpoint), else the one with the same short hostname. When several match equally (and not exactly
+one is online), or none does, pick it with the small selector under the host name
+(`plumbing.rescueAgents`). Cerebro remembers the last proxy container seen per host
+(`plumbing.knownProxies`) so it knows the name while the host is unreachable.
+
 ## Policy and alerts
 
 `plumbing.proxyPolicy` (Docker Fleet → Cerebro plumbing): **Notify** (default) sends *Socket proxy
@@ -82,5 +115,4 @@ is shown but not offered yet; it is planned after three successful guarded updat
 
 ## Not in this phase
 
-- An agent-side `proxy-rescue` command (out-of-band rescue when both proxies are down).
 - Release-note lookups, Act Now entries, an MCP tool, auto-update.

@@ -7,6 +7,7 @@ import {
   type FabricAgentStatus,
   type FabricControlFrame,
   type FabricDesktopStartedFrame,
+  type FabricProxyRescueOutcome,
   type FabricHelloFrame,
   type FabricHealthFrame,
   type FabricUpdatesFrame,
@@ -50,6 +51,8 @@ export class AgentRegistryService {
   private readonly pendingOffline = new Map<string, NodeJS.Timeout>();
   /** In-flight desktop-start requests, keyed by request id, awaiting the agent's reply. */
   private readonly pendingDesktop = new Map<string, { resolve: (f: FabricDesktopStartedFrame) => void; timer: NodeJS.Timeout }>();
+  /** In-flight proxy-rescue commands, keyed by run id, awaiting the agent's result. */
+  private readonly pendingRescue = new Map<string, { resolve: (r: FabricProxyRescueOutcome) => void; timer: NodeJS.Timeout }>();
   /**
    * Health hooks, installed by HealthService (docs/health-monitoring.md). Kept as
    * hooks rather than a DI dependency so Fabric doesn't depend on the Health module.
@@ -151,6 +154,28 @@ export class AgentRegistryService {
     const token = await this.updateSigning.signUpdatesToken(agent.credHash, cmd.runId, cmd.action).catch(() => null);
     this.send(agentId, { t: cmd.action === 'repair' ? 'updates-repair' : 'updates-reboot', runId: cmd.runId, ...(token ? { issuedAt: token.issuedAt, sig: token.signature } : {}) });
     return { signed: !!token };
+  }
+
+  /**
+   * Ask the agent to bring back a Docker host's socket proxy from its own machine
+   * (docs/cerebro-plumbing.md, proxy rescue). Signed in vault mode like the update
+   * commands; an agent with a pinned key refuses an unsigned one. Resolves with the
+   * agent's outcome; rejects when the agent is offline or doesn't answer in time.
+   */
+  async sendProxyRescue(agentId: string, cmd: { runId: string; container: string; port: number }, timeoutMs = 90_000): Promise<FabricProxyRescueOutcome & { signed: boolean }> {
+    if (!this.live.has(agentId)) throw new Error('The agent is offline.');
+    const agent = await this.prisma.agent.findUnique({ where: { id: agentId }, select: { credHash: true } });
+    if (!agent?.credHash) throw new Error('This agent has no credential (revoked?).');
+    const token = await this.updateSigning.signProxyRescueToken(agent.credHash, cmd.runId, cmd.container, cmd.port).catch(() => null);
+    const result = await new Promise<FabricProxyRescueOutcome>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRescue.delete(cmd.runId);
+        reject(new Error('The agent did not answer the rescue command in time. It may be running an agent older than 0.11.0.'));
+      }, timeoutMs);
+      this.pendingRescue.set(cmd.runId, { resolve, timer });
+      this.send(agentId, { t: 'proxy-rescue', runId: cmd.runId, container: cmd.container, port: cmd.port, ...(token ? { issuedAt: token.issuedAt, sig: token.signature } : {}) });
+    });
+    return { ...result, signed: !!token };
   }
 
   /** Ask one connected agent for a fresh health sample. Returns whether it was online. */
@@ -329,6 +354,11 @@ export class AgentRegistryService {
       }
       case 'desktop-stopped':
         break; // fire-and-forget teardown ack
+      case 'proxy-rescue-result': {
+        const p = this.pendingRescue.get(frame.runId);
+        if (p) { clearTimeout(p.timer); this.pendingRescue.delete(frame.runId); p.resolve(frame.result); }
+        break;
+      }
       case 'health':
         if (this.health) {
           await this.health.ingest(agentId, frame).catch((e) =>
