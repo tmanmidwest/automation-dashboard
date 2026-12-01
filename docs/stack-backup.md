@@ -260,6 +260,17 @@ dependency order: quiescing goes newest-first (dependents before what they depen
 goes in reverse. Only containers that were actually running are touched, and only those are brought
 back.
 
+**Never Cerebro's own lifeline.** `pause`/`stop` leave alone what Cerebro needs to finish the backup
+(`connectors/docker/cerebro-lifeline.ts`, the same rule Docker Fleet uses to refuse updates):
+- the **Docker socket proxy** the connector talks through (http/tcp endpoint; matched by a
+  `socket-proxy`/`dockerproxy` name or image, or a container that mounts the Docker socket and publishes
+  the endpoint's port). It stays running and the rest of its stack is quiesced as usual. Stopping it cut
+  Cerebro off mid-backup, so the stack was never started again and every later stack on that host
+  failed with "connection refused".
+- **Cerebro's own container** (its id starts with Cerebro's hostname). Its whole stack is captured
+  hot with a warning in the log, since stopping it (or its database) stops the backup itself. Add a
+  `pg_dump` pre-hook for a consistent database copy.
+
 **The window is as small as it can be.** Inspecting, resolving the compose, capturing secrets and
 staging metadata all happen *before* quiescing, so a `stop` policy's downtime is the restic run and
 nothing else.

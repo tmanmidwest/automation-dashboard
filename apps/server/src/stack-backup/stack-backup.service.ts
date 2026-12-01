@@ -686,7 +686,7 @@ export class StackBackupService {
           }
 
           let resume: Resume | null = null;
-          if (quiesce !== 'hot') resume = await quiesceStack(access.api, inspection, quiesce, say);
+          if (quiesce !== 'hot') resume = await quiesceStack(access.api, inspection, quiesce, say, str(ctx.config.endpoint));
           try {
             for (const source of relay.sources) {
               say(`Pulling ${source.kind} ${source.name} through ${source.containerName}…`);
@@ -741,7 +741,7 @@ export class StackBackupService {
         // (inspecting, resolving compose, dumping) has already happened, so a
         // `stop` policy's downtime is the restic run and nothing more.
         let resume: Resume | null = null;
-        if (quiesce !== 'hot') resume = await quiesceStack(access.api, inspection, quiesce, say);
+        if (quiesce !== 'hot') resume = await quiesceStack(access.api, inspection, quiesce, say, str(ctx.config.endpoint));
 
         say(`Running ${target.helperImage} on the host…`);
         try {
