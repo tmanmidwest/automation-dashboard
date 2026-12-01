@@ -1180,6 +1180,17 @@ const sameJson = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.
  * pinned the old version's Entrypoint/Cmd/PATH/WorkingDir onto the new image —
  * which can stop the new version from starting at all.
  */
+/**
+ * Compose's own labels (project, service, config hash, …) say which stack owns a
+ * container. `docker compose build` also stamps them into the images it builds,
+ * so they can match the image's labels — but they must stay on the container,
+ * or Compose no longer recognises it and its next `up` fails with "container
+ * name already in use".
+ */
+function isComposeLabel(key: string): boolean {
+  return key.startsWith('com.docker.compose.');
+}
+
 export function userConfig(
   cfg: Record<string, unknown>,
   img: Record<string, unknown> | null,
@@ -1208,7 +1219,9 @@ export function userConfig(
     const theirs = (img[k] ?? {}) as Record<string, unknown>;
     if (!mine || typeof mine !== 'object') continue;
     const kept = Object.fromEntries(
-      Object.entries(mine).filter(([key, v]) => !(key in theirs) || (k === 'Labels' && theirs[key] !== v)),
+      Object.entries(mine).filter(([key, v]) =>
+        !(key in theirs)
+        || (k === 'Labels' && (theirs[key] !== v || isComposeLabel(key)))),
     );
     if (Object.keys(kept).length) out[k] = kept; else delete out[k];
   }
