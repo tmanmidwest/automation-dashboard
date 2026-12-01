@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Archive, CalendarClock, CheckCircle2, Database, Download, Folder, FolderOpen, HardDriveDownload,
-  HardDriveUpload, KeyRound, Layers, Loader2, Lock, Plus, RefreshCw, ScrollText, Server, ShieldCheck, Trash2,
+  HardDriveUpload, KeyRound, Layers, Loader2, Lock, Plus, RefreshCw, ScrollText, Search, Server, ShieldCheck, Trash2,
   TriangleAlert,
 } from 'lucide-react';
 import type {
@@ -22,6 +23,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
+import { cn } from '@/lib/utils';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -58,6 +60,26 @@ function fmtWhen(iso?: string | null): string {
   if (!iso) return 'never';
   return new Date(iso).toLocaleString();
 }
+
+/** "just now", "5m ago", "3h ago", "2d ago" — older than a week falls back to the date. */
+function fmtAgo(iso?: string | null): string {
+  if (!iso) return 'never';
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 45) return 'just now';
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  if (s < 7 * 86400) return `${Math.round(s / 86400)}d ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+type Tab = 'stacks' | 'coverage' | 'restore' | 'repos' | 'activity';
+const TABS: ReadonlyArray<readonly [Tab, string]> = [
+  ['stacks', 'Stacks'],
+  ['coverage', 'Coverage'],
+  ['restore', 'Snapshots & restores'],
+  ['repos', 'Repositories'],
+  ['activity', 'Activity'],
+];
 
 function fmtDay(iso?: string | null): string {
   return iso ? new Date(iso).toLocaleDateString() : '—';
@@ -104,6 +126,13 @@ export function StackBackups() {
   const [verifyFor, setVerifyFor] = useState<{ targetId: string; snapshot: StackSnapshot } | null>(null);
   const [hostRestoreOpen, setHostRestoreOpen] = useState(false);
   const [hostJobsKey, setHostJobsKey] = useState(0);
+  const [filter, setFilter] = useState('');
+  const [attention, setAttention] = useState(0);
+
+  const [params, setParams] = useSearchParams();
+  const tabParam = params.get('tab');
+  const tab: Tab = TABS.some(([k]) => k === tabParam) ? (tabParam as Tab) : 'stacks';
+  const setTab = (t: Tab) => setParams(t === 'stacks' ? {} : { tab: t }, { replace: true });
 
   const refresh = useCallback(async () => {
     try {
@@ -132,6 +161,51 @@ export function StackBackups() {
     const t = setInterval(() => { void refresh(); }, 3000);
     return () => clearInterval(t);
   }, [hasRunning, refresh]);
+
+  // The newest run of each stack — runs come back newest first.
+  const latestRun = useMemo(() => {
+    const m = new Map<string, StackBackupRun>();
+    for (const r of runs) if (r.policyId && !m.has(r.policyId)) m.set(r.policyId, r);
+    return m;
+  }, [runs]);
+  const runningRuns = useMemo(() => runs.filter((r) => r.status === 'running'), [runs]);
+  const runningPolicyIds = useMemo(
+    () => new Set(runningRuns.map((r) => r.policyId).filter((x): x is string => !!x)),
+    [runningRuns],
+  );
+  const failingCount = (policies ?? []).filter((p) => (latestRun.get(p.id)?.status ?? p.lastStatus) === 'error').length;
+
+  // Running first, then failures, then by host and name — what needs eyes floats up.
+  const shownPolicies = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const rank = (p: StackBackupPolicy) => {
+      const st = latestRun.get(p.id)?.status ?? p.lastStatus;
+      return st === 'running' ? 0 : st === 'error' ? 1 : 2;
+    };
+    return (policies ?? [])
+      .filter((p) => !q || `${p.stackName} ${p.hostName ?? ''} ${p.targetName ?? ''} ${p.setName ?? ''}`.toLowerCase().includes(q))
+      .sort((a, b) => rank(a) - rank(b)
+        || (a.hostName ?? '').localeCompare(b.hostName ?? '')
+        || a.stackName.localeCompare(b.stackName));
+  }, [policies, latestRun, filter]);
+
+  // When a run finishes, coverage's "last success" is stale — rescan it once.
+  const prevRunning = useRef<string>('');
+  useEffect(() => {
+    const key = runningRuns.map((r) => r.id).sort().join(',');
+    const before = prevRunning.current ? prevRunning.current.split(',') : [];
+    if (before.some((id) => !key.split(',').includes(id))) setCoverageKey((k) => k + 1);
+    prevRunning.current = key;
+  }, [runningRuns]);
+
+  // Follow an open log while its run is still going.
+  const logRunId = logRun?.id;
+  const logRunRunning = logRun?.status === 'running';
+  useEffect(() => {
+    if (!logRunId || !logRunRunning) return;
+    const t = setInterval(() => { void openLog(logRunId, setLogRun, setErr); }, 3000);
+    return () => clearInterval(t);
+  }, [logRunId, logRunRunning]);
 
   async function act(key: string, fn: () => Promise<unknown>) {
     setBusy(key); setErr(null);
@@ -165,7 +239,7 @@ export function StackBackups() {
         description="Capture a Compose stack — volumes, config and metadata — from any Docker host into a restic repository."
         actions={
           <>
-            <Button variant="outline" onClick={() => void refresh()}>
+            <Button variant="outline" onClick={() => { void refresh(); setCoverageKey((k) => k + 1); }}>
               <RefreshCw className="h-4 w-4 mr-2" /> Refresh
             </Button>
             {canRestore && (policies?.length ?? 0) > 0 && (
@@ -188,6 +262,24 @@ export function StackBackups() {
         </div>
       )}
 
+      {/* Whatever tab is open, say what is backing up right now. */}
+      {runningRuns.length > 0 && (
+        <div className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm space-y-1">
+          {runningRuns.map((r) => (
+            <div key={r.id} className="flex items-center gap-2 flex-wrap">
+              <Loader2 className="h-4 w-4 animate-spin text-amber-400 shrink-0" />
+              <span>
+                Backing up <span className="font-medium">{r.stackName}</span>
+                <span className="text-muted-foreground"> on {r.hostName ?? r.connectorInstanceId} · started {fmtAgo(r.startedAt)}</span>
+              </span>
+              <button className="text-xs underline text-sky-400 hover:text-sky-300" onClick={() => void openLog(r.id, setLogRun, setErr)}>
+                Watch log
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {!targets.length && (
         <Card className="mb-6">
           <CardContent className="py-8 text-center">
@@ -201,104 +293,259 @@ export function StackBackups() {
         </Card>
       )}
 
-      {targets.length > 0 && (
-        <CoverageCard
-          canWrite={canWrite}
-          sets={sets}
-          refreshKey={coverageKey}
-          onBackUp={(instanceId, stackName) => { setPreselect(`${instanceId}/${stackName}`); setPolicyDialog('new'); }}
-          onChanged={() => void refresh()}
-        />
+      <div className="flex gap-1 mb-4 border-b border-border overflow-x-auto">
+        {TABS.map(([k, label]) => {
+          const n = k === 'stacks' ? failingCount : k === 'coverage' ? attention : k === 'activity' ? runningRuns.length : 0;
+          const tone = k === 'stacks' ? 'bg-destructive/20 text-destructive' : 'bg-amber-500/20 text-amber-300';
+          return (
+            <button
+              key={k}
+              onClick={() => setTab(k)}
+              className={cn(
+                'px-3 py-2 text-sm -mb-px border-b-2 transition-colors whitespace-nowrap',
+                tab === k ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {label}
+              {n > 0 && <span className={cn('ml-1.5 rounded-full px-1.5 text-[11px] tabular-nums', tone)}>{n}</span>}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ── Stacks: what is backed up, its last result, and Back up now ── */}
+      {tab === 'stacks' && (
+        <>
+          <Card className="mb-6">
+            <CardHeader>
+              <div className="flex items-start gap-3 flex-wrap">
+                <div className="flex-1 min-w-0">
+                  <CardTitle>Stacks</CardTitle>
+                  <CardDescription>
+                    One backup per stack. “Back up now” runs exactly what a scheduled run would, and the row shows how it went.
+                  </CardDescription>
+                </div>
+                {(policies?.length ?? 0) > 6 && (
+                  <div className="relative w-full sm:w-56">
+                    <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
+                    <Input className="pl-8 h-9" placeholder="Filter stacks or hosts" value={filter} onChange={(e) => setFilter(e.target.value)} />
+                  </div>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent>
+              {policies === null ? (
+                <div className="py-6 text-center text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin mx-auto" /></div>
+              ) : !policies.length ? (
+                <p className="py-4 text-sm text-muted-foreground">
+                  No stacks configured yet{targets.length ? ' — use “Back up a stack”, or pick one from the Coverage tab.' : '.'}
+                </p>
+              ) : !shownPolicies.length ? (
+                <p className="py-4 text-sm text-muted-foreground">No stacks match “{filter}”.</p>
+              ) : (
+                <div className="divide-y divide-border">
+                  {shownPolicies.map((p) => (
+                    <PolicyRow
+                      key={p.id}
+                      policy={p}
+                      latest={latestRun.get(p.id)}
+                      starting={busy === `run:${p.id}`}
+                      canWrite={canWrite}
+                      onRun={() => startBackup(p)}
+                      onLog={(id) => void openLog(id, setLogRun, setErr)}
+                      onSecrets={() => setSecretsFor(p)}
+                      onEdit={() => setPolicyDialog(p)}
+                      onRemove={() => act(`del:${p.id}`, async () => {
+                        await api.delete(`/api/stack-backup/policies/${p.id}`);
+                        setCoverageKey((k) => k + 1);
+                      })}
+                    />
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {targets.length > 0 && (
+            <SetsCard
+              sets={sets}
+              targets={targets}
+              hosts={hosts}
+              policies={policies ?? []}
+              canWrite={canWrite}
+              onEdit={setSetDialog}
+              onChanged={() => { void refresh(); setCoverageKey((k) => k + 1); }}
+              onError={setErr}
+            />
+          )}
+        </>
       )}
 
+      {/* Kept mounted so the tab badge knows what needs attention without opening it. */}
       {targets.length > 0 && (
-        <SetsCard
-          sets={sets}
-          targets={targets}
-          hosts={hosts}
-          policies={policies ?? []}
-          canWrite={canWrite}
-          onEdit={setSetDialog}
-          onChanged={() => { void refresh(); setCoverageKey((k) => k + 1); }}
-          onError={setErr}
-        />
+        <div className={tab === 'coverage' ? '' : 'hidden'}>
+          <CoverageCard
+            canWrite={canWrite}
+            sets={sets}
+            refreshKey={coverageKey}
+            runningPolicyIds={runningPolicyIds}
+            onRunNow={(policyId) => {
+              const p = policies?.find((x) => x.id === policyId);
+              if (p) startBackup(p);
+            }}
+            onAttention={setAttention}
+            onBackUp={(instanceId, stackName) => { setPreselect(`${instanceId}/${stackName}`); setPolicyDialog('new'); }}
+            onChanged={() => void refresh()}
+          />
+        </div>
       )}
 
-      {/* ── Configured stack backups ── */}
-      <Card className="mb-6">
-        <CardHeader>
-          <CardTitle>Stacks</CardTitle>
-          <CardDescription>
-            One backup configuration per stack. "Back up now" runs exactly what a scheduled run would.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {policies === null ? (
-            <div className="py-6 text-center text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin mx-auto" /></div>
-          ) : !policies.length ? (
-            <p className="py-4 text-sm text-muted-foreground">
-              No stacks configured yet{targets.length ? ' — use “Back up a stack”.' : '.'}
-            </p>
-          ) : (
+      {/* ── Snapshots & restores ── */}
+      {tab === 'restore' && (
+        <>
+          {targets.length > 0 && (
+            <SnapshotBrowser
+              targets={targets}
+              canRestore={canRestore}
+              onRestore={(targetId, snapshot) => setRestoreFor({ targetId, snapshot })}
+              onBrowse={(targetId, snapshot) => setBrowseFor({ targetId, snapshot })}
+              onVerify={(targetId, snapshot) => setVerifyFor({ targetId, snapshot })}
+            />
+          )}
+
+          {restores.length > 0 && (
+            <Card className="mb-6">
+              <CardHeader>
+                <CardTitle>Restores</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="divide-y divide-border">
+                  {restores.map((r) => (
+                    <button
+                      key={r.id}
+                      className="w-full py-3 flex items-center gap-4 text-left hover:bg-muted/40 px-2 -mx-2 rounded"
+                      onClick={() => void openRestoreLog(r.id, setLogRestore, setErr)}
+                    >
+                      <HardDriveUpload className="h-4 w-4 text-muted-foreground shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium truncate">
+                          {r.sourceStackName} → {r.destStackName}
+                          <span className="text-muted-foreground font-normal"> on {r.destHostName ?? r.destInstanceId}</span>
+                        </div>
+                        <div className="text-xs text-muted-foreground truncate">{r.message ?? '—'}</div>
+                      </div>
+                      <div className="text-xs text-muted-foreground hidden sm:block">{r.volumes} vol · {r.binds} bind</div>
+                      <div className="text-xs text-muted-foreground hidden sm:block">{r.deployed ? 'deployed' : 'not started'}</div>
+                      {r.safetySnapshotId && canRestore && (
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          className="text-xs underline text-sky-400 hover:text-sky-300"
+                          title="Restore the safety copy taken just before this restore overwrote the data"
+                          onClick={(e) => { e.stopPropagation(); void undoRestore(r); }}
+                        >
+                          Undo
+                        </span>
+                      )}
+                      <div className="text-xs text-right w-40">
+                        <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[r.status] ?? ''}`}>
+                          {r.status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
+                          {r.status}
+                        </div>
+                        <div className="text-muted-foreground">{fmtWhen(r.startedAt)}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          <HostRestoreJobsCard refreshKey={hostJobsKey} onChanged={refresh} />
+
+          {policies && policies.length > 0 && (
+            <TestRestoresCard
+              policies={policies}
+              hosts={hosts}
+              canRestore={canRestore}
+              onChanged={refresh}
+              onError={setErr}
+            />
+          )}
+        </>
+      )}
+
+      {/* ── Repositories ── */}
+      {tab === 'repos' && (
+        <Card className="mb-6">
+          <CardHeader>
+            <CardTitle>Repositories</CardTitle>
+            <CardDescription>
+              Credentials are held in the vault. Deleting a target here never deletes its backups.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
             <div className="divide-y divide-border">
-              {policies.map((p) => (
-                <div key={p.id} className="py-3 flex items-center gap-4 flex-wrap">
+              {targets.map((t) => (
+                <div key={t.id} className="py-3 flex items-center gap-4 flex-wrap">
+                  <Database className="h-4 w-4 text-muted-foreground shrink-0" />
                   <div className="min-w-0 flex-1">
-                    <div className="font-medium truncate">
-                      {p.stackName}
-                      <span className="text-muted-foreground font-normal"> on {p.hostName ?? p.connectorInstanceId}</span>
-                    </div>
-                    <div className="text-xs text-muted-foreground mt-0.5 flex items-center gap-2 flex-wrap">
-                      {p.setName && (
-                        <><span className="inline-flex items-center gap-1 text-sky-400"><Layers className="h-3 w-3" />{p.setName}</span><span>·</span></>
-                      )}
-                      <span>→ {p.targetName}</span>
-                      <span>·</span>
-                      <span className="inline-flex items-center gap-1">
-                        {p.secretMode === 'raw' ? <TriangleAlert className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-                        {p.secretMode === 'embed' ? 'secrets sealed'
-                          : p.secretMode === 'reference' ? 'secrets by vault reference'
-                          : 'secrets raw'}
-                      </span>
-                      {p.includeBinds.length > 0 && <><span>·</span><span>{p.includeBinds.length} bind path(s)</span></>}
-                      <span>·</span>
-                      <span>{p.quiesce === 'hot' ? 'hot' : p.quiesce === 'pause' ? 'paused for capture' : 'stopped for capture'}</span>
-                      {p.transfer === 'relay' && <><span>·</span><span>relay</span></>}
-                      {p.preHooks.length + p.postHooks.length > 0 && (
-                        <><span>·</span><span>{p.preHooks.length + p.postHooks.length} hook(s)</span></>
-                      )}
-                      <span>·</span>
-                      <span className="inline-flex items-center gap-1">
-                        <CalendarClock className="h-3 w-3" />
-                        {p.frequency === 'off' ? 'manual only' : p.scheduleText}
-                      </span>
-                      {p.nextRunAt && <><span>·</span><span>next {fmtWhen(p.nextRunAt)}</span></>}
+                    <div className="font-medium truncate">{t.name}</div>
+                    <div className="text-xs text-muted-foreground font-mono truncate">{t.repository}</div>
+                  </div>
+                  <div className="text-xs text-right max-w-xs">
+                    <div className={STATUS_COLOR[t.lastStatus] ?? ''}>{t.lastStatus}</div>
+                    <div className="text-muted-foreground truncate" title={t.lastMessage ?? undefined}>
+                      {describeRetention(t) ?? t.lastMessage ?? ''}
                     </div>
                   </div>
-                  <div className="text-xs text-right">
-                    <div className={STATUS_COLOR[p.lastStatus] ?? ''}>{p.lastStatus}</div>
-                    <div className="text-muted-foreground">{fmtWhen(p.lastRunAt)}</div>
+                  <div className="text-xs text-right w-48" title={t.integrityMessage ?? undefined}>
+                    <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[t.integrityStatus] ?? ''}`}>
+                      {t.integrityStatus === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
+                      data check: {t.integrityStatus === 'ok' ? 'passed' : t.integrityStatus === 'error' ? 'FAILED' : t.integrityStatus}
+                    </div>
+                    <div className="text-muted-foreground truncate">
+                      {t.integrityFrequency === 'off'
+                        ? 'scheduled check off'
+                        : t.integrityCheckedAt
+                          ? `checked ${fmtDay(t.integrityCheckedAt)} · next ${fmtDay(t.integrityNextAt)}`
+                          : `${t.integrityFrequency}, first one tonight`}
+                    </div>
                   </div>
                   {canWrite && (
                     <div className="flex items-center gap-2">
-                      <Button size="sm" onClick={() => startBackup(p)} disabled={busy === `run:${p.id}`}>
-                        {busy === `run:${p.id}`
-                          ? <Loader2 className="h-4 w-4 animate-spin" />
-                          : <HardDriveDownload className="h-4 w-4 mr-2" />}
-                        Back up now
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy === `chk:${t.id}`}
+                        onClick={() => act(`chk:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check`))}
+                      >
+                        {busy === `chk:${t.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-2" />}
+                        Check
                       </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setSecretsFor(p)} title="What the vault knows about this stack">
-                        <KeyRound className="h-4 w-4" />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        title="Read back part of the stored data and verify it"
+                        disabled={busy === `integ:${t.id}` || t.integrityStatus === 'running'}
+                        onClick={() => act(`integ:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/integrity`))}
+                      >
+                        <ShieldCheck className="h-4 w-4 mr-2" /> Check data
                       </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setPolicyDialog(p)}>Edit</Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy === `init:${t.id}`}
+                        onClick={() => act(`init:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check?init=1`))}
+                      >
+                        Initialize
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setTargetDialog(t)}>Edit</Button>
                       <Button
                         size="icon"
                         variant="ghost"
                         aria-label="Remove"
-                        onClick={() => act(`del:${p.id}`, async () => {
-                          await api.delete(`/api/stack-backup/policies/${p.id}`);
-                          setCoverageKey((k) => k + 1);
-                        })}
+                        onClick={() => act(`delt:${t.id}`, () => api.delete(`/api/stack-backup/targets/${t.id}`))}
                       >
                         <Trash2 className="h-4 w-4" />
                       </Button>
@@ -307,208 +554,58 @@ export function StackBackups() {
                 </div>
               ))}
             </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {policies && policies.length > 0 && (
-        <TestRestoresCard
-          policies={policies}
-          hosts={hosts}
-          canRestore={canRestore}
-          onChanged={refresh}
-          onError={setErr}
-        />
-      )}
-
-      {/* ── Targets ── */}
-      <Card className="mb-6">
-        <CardHeader>
-          <CardTitle>Repositories</CardTitle>
-          <CardDescription>
-            Credentials are held in the vault. Deleting a target here never deletes its backups.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="divide-y divide-border">
-            {targets.map((t) => (
-              <div key={t.id} className="py-3 flex items-center gap-4 flex-wrap">
-                <Database className="h-4 w-4 text-muted-foreground shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium truncate">{t.name}</div>
-                  <div className="text-xs text-muted-foreground font-mono truncate">{t.repository}</div>
-                </div>
-                <div className="text-xs text-right max-w-xs">
-                  <div className={STATUS_COLOR[t.lastStatus] ?? ''}>{t.lastStatus}</div>
-                  <div className="text-muted-foreground truncate" title={t.lastMessage ?? undefined}>
-                    {describeRetention(t) ?? t.lastMessage ?? ''}
-                  </div>
-                </div>
-                <div className="text-xs text-right w-48" title={t.integrityMessage ?? undefined}>
-                  <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[t.integrityStatus] ?? ''}`}>
-                    {t.integrityStatus === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
-                    data check: {t.integrityStatus === 'ok' ? 'passed' : t.integrityStatus === 'error' ? 'FAILED' : t.integrityStatus}
-                  </div>
-                  <div className="text-muted-foreground truncate">
-                    {t.integrityFrequency === 'off'
-                      ? 'scheduled check off'
-                      : t.integrityCheckedAt
-                        ? `checked ${fmtDay(t.integrityCheckedAt)} · next ${fmtDay(t.integrityNextAt)}`
-                        : `${t.integrityFrequency}, first one tonight`}
-                  </div>
-                </div>
-                {canWrite && (
-                  <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy === `chk:${t.id}`}
-                      onClick={() => act(`chk:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check`))}
-                    >
-                      {busy === `chk:${t.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-2" />}
-                      Check
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      title="Read back part of the stored data and verify it"
-                      disabled={busy === `integ:${t.id}` || t.integrityStatus === 'running'}
-                      onClick={() => act(`integ:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/integrity`))}
-                    >
-                      <ShieldCheck className="h-4 w-4 mr-2" /> Check data
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy === `init:${t.id}`}
-                      onClick={() => act(`init:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check?init=1`))}
-                    >
-                      Initialize
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setTargetDialog(t)}>Edit</Button>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      aria-label="Remove"
-                      onClick={() => act(`delt:${t.id}`, () => api.delete(`/api/stack-backup/targets/${t.id}`))}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-          {canWrite && (
-            <Button variant="outline" className="mt-4" onClick={() => setTargetDialog('new')}>
-              <Plus className="h-4 w-4 mr-2" /> Add target
-            </Button>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* ── Snapshots ── */}
-      {targets.length > 0 && (
-        <SnapshotBrowser
-          targets={targets}
-          canRestore={canRestore}
-          onRestore={(targetId, snapshot) => setRestoreFor({ targetId, snapshot })}
-          onBrowse={(targetId, snapshot) => setBrowseFor({ targetId, snapshot })}
-          onVerify={(targetId, snapshot) => setVerifyFor({ targetId, snapshot })}
-        />
-      )}
-
-      <HostRestoreJobsCard refreshKey={hostJobsKey} onChanged={refresh} />
-
-      {/* ── Restores ── */}
-      {restores.length > 0 && (
-        <Card className="mb-6">
-          <CardHeader>
-            <CardTitle>Restores</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="divide-y divide-border">
-              {restores.map((r) => (
-                <button
-                  key={r.id}
-                  className="w-full py-3 flex items-center gap-4 text-left hover:bg-muted/40 px-2 -mx-2 rounded"
-                  onClick={() => void openRestoreLog(r.id, setLogRestore, setErr)}
-                >
-                  <HardDriveUpload className="h-4 w-4 text-muted-foreground shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium truncate">
-                      {r.sourceStackName} → {r.destStackName}
-                      <span className="text-muted-foreground font-normal"> on {r.destHostName ?? r.destInstanceId}</span>
-                    </div>
-                    <div className="text-xs text-muted-foreground truncate">{r.message ?? '—'}</div>
-                  </div>
-                  <div className="text-xs text-muted-foreground hidden sm:block">{r.volumes} vol · {r.binds} bind</div>
-                  <div className="text-xs text-muted-foreground hidden sm:block">{r.deployed ? 'deployed' : 'not started'}</div>
-                  {r.safetySnapshotId && canRestore && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      className="text-xs underline text-sky-400 hover:text-sky-300"
-                      title="Restore the safety copy taken just before this restore overwrote the data"
-                      onClick={(e) => { e.stopPropagation(); void undoRestore(r); }}
-                    >
-                      Undo
-                    </span>
-                  )}
-                  <div className="text-xs text-right w-40">
-                    <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[r.status] ?? ''}`}>
-                      {r.status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
-                      {r.status}
-                    </div>
-                    <div className="text-muted-foreground">{fmtWhen(r.startedAt)}</div>
-                  </div>
-                </button>
-              ))}
-            </div>
+            {canWrite && (
+              <Button variant="outline" className="mt-4" onClick={() => setTargetDialog('new')}>
+                <Plus className="h-4 w-4 mr-2" /> Add target
+              </Button>
+            )}
           </CardContent>
         </Card>
       )}
 
-      {/* ── Runs ── */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Recent runs</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {!runs.length ? (
-            <p className="py-4 text-sm text-muted-foreground">No backups have run yet.</p>
-          ) : (
-            <div className="divide-y divide-border">
-              {runs.map((r) => (
-                <button
-                  key={r.id}
-                  className="w-full py-3 flex items-center gap-4 text-left hover:bg-muted/40 px-2 -mx-2 rounded"
-                  onClick={() => void openLog(r.id, setLogRun, setErr)}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium truncate">
-                      {r.stackName} <span className="text-muted-foreground font-normal">on {r.hostName ?? r.connectorInstanceId}</span>
+      {/* ── Activity: every backup run, newest first ── */}
+      {tab === 'activity' && (
+        <Card className="mb-6">
+          <CardHeader>
+            <CardTitle>Recent runs</CardTitle>
+            <CardDescription>The last 25 backups, scheduled and manual. Click one for its log.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {!runs.length ? (
+              <p className="py-4 text-sm text-muted-foreground">No backups have run yet.</p>
+            ) : (
+              <div className="divide-y divide-border">
+                {runs.map((r) => (
+                  <button
+                    key={r.id}
+                    className="w-full py-3 flex items-center gap-4 text-left hover:bg-muted/40 px-2 -mx-2 rounded"
+                    onClick={() => void openLog(r.id, setLogRun, setErr)}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium truncate">
+                        {r.stackName} <span className="text-muted-foreground font-normal">on {r.hostName ?? r.connectorInstanceId}</span>
+                      </div>
+                      <div className="text-xs text-muted-foreground truncate">{r.message ?? '—'}</div>
                     </div>
-                    <div className="text-xs text-muted-foreground truncate">{r.message ?? '—'}</div>
-                  </div>
-                  <div className="text-xs text-muted-foreground hidden sm:block">{r.volumes} vol · {r.binds} bind</div>
-                  <div className="text-xs text-muted-foreground hidden sm:block">{fmtBytes(r.bytesAdded)} added</div>
-                  <div className="text-xs text-muted-foreground">{fmtDuration(r.durationMs)}</div>
-                  <div className="text-xs text-right w-40">
-                    <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[r.status] ?? ''}`}>
-                      {r.status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
-                      {r.status}
+                    <div className="text-xs text-muted-foreground hidden sm:block">{r.trigger}</div>
+                    <div className="text-xs text-muted-foreground hidden sm:block">{r.volumes} vol · {r.binds} bind</div>
+                    <div className="text-xs text-muted-foreground hidden sm:block">{fmtBytes(r.bytesAdded)} added</div>
+                    <div className="text-xs text-muted-foreground">{fmtDuration(r.durationMs)}</div>
+                    <div className="text-xs text-right w-40">
+                      <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[r.status] ?? ''}`}>
+                        {r.status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
+                        {r.status}
+                      </div>
+                      <div className="text-muted-foreground">{fmtWhen(r.startedAt)}</div>
                     </div>
-                    <div className="text-muted-foreground">{fmtWhen(r.startedAt)}</div>
-                  </div>
-                  <ScrollText className="h-4 w-4 text-muted-foreground shrink-0" />
-                </button>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
+                    <ScrollText className="h-4 w-4 text-muted-foreground shrink-0" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
       {targetDialog && (
         <TargetDialog
           target={targetDialog === 'new' ? null : targetDialog}
@@ -545,7 +642,15 @@ export function StackBackups() {
         />
       )}
       {logRun && (
-        <Dialog open onClose={() => setLogRun(null)} size="lg" title={`${logRun.stackName} — ${logRun.status}`} description={fmtWhen(logRun.startedAt)}>
+        <Dialog
+          open
+          onClose={() => setLogRun(null)}
+          size="lg"
+          title={`${logRun.stackName} — ${logRun.status === 'running' ? 'backing up…' : logRun.status}`}
+          description={logRun.status === 'running'
+            ? `Started ${fmtWhen(logRun.startedAt)} · this log updates every few seconds`
+            : `${fmtWhen(logRun.startedAt)} · ${fmtDuration(logRun.durationMs)}${logRun.bytesAdded != null ? ` · ${fmtBytes(logRun.bytesAdded)} added` : ''}`}
+        >
           <pre className="text-xs font-mono whitespace-pre-wrap break-words bg-background/60 border border-border rounded p-3 max-h-[60vh] overflow-auto">
             {logRun.log || 'No log recorded.'}
           </pre>
@@ -608,6 +713,115 @@ export function StackBackups() {
           onClose={() => setVerifyFor(null)}
           onStarted={(run) => { setVerifyFor(null); setRestores((p) => [run, ...p]); void refresh(); }}
         />
+      )}
+    </div>
+  );
+}
+
+const PILL: Record<string, { label: string; cls: string }> = {
+  running: { label: 'Backing up', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
+  success: { label: 'OK', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
+  error: { label: 'Failed', cls: 'bg-destructive/15 text-destructive border-destructive/30' },
+  never: { label: 'Never run', cls: 'bg-muted text-muted-foreground border-border' },
+};
+
+/**
+ * One configured stack: its last result up front, "Back up now" right beside it,
+ * and the run's progress shown on the row itself while it goes.
+ */
+function PolicyRow({ policy: p, latest, starting, canWrite, onRun, onLog, onSecrets, onEdit, onRemove }: {
+  policy: StackBackupPolicy;
+  /** Newest run for this stack among the recent runs, when there is one. */
+  latest?: StackBackupRun;
+  /** The start request is in flight (before the run shows up). */
+  starting: boolean;
+  canWrite: boolean;
+  onRun: () => void;
+  onLog: (runId: string) => void;
+  onSecrets: () => void;
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  const status = latest?.status ?? p.lastStatus ?? 'never';
+  const running = status === 'running';
+  const pill = PILL[status] ?? { label: status, cls: 'bg-muted text-muted-foreground border-border' };
+  const secrets = p.secretMode === 'embed' ? 'secrets sealed' : p.secretMode === 'reference' ? 'secrets by vault reference' : 'secrets raw';
+
+  return (
+    <div className="py-3 flex items-start sm:items-center gap-3 flex-wrap">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="font-medium truncate">{p.stackName}</span>
+          <span className="text-muted-foreground text-sm">on {p.hostName ?? p.connectorInstanceId}</span>
+          <span className={cn('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]', pill.cls)}>
+            {running && <Loader2 className="h-3 w-3 animate-spin" />}
+            {pill.label}
+          </span>
+        </div>
+
+        {/* What happened last — or what is happening now. */}
+        <div className="text-xs mt-1 flex items-center gap-2 flex-wrap">
+          {running && latest ? (
+            <>
+              <span className="text-amber-300">Started {fmtAgo(latest.startedAt)}{latest.trigger === 'schedule' ? ' (scheduled)' : ''}</span>
+              <button className="underline text-sky-400 hover:text-sky-300" onClick={() => onLog(latest.id)}>Watch log</button>
+            </>
+          ) : latest ? (
+            <>
+              <span className={STATUS_COLOR[latest.status] ?? ''} title={fmtWhen(latest.startedAt)}>
+                {latest.status === 'success' ? 'Backed up' : 'Failed'} {fmtAgo(latest.finishedAt ?? latest.startedAt)}
+              </span>
+              {latest.status === 'success' && latest.bytesAdded != null && (
+                <span className="text-muted-foreground">· {fmtBytes(latest.bytesAdded)} added</span>
+              )}
+              {latest.durationMs != null && <span className="text-muted-foreground">· took {fmtDuration(latest.durationMs)}</span>}
+              {latest.status === 'error' && latest.message && (
+                <span className="text-muted-foreground truncate max-w-md" title={latest.message}>· {latest.message}</span>
+              )}
+              <button className="underline text-sky-400 hover:text-sky-300" onClick={() => onLog(latest.id)}>View log</button>
+            </>
+          ) : (
+            <span className={STATUS_COLOR[p.lastStatus] ?? 'text-muted-foreground'} title={fmtWhen(p.lastRunAt)}>
+              {p.lastRunAt ? `Last run ${fmtAgo(p.lastRunAt)} (${p.lastStatus})` : 'Never backed up'}
+            </span>
+          )}
+        </div>
+
+        {/* How it is set up — one quiet line. */}
+        <div className="text-[11px] text-muted-foreground mt-0.5 flex items-center gap-x-2 gap-y-0.5 flex-wrap">
+          <span className="inline-flex items-center gap-1">
+            <CalendarClock className="h-3 w-3" />
+            {p.frequency === 'off' ? 'manual only' : p.scheduleText}
+            {p.nextRunAt && p.frequency !== 'off' && <> · next {fmtWhen(p.nextRunAt)}</>}
+          </span>
+          <span>→ {p.targetName}</span>
+          {p.setName && <span className="inline-flex items-center gap-1 text-sky-400"><Layers className="h-3 w-3" />{p.setName}</span>}
+          <span className="inline-flex items-center gap-1">
+            {p.secretMode === 'raw' ? <TriangleAlert className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
+            {secrets}
+          </span>
+          <span>{p.quiesce === 'hot' ? 'hot' : p.quiesce === 'pause' ? 'paused for capture' : 'stopped for capture'}</span>
+          {p.includeBinds.length > 0 && <span>{p.includeBinds.length} bind path(s)</span>}
+          {p.transfer === 'relay' && <span>relay</span>}
+          {p.preHooks.length + p.postHooks.length > 0 && <span>{p.preHooks.length + p.postHooks.length} hook(s)</span>}
+        </div>
+      </div>
+
+      {canWrite && (
+        <div className="flex items-center gap-1.5">
+          <Button size="sm" onClick={onRun} disabled={starting || running} className="min-w-[8.5rem]">
+            {starting || running
+              ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Backing up…</>
+              : <><HardDriveDownload className="h-4 w-4 mr-2" /> Back up now</>}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={onEdit}>Edit</Button>
+          <Button size="icon" variant="ghost" onClick={onSecrets} title="What the vault knows about this stack" aria-label="Secrets">
+            <KeyRound className="h-4 w-4" />
+          </Button>
+          <Button size="icon" variant="ghost" aria-label="Remove" title="Remove this backup (snapshots stay in the repository)" onClick={onRemove}>
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </div>
       )}
     </div>
   );
