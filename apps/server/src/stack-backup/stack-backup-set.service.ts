@@ -25,6 +25,8 @@ const PROJECT_LABEL = 'com.docker.compose.project';
 const STALE_FACTOR = 2.5;
 /** A new stack gets this long to be given a backup (or picked up by a set) before it alerts. */
 const UNPROTECTED_GRACE_MS = 60 * 60 * 1000;
+/** A stack gone from its host this long is dropped from the "seen" ledger (unless ignored or backed up). */
+const FORGET_AFTER_MS = 30 * 86_400_000;
 /** One unreachable host must not hold up the whole coverage view. */
 const HOST_TIMEOUT_MS = 10_000;
 
@@ -399,6 +401,9 @@ export class StackBackupSetService {
         ignoreReason: input.ignored ? input.reason?.trim() || null : null,
         // Un-ignoring later should not fire an alert for a stack the operator already knew about.
         alertedAt: new Date(),
+        // Not seen by a scan yet: a fresh stamp here would look like a newer host scan
+        // and make Act Now treat the host's other stacks as gone until the next sweep.
+        lastSeenAt: new Date(0),
       },
     });
   }
@@ -569,7 +574,23 @@ export class StackBackupSetService {
           data: { lastSeenAt: now },
         });
       }
+      // Forget stacks that left this host long ago. Ignored ones keep their row so the
+      // choice survives if the stack comes back; ones with a backup keep it for the
+      // "missing" view.
+      const forgotten = await this.prisma.stackCoverageEntry.deleteMany({
+        where: {
+          connectorInstanceId: scan.instanceId,
+          ignored: false,
+          lastSeenAt: { lt: new Date(now.getTime() - FORGET_AFTER_MS) },
+          stackName: { notIn: [...scan.projects.keys(), ...await this.policyStacks(scan.instanceId)] },
+        },
+      });
+      if (forgotten.count) void this.logging.info('stack-backup', `Forgot ${forgotten.count} stack(s) gone from ${scan.hostName} for over 30 days.`);
     }
+  }
+
+  private async policyStacks(instanceId: string): Promise<string[]> {
+    return (await this.prisma.stackBackupPolicy.findMany({ where: { connectorInstanceId: instanceId }, select: { stackName: true } })).map((p) => p.stackName);
   }
 
   private async lastSuccessByPolicy(): Promise<Map<string, Date>> {

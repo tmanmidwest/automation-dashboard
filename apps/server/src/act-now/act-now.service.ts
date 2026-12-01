@@ -23,6 +23,7 @@ import {
   IMAGE_FIX_REPLACES,
   imageFixItems,
   postureItems,
+  presentStacks,
   releaseMark,
   updateItems,
   type BackupIn,
@@ -38,7 +39,7 @@ const DOCKER = 'docker';
 const BACKBLAZE = 'backblaze';
 /** The coverage sweep's grace before a new stack counts as unprotected (stack-backup-set.service.ts). */
 const UNPROTECTED_GRACE_MS = 60 * 60 * 1000;
-/** A stack the hourly sweep hasn't seen for this long is treated as gone. */
+/** A stack the hourly sweep hasn't seen for this long is treated as gone, even if its host has not been scanned since. */
 const PRESENT_MS = 3 * 86_400_000;
 const MAX_SNOOZE_DAYS = 90;
 /** "Until a new release" still comes back after this long, so nothing is hidden for good. */
@@ -242,6 +243,8 @@ export class ActNowService {
     ]);
     const hostName = new Map(instances.map((i) => [i.id, i.name]));
     const entryOf = new Map(entries.map((e) => [`${e.connectorInstanceId}/${e.stackName}`, e]));
+    // A stack is gone once its host has had a good scan without it (see presentStacks).
+    const present = presentStacks(entries, now, PRESENT_MS);
 
     // Last success and the current failure streak per policy, from the last 60 days of runs.
     const runs = policies.length
@@ -291,7 +294,7 @@ export class ActNowService {
           verifyStatus: p.verifyStatus,
           verifyMessage: p.verifyMessage,
           verifiedAt: p.verifiedAt,
-          present: !entry || now.getTime() - entry.lastSeenAt.getTime() < PRESENT_MS,
+          present: !entry || present.has(entry),
           partial: partialBy.get(p.id) ?? null,
         };
       });
@@ -302,7 +305,7 @@ export class ActNowService {
     let baselineUnprotected = 0;
     for (const e of entries) {
       if (e.ignored || configured.has(`${e.connectorInstanceId}/${e.stackName}`) || !hostName.has(e.connectorInstanceId)) continue;
-      if (now.getTime() - e.lastSeenAt.getTime() >= PRESENT_MS) continue;
+      if (!present.has(e)) continue;
       const baseline = !!e.alertedAt && e.alertedAt.getTime() === e.firstSeenAt.getTime();
       if (baseline) baselineUnprotected += 1;
       else if (now.getTime() - e.firstSeenAt.getTime() >= UNPROTECTED_GRACE_MS)

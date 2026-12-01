@@ -560,6 +560,21 @@ export interface SnoozeState {
  * that clear at least one known-exploited or critical CVE. An "until a new release" snooze holds
  * while this stays the same.
  */
+/**
+ * Which "seen" ledger rows are still on their host. Every good scan of a host stamps
+ * all the stacks it finds with the same time, so the newest stamp on a host is its
+ * last good scan: a row stamped earlier was not there on that scan, so the stack is
+ * gone. A host that is offline gets no good scans, so its stacks keep their place.
+ * Rows not seen for `maxAgeMs` count as gone either way (a host whose last stack
+ * was removed has nothing left to move its newest stamp forward).
+ */
+export function presentStacks<T extends { connectorInstanceId: string; lastSeenAt: Date }>(entries: T[], now: Date, maxAgeMs: number): Set<T> {
+  const lastScan = new Map<string, number>();
+  for (const e of entries) lastScan.set(e.connectorInstanceId, Math.max(lastScan.get(e.connectorInstanceId) ?? 0, e.lastSeenAt.getTime()));
+  return new Set(entries.filter((e) =>
+    e.lastSeenAt.getTime() >= (lastScan.get(e.connectorInstanceId) ?? 0) && now.getTime() - e.lastSeenAt.getTime() < maxAgeMs));
+}
+
 export function releaseMark(f: Pick<ImageFix, 'check'>): string {
   return f.check.candidates.filter((c) => !c.error && c.clears.length > 0).map((c) => c.digest ?? c.ref).sort().join(',');
 }
