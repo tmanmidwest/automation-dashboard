@@ -59,16 +59,158 @@ export async function remoteDigest(ref: string): Promise<string | null> {
   const p = parseImageRef(ref);
   if (!p) return null;
   try {
-    let res = await manifestReq(p, undefined);
-    if (res.status === 401 && res.authenticate) {
-      const token = await fetchToken(res.authenticate);
-      if (token) res = await manifestReq(p, token);
-    }
+    const res = await authedManifestReq(p, encodeURIComponent(p.tag));
     if (res.status >= 200 && res.status < 300 && res.digest) return res.digest;
     return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the image tag's registry holds a manifest with this exact digest. True = it was
+ * published there (pulled), false = the registry has never heard of it (built on the host and
+ * only *named* like the published image), null = couldn't tell (auth, offline, rate limit).
+ */
+export async function registryHasDigest(ref: string, digest: string): Promise<boolean | null> {
+  const p = parseImageRef(ref);
+  if (!p || !/^sha256:[a-f0-9]{64}$/.test(digest)) return null;
+  try {
+    const res = await authedManifestReq(p, digest);
+    if (res.status >= 200 && res.status < 300) return true;
+    if (res.status === 404) return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How a running image compares with its tag in the registry:
+ * - `update`  — the tag now points at a different, published image (a pull would change it)
+ * - `current` — the running image is what the tag points at
+ * - `local`   — the running image was never published under that name (compose `build:` /
+ *               `docker build -t` on the host), so the registry tag says nothing about it
+ * - `unknown` — couldn't reach / authenticate to the registry
+ */
+export type ImageUpdateState = 'update' | 'current' | 'local' | 'unknown';
+
+export async function imageUpdateState(ref: string, localDigest: string): Promise<ImageUpdateState> {
+  const remote = await remoteDigest(ref);
+  if (!remote) return 'unknown';
+  if (remote === localDigest) return 'current';
+  // Digests differ. Only call it an update when the running image really came from this registry;
+  // a locally built image tagged like the upstream one (e.g. ghcr.io/maziggy/bambuddy:latest built
+  // from git by App Replicator) never matches, and "pulling the update" would swap the build out.
+  const published = await registryHasDigest(ref, localDigest);
+  if (published === false) return 'local';
+  return published === true ? 'update' : 'unknown';
+}
+
+async function authedManifestReq(p: ParsedRef, reference: string, auth?: { token?: string }): Promise<ManifestRes> {
+  let res = await manifestReq(p, reference, auth?.token);
+  if (res.status === 401 && res.authenticate) {
+    const token = await fetchToken(res.authenticate);
+    if (token) {
+      if (auth) auth.token = token;
+      res = await manifestReq(p, reference, token);
+    }
+  }
+  return res;
+}
+
+/** What the registry says about the image a tag points at now (for "current → available"). */
+export interface RemoteImageMeta {
+  /** Manifest (or index) digest the tag points at. */
+  digest: string;
+  /** When the image was built (`created` in its config), ISO. */
+  created?: string;
+  /** `org.opencontainers.image.version`. */
+  version?: string;
+  /** `org.opencontainers.image.source` (usually the GitHub repo). */
+  source?: string;
+  /** `org.opencontainers.image.revision` (git commit). */
+  revision?: string;
+}
+
+/**
+ * Read the image a tag points at — its build date and OCI version/source labels — for the
+ * running platform. A few small requests (index → platform manifest → config blob); null
+ * when any step can't be read. Only called for images that have a real update, and cached.
+ */
+export async function remoteImageMeta(ref: string, platform: { os?: string; arch?: string; variant?: string }): Promise<RemoteImageMeta | null> {
+  const p = parseImageRef(ref);
+  if (!p) return null;
+  const auth: { token?: string } = {};
+  try {
+    const top = await authedManifestReq(p, encodeURIComponent(p.tag), auth);
+    if (top.status < 200 || top.status >= 300 || !top.digest || !top.body) return null;
+    const digest = top.digest;
+    let manifest = top.body;
+    const list = manifest.manifests;
+    if (Array.isArray(list)) {
+      const os = platform.os || 'linux';
+      const arch = platform.arch || 'amd64';
+      type Entry = { digest?: string; platform?: { os?: string; architecture?: string; variant?: string } };
+      const entries = (list as Entry[]).filter((m) => m.platform?.os === os && m.platform?.architecture === arch);
+      const pick = entries.find((m) => !platform.variant || m.platform?.variant === platform.variant) ?? entries[0];
+      if (!pick?.digest) return { digest };
+      const sub = await authedManifestReq(p, pick.digest, auth);
+      if (sub.status < 200 || sub.status >= 300 || !sub.body) return { digest };
+      manifest = sub.body;
+    }
+    const configDigest = (manifest.config as { digest?: string } | undefined)?.digest;
+    if (!configDigest) return { digest };
+    const config = await blobJson(p, configDigest, auth.token).catch(() => null);
+    if (!config) return { digest };
+    const labels = ((config.config as { Labels?: Record<string, string> | null } | undefined)?.Labels) ?? {};
+    return {
+      digest,
+      created: typeof config.created === 'string' ? config.created : undefined,
+      version: labels['org.opencontainers.image.version'] || undefined,
+      source: labels['org.opencontainers.image.source'] || undefined,
+      revision: labels['org.opencontainers.image.revision'] || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** GET a JSON blob, following one redirect to the registry's storage/CDN host (without the token). */
+function blobJson(p: ParsedRef, digest: string, token?: string): Promise<Record<string, unknown> | null> {
+  const get = (url: URL, withAuth: boolean, hops: number): Promise<Record<string, unknown> | null> =>
+    new Promise((resolve, reject) => {
+      const headers: Record<string, string> = {};
+      if (withAuth && token) headers.Authorization = `Bearer ${token}`;
+      const req = https.request({ method: 'GET', hostname: url.hostname, path: url.pathname + url.search, headers, timeout: 15000 }, (r) => {
+        const status = r.statusCode ?? 0;
+        if (status >= 300 && status < 400 && r.headers.location && hops > 0) {
+          r.resume();
+          const next = new URL(r.headers.location, url);
+          resolve(get(next, next.hostname === url.hostname, hops - 1));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        r.on('data', (c: Buffer) => { size += c.length; if (size < 2 * 1024 * 1024) chunks.push(c); });
+        r.on('end', () => {
+          if (status < 200 || status >= 300) return resolve(null);
+          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { resolve(null); }
+        });
+      });
+      req.on('timeout', () => req.destroy(new Error('registry timeout')));
+      req.on('error', reject);
+      req.end();
+    });
+  return get(new URL(`https://${p.host}/v2/${p.repo}/blobs/${digest}`), true, 3);
+}
+
+/** A human release-notes link from an image's OCI source label, when it's a GitHub/GitLab repo. */
+export function releaseNotesUrl(source: string | undefined): string | undefined {
+  if (!source) return undefined;
+  const m = /^https?:\/\/(github\.com|gitlab\.com)\/([^/\s]+\/[^/\s#?]+?)(?:\.git)?\/?$/.exec(source.trim());
+  if (!m) return undefined;
+  return m[1] === 'github.com' ? `https://github.com/${m[2]}/releases` : `https://gitlab.com/${m[2]}/-/releases`;
 }
 
 /**
@@ -129,24 +271,30 @@ interface ManifestRes {
   status: number;
   digest?: string;
   authenticate?: string;
+  /** Parsed JSON body (manifests are small); null when not JSON. */
+  body?: Record<string, unknown> | null;
 }
 
-function manifestReq(p: ParsedRef, token?: string): Promise<ManifestRes> {
+function manifestReq(p: ParsedRef, reference: string, token?: string): Promise<ManifestRes> {
   const headers: Record<string, string> = { Accept: MANIFEST_ACCEPT };
   if (token) headers.Authorization = `Bearer ${token}`;
   return new Promise((resolve, reject) => {
     const req = https.request(
-      { method: 'GET', hostname: p.host, path: `/v2/${p.repo}/manifests/${encodeURIComponent(p.tag)}`, headers, timeout: 15000 },
+      { method: 'GET', hostname: p.host, path: `/v2/${p.repo}/manifests/${reference}`, headers, timeout: 15000 },
       (r) => {
-        // Drain the body; we only need the digest header.
-        r.on('data', () => {});
-        r.on('end', () =>
+        const chunks: Buffer[] = [];
+        let size = 0;
+        r.on('data', (c: Buffer) => { size += c.length; if (size < 512 * 1024) chunks.push(c); });
+        r.on('end', () => {
+          let body: Record<string, unknown> | null = null;
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
           resolve({
             status: r.statusCode ?? 0,
             digest: (r.headers['docker-content-digest'] as string) || undefined,
             authenticate: (r.headers['www-authenticate'] as string) || undefined,
-          }),
-        );
+            body,
+          });
+        });
       },
     );
     req.on('timeout', () => req.destroy(new Error('registry timeout')));
