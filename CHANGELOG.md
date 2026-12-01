@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Stack Backups → Repositories: clearer buttons.** "Check" is now **Test connection** (opens the
+  repository, updates the *connection* status) and "Check data" is **Verify data** (reads back part
+  of the backups, updates the *data check* status), each with a tooltip. Testing the connection
+  never changed the data check, which made a FAILED data check look like Check was failing.
 ### Added
 - **Cerebro plumbing: guarded updates for the Docker socket proxies.** Docker Fleet has a new
   **Cerebro plumbing** panel listing the socket proxy Cerebro reaches each host through (and

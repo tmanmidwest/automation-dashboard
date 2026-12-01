@@ -526,6 +526,8 @@ export function StackBackups() {
             <CardTitle>Repositories</CardTitle>
             <CardDescription>
               Credentials are held in the vault. Deleting a target here never deletes its backups.
+              {' '}<b>Test connection</b> only opens the repository (seconds) and updates the left status.
+              {' '}<b>Verify data</b> reads back part of the stored backups to prove they restore (minutes) and updates the data check.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -538,7 +540,9 @@ export function StackBackups() {
                     <div className="text-xs text-muted-foreground font-mono truncate">{t.repository}</div>
                   </div>
                   <div className="text-xs text-right max-w-xs">
-                    <div className={STATUS_COLOR[t.lastStatus] ?? ''}>{t.lastStatus}</div>
+                    <div className={STATUS_COLOR[t.lastStatus] ?? ''} title="Result of Test connection: can Cerebro open this repository?">
+                      connection: {t.lastStatus}
+                    </div>
                     <div className="text-muted-foreground truncate" title={t.lastMessage ?? undefined}>
                       {describeRetention(t) ?? t.lastMessage ?? ''}
                     </div>
@@ -562,19 +566,20 @@ export function StackBackups() {
                         size="sm"
                         variant="outline"
                         disabled={busy === `chk:${t.id}`}
+                        title="Open the repository with its stored credentials and password. Quick; reads no backup data. Updates the connection status."
                         onClick={() => act(`chk:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check`))}
                       >
                         {busy === `chk:${t.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-2" />}
-                        Check
+                        Test connection
                       </Button>
                       <Button
                         size="sm"
                         variant="outline"
-                        title="Read back part of the stored data and verify it"
+                        title="Read back a slice of the stored backups (restic check --read-data-subset) to prove they are intact and restorable. Takes minutes; clears stale locks first. Updates the data check status."
                         disabled={busy === `integ:${t.id}` || t.integrityStatus === 'running'}
                         onClick={() => act(`integ:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/integrity`))}
                       >
-                        <ShieldCheck className="h-4 w-4 mr-2" /> Check data
+                        <ShieldCheck className="h-4 w-4 mr-2" /> Verify data
                       </Button>
                       <Button
                         size="sm"
@@ -592,6 +597,7 @@ export function StackBackups() {
                       <Button
                         size="sm"
                         variant="outline"
+                        title="One-time setup: create the repository if nothing is there yet. Does nothing to an existing one."
                         disabled={busy === `init:${t.id}`}
                         onClick={() => act(`init:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check?init=1`))}
                       >

@@ -490,7 +490,7 @@ stored data back, so each repository gets a scheduled `restic check --read-data-
 - **When:** a nightly sweep at 04:00 runs whichever checks are due (a target never checked is due on
   the first night), one repository at a time, through the scheduler's `exclusive()` so it never
   fights a backup for the repository; if a backup holds it, the check is skipped and retried the next
-  night. "Check data" on the Repositories card runs one now.
+  night. "Verify data" on the Repositories card runs one now.
 - **Result:** `integrityStatus` / `integrityMessage` / `integrityCheckedAt` on the target, shown on
   its row with the next due date. A failure raises **`backup.integrity`** (critical) with the tail of
   restic's output. The usual way back from damage is `restic repair` plus a fresh backup of every
