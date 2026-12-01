@@ -554,6 +554,18 @@ hosts only ever hold the append-only one.
 > a Docker connector instance changes the restic `--host` and so splits a policy's history into two
 > groups, each keeping N until the older group ages out.)
 
+**Leftover snapshots (no live policy).** Stack Migrate captures through a scratch policy that it
+deletes when the move finishes, and deleting a stack backup leaves its history behind the same way.
+Those snapshots still carry `policy:<id>` for a policy that no longer exists, so the per-policy pass
+above would never name them and they would pile up forever. After the per-policy pass, retention
+lists the repository, groups snapshots whose policy is gone by `host:` + `stack:` tag
+(`orphan-retention.ts`), and runs one `forget --tag policy:<a> --tag policy:<b> … --group-by
+host,paths <keep flags>` per stack. Repeated `--tag` is an OR, so this selects exactly that stack's
+leftovers — never a live policy's snapshots and never a pre-restore safety copy (those carry no
+`policy:` tag). The grouping is per stack because every direct backup's path is `/data`, so
+`host,paths` alone would lump all stacks on a host together. Restic always keeps the newest snapshot
+of a group, so the latest copy of every migrated or removed stack survives.
+
 **Nothing is deleted unless retention is configured.** A target with every keep-field blank never
 forgets anything — accumulating snapshots is a cost problem, deleting the wrong ones is a data
 problem.

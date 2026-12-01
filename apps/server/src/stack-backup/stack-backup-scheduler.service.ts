@@ -5,7 +5,8 @@ import { LoggingService } from '../logging/logging.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { StackBackupService } from './stack-backup.service';
 import { BackupTargetService } from './backup-target.service';
-import { runResticLocal, ResticError } from './restic-cli';
+import { runResticLocal, ResticError, listSnapshots } from './restic-cli';
+import { orphanRetentionGroups } from './orphan-retention';
 import { describeSchedule, intervalMs } from '../common/backup-schedule';
 
 /** How long after a schedule's own interval a missing backup becomes an alert. */
@@ -207,6 +208,42 @@ export class StackBackupScheduler {
           }
         }
 
+        // Snapshots whose policy no longer exists. Stack Migrate captures through a
+        // scratch policy it deletes when the move finishes, and deleting a stack's
+        // backup leaves its history behind the same way — the loop above never
+        // names those tags, so without this pass they would pile up forever.
+        // Each stack (host + stack name) is thinned on its own with the target's
+        // keep counts; restic always keeps the newest snapshot of a group, so the
+        // latest copy of every stack survives.
+        let orphanStacks = 0;
+        try {
+          const snapshots = await listSnapshots(auth);
+          // Read the live policies AFTER listing: any snapshot in that list was
+          // written by a policy that existed before the read, so one still alive
+          // (e.g. a migration in flight) is always seen as live here.
+          const live = await this.prisma.stackBackupPolicy.findMany({ select: { id: true } });
+          const groups = orphanRetentionGroups(snapshots, new Set(live.map((p) => p.id)));
+          for (const group of groups) {
+            try {
+              // Repeated --tag is an OR, so this selects exactly this stack's
+              // orphaned snapshots and never a live policy's or a safety copy.
+              const out = await runResticLocal(
+                auth,
+                ['forget', ...group.policyIds.flatMap((id) => ['--tag', `policy:${id}`]), '--group-by', 'host,paths', ...keep],
+                30 * 60_000,
+              );
+              if (/^remove \d+ snapshots/im.test(out)) {
+                forgotten += 1;
+                orphanStacks += 1;
+              }
+            } catch (err) {
+              void this.logging.warn('stack-backup', `Retention failed for leftover snapshots of "${group.stackName}": ${msg(err)}`);
+            }
+          }
+        } catch (err) {
+          void this.logging.warn('stack-backup', `Could not list snapshots on "${target.name}" to tidy leftover (migration / deleted-policy) snapshots: ${msg(err)}`);
+        }
+
         // Safety copies a restore took of what it overwrote belong to no policy, so
         // the per-policy pass never touches them. They are undo points, not history:
         // keep 30 days of them on any repository that has retention at all.
@@ -223,7 +260,7 @@ export class StackBackupScheduler {
         await runResticLocal(auth, ['prune'], 4 * 60 * 60 * 1000);
         void this.logging.info(
           'stack-backup',
-          `Retention applied to "${target.name}" across ${policies.length} stack(s)${forgotten ? `; ${forgotten} forget pass(es) removed snapshots` : ''}, then pruned.`,
+          `Retention applied to "${target.name}" across ${policies.length} stack(s)${orphanStacks ? ` and ${orphanStacks} stack(s) with leftover migration/deleted-policy snapshots` : ''}${forgotten ? `; ${forgotten} forget pass(es) removed snapshots` : ''}, then pruned.`,
         );
       } catch (err) {
         const message = msg(err);
