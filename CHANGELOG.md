@@ -7,7 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- **Cerebro plumbing: Check/Update missing on hosts with a `tcp://` endpoint.** `tcp://host:2375` without
+  TLS certificates is a plain socket proxy, but it was treated as a direct TLS daemon, so only hosts
+  using `http://` got the buttons. A host that really can't be updated now says why on its row.
 ### Changed
+- **Docker Fleet: socket-proxy updates point to Cerebro plumbing.** A socket proxy with a new image no
+  longer counts in "to pull" (it can't be pulled there); its row, stack and host show
+  **proxy update · open Cerebro plumbing**, which jumps to the panel where it is checked and updated safely.
 - **Docker Fleet: update one container at a time.** Containers with a newer image now show a labelled
   amber **Update** button on their row (it was an easy-to-miss icon), and the selection bar has
   **Pull updates (n)** for just the ticked containers, so you can test one before the fleet-wide button.

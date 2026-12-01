@@ -127,7 +127,8 @@ export class PlumbingService implements OnModuleInit {
     let canary: DockerApi | null = null;
     let unsupported: string | undefined;
     if (!endpointPort) unsupported = 'This host is reached over a local socket, not a socket proxy.';
-    else if (/^https:/i.test(auth.endpoint) || /^tcp:/i.test(auth.endpoint)) unsupported = 'This host is reached over TLS directly, not through a socket proxy.';
+    // tcp:// is Docker's own scheme: plain HTTP (a socket proxy) unless TLS certs are set.
+    else if (/^https:/i.test(auth.endpoint) || (/^tcp:/i.test(auth.endpoint) && (auth.tlsClientKey || auth.tlsCaCert))) unsupported = 'This host is reached over TLS directly, not through a socket proxy.';
     else canary = new DockerApi({ ...auth, endpoint: canaryEndpoint(auth.endpoint, canaryPort()) });
     return { inst, endpoint: auth.endpoint, endpointPort, primary: new DockerApi(auth), canary, unsupported };
   }
