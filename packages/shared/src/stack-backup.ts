@@ -255,6 +255,7 @@ export interface RunSetResult {
  * - `pending`     scheduled, but has not completed a backup yet
  * - `manual`      a backup exists but nothing runs it on a schedule
  * - `stale`       scheduled, but no success for well past its interval
+ * - `partial`     the last run saved a snapshot but some files could not be read
  * - `failing`     the last run failed
  * - `disabled`    the backup is switched off
  * - `unprotected` no backup at all
@@ -262,7 +263,7 @@ export interface RunSetResult {
  * - `missing`     a backup exists but the stack is no longer on the host
  */
 export type CoverageStatus =
-  | 'protected' | 'pending' | 'manual' | 'stale' | 'failing' | 'disabled' | 'unprotected' | 'ignored' | 'missing';
+  | 'protected' | 'pending' | 'manual' | 'stale' | 'partial' | 'failing' | 'disabled' | 'unprotected' | 'ignored' | 'missing';
 
 export interface StackCoverageRow {
   connectorInstanceId: string;
@@ -312,8 +313,15 @@ export interface StackBackupRun {
   targetId: string;
   targetName?: string;
   trigger: 'manual' | 'schedule';
-  /** running | success | error. */
+  /**
+   * running | success | partial | error. `partial`: the snapshot was written but
+   * some files could not be read (restic exit 3) — it is missing those paths, so
+   * it is not a clean restore point.
+   */
   status: string;
+  /** On a `partial` run: the paths restic could not read (capped; see unreadableCount). */
+  unreadable?: { path: string; error: string }[] | null;
+  unreadableCount?: number | null;
   snapshotId?: string | null;
   bytesAdded?: number | null;
   bytesTotal?: number | null;

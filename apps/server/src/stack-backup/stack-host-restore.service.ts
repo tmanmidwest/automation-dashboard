@@ -11,6 +11,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { LoggingService } from '../logging/logging.service';
 import { StackBackupService } from './stack-backup.service';
 import { StackRestoreService } from './stack-restore.service';
+import { SNAPSHOT_STATUSES } from './run-status';
 
 /** One stack restore can pull images and copy gigabytes — bound the wait, generously. */
 const STACK_WAIT_MS = 4 * 60 * 60_000;
@@ -80,7 +81,7 @@ export class StackHostRestoreService implements OnModuleInit {
         imageProblems: [],
       };
       const last = await this.prisma.stackBackupRun.findFirst({
-        where: { policyId: p.id, status: 'success', snapshotId: { not: null } },
+        where: { policyId: p.id, status: { in: SNAPSHOT_STATUSES }, snapshotId: { not: null } },
         orderBy: { startedAt: 'desc' },
       });
       if (!last?.snapshotId) return base;

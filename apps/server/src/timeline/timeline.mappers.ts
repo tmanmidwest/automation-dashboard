@@ -132,8 +132,10 @@ export function mapStackBackupRunRow(r: StackBackupRunRow): TimelineEvent {
     id: `stackbackup:${r.id}`,
     ts: r.startedAt.toISOString(),
     kind: 'job',
-    severity: r.status === 'error' ? 'critical' : r.status === 'success' ? 'success' : 'info',
-    title: `${capitalize(r.trigger)} stack backup ${r.status}: ${r.stackName}`,
+    severity: r.status === 'error' ? 'critical' : r.status === 'success' ? 'success' : r.status === 'partial' ? 'warning' : 'info',
+    title: r.status === 'partial'
+      ? `${capitalize(r.trigger)} stack backup incomplete: ${r.stackName}`
+      : `${capitalize(r.trigger)} stack backup ${r.status}: ${r.stackName}`,
     detail: r.message ?? null,
     actor: null,
     source: r.connectorInstanceId,

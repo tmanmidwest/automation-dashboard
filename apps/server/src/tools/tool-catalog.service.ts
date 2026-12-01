@@ -601,7 +601,7 @@ export class ToolCatalogService {
       read({
         name: 'list_stack_backup_runs',
         description:
-          'Recent stack backup runs with status, snapshot id, bytes added and duration. Poll this after backup_stack_now until status stops being "running".',
+          'Recent stack backup runs with status, snapshot id, bytes added and duration. Status is running, success, partial or error; "partial" means a snapshot was saved but some files could not be read (listed in `unreadable`), so it is not a clean restore point. Poll this after backup_stack_now until status stops being "running".',
         permission: 'backup:read',
         inputSchema: {
           policyId: z.string().optional().describe('Only runs for this stack backup'),

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- **Stack backups that miss files are no longer shown as successful.** When restic saves a
+  snapshot but can't read some files (permission denied, a socket, a database file changing
+  mid-backup), the run is now **Incomplete** (amber) instead of green, on the Stacks, Activity and
+  Coverage tabs and in backup sets. The run's log shows exactly which paths are missing (also as a
+  tooltip). It raises a new **Backup incomplete** alert (on by default), a Posture finding and an
+  Act Now item, all of which clear once the next run is clean. Needs a database migration (0064).
 - **Stack backups no longer stop the socket proxy Cerebro talks through, or Cerebro itself.** A
   `stop`/`pause` backup of a stack holding the host's Docker socket proxy (e.g. `dockerproxy` in a
   `cerebro_client` stack) stopped it, which cut Cerebro off: the stack was left stopped and every

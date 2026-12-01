@@ -1,4 +1,5 @@
 import { osUpdateFindings } from '../os-updates/os-updates.logic';
+import { loadPartialBackups, partialBackupFindings } from '../stack-backup/partial-findings';
 import { Injectable } from '@nestjs/common';
 import type { ConnectorResource, PostureFinding, TopoFeed, TopologyGraph, TopologyProgress, TopologyStep } from '@cerebro/shared';
 import { PrismaService } from '../prisma/prisma.service';
@@ -329,7 +330,7 @@ export class TopologyService {
             void this.candidates.refresh(graph.imageFixes, (id) => !!kevMap?.has(id.toUpperCase())).then((changed) => { if (changed) this.cache = null; }).catch(() => undefined);
           // Exposure paths use the findings for their hops; path combos become a finding too.
           graph.exposure = buildExposure(graph, graph.findings, npmNameGuards(input));
-          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture())]);
+          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture())]);
           this.step('findings', 'done', `${graph.findings.length} finding${graph.findings.length === 1 ? '' : 's'}`);
         } catch (err) {
           graph.imageFixes = undefined;
@@ -374,6 +375,15 @@ export class TopologyService {
       return osUpdateFindings(rows.filter((r) => !skip.has(r.agentId)).map((r) => ({ ...r, name: r.agent.name })));
     } catch {
       return []; // table missing before migration
+    }
+  }
+
+  /** Stack backups whose latest run saved a snapshot that is missing files (docs/stack-backup.md#partial-backups). */
+  private async stackBackupPosture() {
+    try {
+      return partialBackupFindings(await loadPartialBackups(this.prisma as unknown as Parameters<typeof loadPartialBackups>[0]));
+    } catch {
+      return []; // columns missing before migration
     }
   }
 

@@ -641,7 +641,7 @@ every compose project on every enabled Docker host (Engine API `containers/json`
 dead Pi cannot stall the page), plus each host's CPU architecture, and gives each stack a status:
 
 `protected` (scheduled, recent success) · `pending` (scheduled, never succeeded yet) · `manual` ·
-`stale` (2.5× its interval, same as the alert) · `failing` · `disabled` · `unprotected` · `ignored` ·
+`stale` (2.5× its interval, same as the alert) · `partial` (last run missed files) · `failing` · `disabled` · `unprotected` · `ignored` ·
 `missing` (backed up, but no longer on a host that answered).
 
 **Ignore** records "no backup on purpose" (with an optional reason) in `StackCoverageEntry`; ignored
@@ -652,6 +652,36 @@ sweep alerts once per host for stacks that appeared since Cerebro started watchi
 backup an hour later (time for auto-include or an operator to act). Everything present the first
 time a host is scanned is the **baseline** and does not alert — it is visible in the coverage view
 instead of arriving as a flood of mail on day one.
+
+## Partial backups (2026-12)
+
+restic exits **3** when it wrote the snapshot but could not read some source files: permission
+denied, a socket, a file locked or vanishing mid-write (often a live database captured `hot`).
+Those files are simply not in the snapshot. Until 2026-12 Cerebro recorded this as `success` with a
+note in the log, so the run showed green and nobody noticed.
+
+Now such a run's status is **`partial`** (shown as **Incomplete**, amber):
+
+- `StackBackupRun.unreadable` keeps the paths restic reported (`[{ path, error }]`, first 50) and
+  `unreadableCount` the total. They come from `--json` `message_type: "error"` lines, or from
+  `error: open /x: …` lines on stderr with older restic; the capture root is stripped and bind slugs
+  are mapped back to the host path. The list shows in the run's log dialog and as a tooltip on the
+  run row / stack pill.
+- **Coverage** gets a `partial` status ("incomplete"), counted as needing attention; it never shows
+  as `protected`. Overdue (`stale`) still wins over it.
+- **Alert** `backup.partial` ("Backup incomplete", warning, on by default) fires instead of
+  `backup.success`.
+- **Posture** raises one finding, `stack-backup-partial` (medium, category backups), with one item
+  per stack whose *latest* run is partial; it clears when the next run is clean. Act Now lists each
+  stack as a tier-4 "backup is missing files" item (and skips the Posture finding so it isn't shown
+  twice).
+- Everything that only needs *a* snapshot still accepts a partial one, as before: the stale/overdue
+  alert, test restores, whole-host restore, Stack Migrate (which now warns which paths it will not
+  carry over) and Act Now's back-up-before-update (which notes the run was incomplete).
+  `SNAPSHOT_STATUSES` in `run-status.ts` is that list; `=== 'success'` means "clean restore point".
+
+Not built (possible follow-ups): a per-policy "treat unreadable files as a failure" toggle, and
+reducing false positives at the source (auto-excluding sockets, retrying locked files).
 
 ## Data model
 
@@ -769,8 +799,9 @@ the vault came back first. `embed` mode is the escape hatch for when that orderi
   not come up healthy in one. That is a true negative about restorability in isolation, but worth
   knowing before reading it as a broken backup.
 - **restic exit 3** means the snapshot was written but some source files could not be read (a
-  permission-denied corner of a bind mount, a socket). That is recorded as a success with a warning
-  in the run message, not as a failure — throwing away a snapshot that exists would be worse.
+  permission-denied corner of a bind mount, a socket). It is recorded as its own status, `partial` —
+  see [Partial backups](#partial-backups) — not as a failure (throwing away a snapshot that exists
+  would be worse) and not as a clean success either.
 - **Long silent runs** — with `RESTIC_PROGRESS_FPS=0` a large backup writes nothing for minutes at a
   time, so `docker-ssh.ts` sends SSH keepalives; without them an idle NAT or `ClientAliveInterval`
   kills the channel and the backup dies half-done.

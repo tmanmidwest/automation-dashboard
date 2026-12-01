@@ -935,11 +935,16 @@ export class StackMigrateService implements OnModuleInit {
   private async runBackup(policyId: string, passphrase: string | undefined, say: (l: string) => void, signal?: AbortSignal, composeOverride?: string): Promise<{ snapshotId: string | null; status: string }> {
     const run = await this.backups.startBackup(policyId, passphrase, 'manual', composeOverride);
     const final = await this.poll(() => this.prisma.stackBackupRun.findUnique({ where: { id: run.id } }), CAPTURE_TIMEOUT_MS, signal);
-    if (!final || final.status !== 'success' || !final.snapshotId) {
+    if (!final || (final.status !== 'success' && final.status !== 'partial') || !final.snapshotId) {
       this.surfaceChildLog(final?.log, say, 'capture');
       throw new Error(`Capture failed: ${final?.message ?? 'no snapshot produced'}`);
     }
     if (final.message) say(final.message);
+    if (final.status === 'partial') {
+      // Same as before this status existed: the snapshot is used, but say loudly what it lacks.
+      say('WARNING: the capture is incomplete — some files could not be read and will NOT be on the new host:');
+      for (const u of (Array.isArray(final.unreadable) ? final.unreadable as { path: string; error: string }[] : []).slice(0, 20)) say(`  ${u.path} — ${u.error}`);
+    }
     // Surface whether the capture found the stack's compose — the restore needs it, and a
     // "no compose" is the difference between a full migration and data-only. (The detail
     // lives on the capture run's log, not here.)

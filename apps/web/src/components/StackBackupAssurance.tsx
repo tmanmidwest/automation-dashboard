@@ -149,8 +149,8 @@ export function TestRestoresCard({ policies, hosts, canRestore, onChanged, onErr
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={!!busy || p.lastStatus !== 'success'}
-                    title={p.lastStatus !== 'success' ? 'Needs a successful backup first' : 'Test-restore the latest backup now'}
+                    disabled={!!busy || (p.lastStatus !== 'success' && p.lastStatus !== 'partial')}
+                    title={p.lastStatus !== 'success' && p.lastStatus !== 'partial' ? 'Needs a successful backup first' : 'Test-restore the latest backup now'}
                     onClick={() => run(`v:${p.id}`, () => api.post(`/api/stack-backup/policies/${p.id}/verify`))}
                   >
                     {busy === `v:${p.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Test now'}

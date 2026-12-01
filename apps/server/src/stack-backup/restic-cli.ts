@@ -171,6 +171,72 @@ export function parseBackupSummary(stdout: string): ResticBackupSummary {
   return out;
 }
 
+/** One source path restic could not read during `backup` (exit code 3). */
+export interface UnreadablePath {
+  path: string;
+  error: string;
+}
+
+/** How many unreadable paths a run keeps; the count is kept separately. */
+export const MAX_UNREADABLE = 50;
+
+/**
+ * The files restic skipped on a backup that exited 3 ("snapshot written, but some
+ * source files could not be read"). Newer restic reports them as `--json` error
+ * lines on stdout (`{"message_type":"error","error":{"message":…},"during":"archival","item":…}`);
+ * older versions print `error: open /x: permission denied` on stderr. Both are read,
+ * de-duplicated by path, and `strip` (the capture root) is removed from the front so
+ * the paths read the way the user knows them.
+ */
+export function parseUnreadable(stdout: string, stderr: string, strip?: string): { paths: UnreadablePath[]; total: number } {
+  const seen = new Map<string, string>();
+  const add = (path: string, error: string) => {
+    const p = path.trim();
+    if (!p || seen.has(p)) return;
+    seen.set(p, error.trim() || 'could not be read');
+  };
+  for (const line of `${stdout}\n${stderr}`.split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    if (s.startsWith('{')) {
+      let o: Record<string, unknown>;
+      try {
+        o = JSON.parse(s) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (o.message_type !== 'error') continue;
+      const e = o.error as { message?: unknown } | string | undefined;
+      const message = typeof e === 'string' ? e : typeof e?.message === 'string' ? e.message : '';
+      const item = typeof o.item === 'string' ? o.item : '';
+      // The message usually repeats the path ("open /x: permission denied"); keep the reason.
+      const reason = item && message.includes(item) ? message.slice(message.indexOf(item) + item.length).replace(/^:\s*/, '') : message;
+      const path = item || /\s(\/\S.*?):\s/.exec(message)?.[1] || '';
+      if (path) add(path, reason);
+      continue;
+    }
+    // Plain-text form: "error: open /data/x/y: permission denied" (also lstat, read, readdirnames…).
+    const m = /^error:\s+(?:[a-z]+\s+)?(\/.+?):\s+(.+)$/i.exec(s);
+    if (m) add(m[1], m[2]);
+  }
+  const root = strip ? strip.replace(/\/+$/, '') : '';
+  const paths = [...seen.entries()].map(([path, error]) => ({
+    path: root && path.startsWith(`${root}/`) ? path.slice(root.length) : path,
+    error,
+  }));
+  return { paths: paths.slice(0, MAX_UNREADABLE), total: paths.length };
+}
+
+/**
+ * A capture-root path made readable: `/volumes/<name>/x` → `volume <name>: /x`,
+ * `/binds/<slug>/x` → `bind <slug>: /x`; anything else is returned as is.
+ */
+export function describeUnreadablePath(path: string): string {
+  const m = /^\/(volumes|binds)\/([^/]+)(\/.*)?$/.exec(path);
+  if (!m) return path;
+  return `${m[1] === 'volumes' ? 'volume' : 'bind'} ${m[2]}${m[3] ? `: ${m[3].replace(/^\/_data(?=\/|$)/, '') || '/'}` : ''}`;
+}
+
 function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }

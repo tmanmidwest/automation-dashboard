@@ -225,12 +225,15 @@ export class ImageFixRunService {
         const policyId = s.policyId ?? await this.oneOffPolicy(s);
         const started = await this.backups.startBackup(policyId, undefined, 'manual');
         const result = await this.waitForBackup(started.id);
-        if (result.status !== 'success') {
+        if (result.status !== 'success' && result.status !== 'partial') {
           step('error', result.message ?? 'The backup failed.');
           finish('error', `The backup of ${s.stack} failed, so nothing was updated. ${result.message ?? ''}`.trim());
           return;
         }
-        step('done', s.target ? `Saved to ${s.target}${s.policyId ? '' : ' (listed on Stack Backups as a manual-only backup)'}` : undefined);
+        step('done', [
+          s.target ? `Saved to ${s.target}${s.policyId ? '' : ' (listed on Stack Backups as a manual-only backup)'}` : null,
+          result.status === 'partial' ? 'Incomplete: some files could not be read — see the run on Stack Backups' : null,
+        ].filter(Boolean).join('. ') || undefined);
       } catch (err) {
         step('error', msg(err));
         finish('error', `Could not back up ${s.stack}, so nothing was updated: ${msg(err)}`);

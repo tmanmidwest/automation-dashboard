@@ -29,11 +29,52 @@ const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/
 
 const STATUS_COLOR: Record<string, string> = {
   success: 'text-emerald-400',
+  partial: 'text-amber-400',
   ok: 'text-emerald-400',
   running: 'text-amber-400',
   error: 'text-destructive',
   never: 'text-muted-foreground',
 };
+
+/** A run status as shown: `partial` reads "incomplete" (snapshot saved, some files missing). */
+const runStatusLabel = (s: string) => (s === 'partial' ? 'incomplete' : s);
+
+/** Tooltip for an incomplete run: the paths restic could not read. */
+function unreadableTitle(r: StackBackupRun): string | undefined {
+  if (r.status !== 'partial') return undefined;
+  const list = r.unreadable ?? [];
+  const n = Math.max(r.unreadableCount ?? 0, list.length);
+  const head = `Snapshot saved, but ${n || 'some'} path${n === 1 ? '' : 's'} could not be read and are NOT in it:`;
+  const lines = list.slice(0, 10).map((u) => `• ${u.path} — ${u.error}`);
+  if (n > lines.length && lines.length) lines.push(`…and ${n - lines.length} more (see the log)`);
+  return [head, ...lines].join('\n');
+}
+
+/** The amber box above an incomplete run's log: what is missing from its snapshot. */
+function UnreadableList({ run }: { run: StackBackupRun }) {
+  if (run.status !== 'partial') return null;
+  const list = run.unreadable ?? [];
+  const n = Math.max(run.unreadableCount ?? 0, list.length);
+  return (
+    <div className="mb-3 rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+      <div className="flex items-center gap-1.5 font-medium text-amber-300">
+        <TriangleAlert className="h-3.5 w-3.5" />
+        Incomplete backup: {n ? `${n} path${n === 1 ? '' : 's'}` : 'some files'} could not be read
+      </div>
+      <p className="mt-1 text-muted-foreground">
+        The snapshot was saved, but these are missing from it, so restoring it will not bring them back. Usually a permission
+        problem, a socket, or a database written to mid-backup: fix the permissions, set the backup to stop the stack (or add a
+        dump hook), or exclude paths you never need back.
+      </p>
+      {list.length > 0 && (
+        <ul className="mt-2 space-y-0.5 font-mono max-h-40 overflow-auto">
+          {list.map((u) => <li key={u.path} className="break-all"><span className="text-amber-200">{u.path}</span> <span className="text-muted-foreground">— {u.error}</span></li>)}
+          {n > list.length && <li className="text-muted-foreground">…and {n - list.length} more (in the log below)</li>}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 function fmtBytes(n?: number | null): string {
   if (n == null) return '—';
@@ -126,7 +167,8 @@ export function StackBackups() {
   const [verifyFor, setVerifyFor] = useState<{ targetId: string; snapshot: StackSnapshot } | null>(null);
   const [hostRestoreOpen, setHostRestoreOpen] = useState(false);
   const [hostJobsKey, setHostJobsKey] = useState(0);
-  const [filter, setFilter] = useState('');
+  // ?q= pre-fills the filter (Posture and Act Now link straight to a stack).
+  const [filter, setFilter] = useState(() => new URLSearchParams(window.location.search).get('q') ?? '');
   const [attention, setAttention] = useState(0);
 
   const [params, setParams] = useSearchParams();
@@ -180,7 +222,7 @@ export function StackBackups() {
     const q = filter.trim().toLowerCase();
     const rank = (p: StackBackupPolicy) => {
       const st = latestRun.get(p.id)?.status ?? p.lastStatus;
-      return st === 'running' ? 0 : st === 'error' ? 1 : 2;
+      return st === 'running' ? 0 : st === 'error' ? 1 : st === 'partial' ? 2 : 3;
     };
     return (policies ?? [])
       .filter((p) => !q || `${p.stackName} ${p.hostName ?? ''} ${p.targetName ?? ''} ${p.setName ?? ''}`.toLowerCase().includes(q))
@@ -592,9 +634,10 @@ export function StackBackups() {
                     <div className="text-xs text-muted-foreground hidden sm:block">{fmtBytes(r.bytesAdded)} added</div>
                     <div className="text-xs text-muted-foreground">{fmtDuration(r.durationMs)}</div>
                     <div className="text-xs text-right w-40">
-                      <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[r.status] ?? ''}`}>
+                      <div className={`inline-flex items-center gap-1 ${STATUS_COLOR[r.status] ?? ''}`} title={unreadableTitle(r)}>
                         {r.status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
-                        {r.status}
+                        {r.status === 'partial' && <TriangleAlert className="h-3 w-3" />}
+                        {runStatusLabel(r.status)}
                       </div>
                       <div className="text-muted-foreground">{fmtWhen(r.startedAt)}</div>
                     </div>
@@ -646,11 +689,12 @@ export function StackBackups() {
           open
           onClose={() => setLogRun(null)}
           size="lg"
-          title={`${logRun.stackName} — ${logRun.status === 'running' ? 'backing up…' : logRun.status}`}
+          title={`${logRun.stackName} — ${logRun.status === 'running' ? 'backing up…' : runStatusLabel(logRun.status)}`}
           description={logRun.status === 'running'
             ? `Started ${fmtWhen(logRun.startedAt)} · this log updates every few seconds`
             : `${fmtWhen(logRun.startedAt)} · ${fmtDuration(logRun.durationMs)}${logRun.bytesAdded != null ? ` · ${fmtBytes(logRun.bytesAdded)} added` : ''}`}
         >
+          <UnreadableList run={logRun} />
           <pre className="text-xs font-mono whitespace-pre-wrap break-words bg-background/60 border border-border rounded p-3 max-h-[60vh] overflow-auto">
             {logRun.log || 'No log recorded.'}
           </pre>
@@ -721,6 +765,7 @@ export function StackBackups() {
 const PILL: Record<string, { label: string; cls: string }> = {
   running: { label: 'Backing up', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
   success: { label: 'OK', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
+  partial: { label: 'Incomplete', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
   error: { label: 'Failed', cls: 'bg-destructive/15 text-destructive border-destructive/30' },
   never: { label: 'Never run', cls: 'bg-muted text-muted-foreground border-border' },
 };
@@ -753,8 +798,12 @@ function PolicyRow({ policy: p, latest, starting, canWrite, onRun, onLog, onSecr
         <div className="flex items-center gap-2 flex-wrap">
           <span className="font-medium truncate">{p.stackName}</span>
           <span className="text-muted-foreground text-sm">on {p.hostName ?? p.connectorInstanceId}</span>
-          <span className={cn('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]', pill.cls)}>
+          <span
+            className={cn('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]', pill.cls)}
+            title={latest ? unreadableTitle(latest) : status === 'partial' ? 'The last backup saved a snapshot, but some files could not be read' : undefined}
+          >
             {running && <Loader2 className="h-3 w-3 animate-spin" />}
+            {status === 'partial' && <TriangleAlert className="h-3 w-3" />}
             {pill.label}
           </span>
         </div>
@@ -768,10 +817,15 @@ function PolicyRow({ policy: p, latest, starting, canWrite, onRun, onLog, onSecr
             </>
           ) : latest ? (
             <>
-              <span className={STATUS_COLOR[latest.status] ?? ''} title={fmtWhen(latest.startedAt)}>
-                {latest.status === 'success' ? 'Backed up' : 'Failed'} {fmtAgo(latest.finishedAt ?? latest.startedAt)}
+              <span className={STATUS_COLOR[latest.status] ?? ''} title={unreadableTitle(latest) ?? fmtWhen(latest.startedAt)}>
+                {latest.status === 'success' ? 'Backed up' : latest.status === 'partial' ? 'Backed up with missing files' : 'Failed'} {fmtAgo(latest.finishedAt ?? latest.startedAt)}
               </span>
-              {latest.status === 'success' && latest.bytesAdded != null && (
+              {latest.status === 'partial' && (
+                <span className="text-amber-300" title={unreadableTitle(latest)}>
+                  · {Math.max(latest.unreadableCount ?? 0, latest.unreadable?.length ?? 0) || 'some'} path(s) not readable
+                </span>
+              )}
+              {(latest.status === 'success' || latest.status === 'partial') && latest.bytesAdded != null && (
                 <span className="text-muted-foreground">· {fmtBytes(latest.bytesAdded)} added</span>
               )}
               {latest.durationMs != null && <span className="text-muted-foreground">· took {fmtDuration(latest.durationMs)}</span>}
@@ -782,7 +836,7 @@ function PolicyRow({ policy: p, latest, starting, canWrite, onRun, onLog, onSecr
             </>
           ) : (
             <span className={STATUS_COLOR[p.lastStatus] ?? 'text-muted-foreground'} title={fmtWhen(p.lastRunAt)}>
-              {p.lastRunAt ? `Last run ${fmtAgo(p.lastRunAt)} (${p.lastStatus})` : 'Never backed up'}
+              {p.lastRunAt ? `Last run ${fmtAgo(p.lastRunAt)} (${runStatusLabel(p.lastStatus)})` : 'Never backed up'}
             </span>
           )}
         </div>
