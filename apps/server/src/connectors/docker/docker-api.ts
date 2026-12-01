@@ -155,6 +155,7 @@ export interface DockerImage {
   Size?: number;
   Created?: number;
   Containers?: number;
+  Labels?: Record<string, string> | null;
 }
 
 export interface DockerVolume {

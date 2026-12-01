@@ -31,7 +31,7 @@ import {
 } from './docker-api';
 import { DockerStackService, projectName, type StackDeployTarget } from './docker-stack.service';
 import { effectiveSshHost, runSsh, type SshConfig } from './docker-ssh';
-import { imageUpdateState } from './docker-registry';
+import { imageUpdateState, parseImageRef, releaseNotesUrl, remoteImageMeta, type ImageUpdateState, type RemoteImageMeta } from './docker-registry';
 
 const HOST_KIND = 'docker_host';
 const STACK_KIND = 'stack';
@@ -224,6 +224,16 @@ const OPERATIONS: ConnectorOperation[] = [
     fields: [],
   },
   {
+    id: 'check-image-updates',
+    label: 'Check for image updates',
+    description: "Re-check every running container's image against its registry now, instead of waiting for the 6-hour cache.",
+    scope: 'create',
+    kind: CONTAINER_KIND,
+    icon: 'search',
+    submitLabel: 'Check now',
+    fields: [],
+  },
+  {
     id: 'pull-image',
     label: 'Pull image',
     description: 'Download an image (or a newer version of one) onto this host.',
@@ -366,6 +376,46 @@ function portSummary(c: DockerContainer): string | null {
 
 /** How long an image's "update available" result is cached before re-checking the registry. */
 const UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
+
+/** Per-container image-update result, before it's flattened into resource details. */
+interface ContainerUpdateInfo {
+  state: ImageUpdateState | 'checking';
+  checkedAt?: string;
+  reason?: string;
+  ref: string;
+  localDigest?: string;
+  localCreated?: string;
+  localVersion?: string;
+  localSource?: string;
+  remote?: RemoteImageMeta;
+}
+
+const shortDigest = (d: string | undefined): string | undefined => (d ? d.replace(/^sha256:/, '').slice(0, 12) : undefined);
+
+/**
+ * Flatten an update result into `update_*` resource details (details are scalar-only). Read by
+ * Docker Fleet (docker-fleet.service.ts) to show *what* the update is and which button fits.
+ */
+function updateDetails(i: ContainerUpdateInfo): Record<string, string> {
+  const d: Record<string, string> = { update_state: i.state };
+  const host = parseImageRef(i.ref)?.host;
+  if (host) d.update_registry = host === 'registry-1.docker.io' ? 'Docker Hub' : host;
+  if (i.checkedAt) d.update_checked_at = i.checkedAt;
+  if (i.reason) d.update_reason = i.reason;
+  const cur = shortDigest(i.localDigest);
+  if (cur) d.update_current_digest = cur;
+  if (i.localCreated) d.update_current_created = i.localCreated;
+  if (i.localVersion) d.update_current_version = i.localVersion;
+  if (i.remote) {
+    const nxt = shortDigest(i.remote.digest);
+    if (nxt) d.update_available_digest = nxt;
+    if (i.remote.created) d.update_available_created = i.remote.created;
+    if (i.remote.version) d.update_available_version = i.remote.version;
+  }
+  const notes = releaseNotesUrl(i.remote?.source ?? i.localSource);
+  if (notes) d.update_notes_url = notes;
+  return d;
+}
 /** How long host telemetry (over SSH) is cached before re-reading /proc. */
 const HOST_TTL_MS = 15 * 1000;
 
@@ -416,7 +466,7 @@ export class DockerConnector implements Connector {
    * Image-update cache, keyed by `${ref}@@${localDigest}`. hasUpdate null = unknown/unchecked;
    * localBuild = the running image was built on the host under a published name (no registry update).
    */
-  private readonly updateCache = new Map<string, { at: number; hasUpdate: boolean | null; localBuild?: boolean }>();
+  private readonly updateCache = new Map<string, { at: number; hasUpdate: boolean | null; localBuild?: boolean; state?: ImageUpdateState; remote?: RemoteImageMeta | null }>();
   private readonly updateInFlight = new Set<string>();
 
   /** Host telemetry cache (keyed by instance id), collected over SSH and refreshed in the background. */
@@ -424,21 +474,67 @@ export class DockerConnector implements Connector {
   private readonly hostInFlight = new Set<string>();
 
   /** Background registry check comparing the running image digest to the tag's current digest. */
-  private async refreshUpdate(key: string, ref: string, localDigest: string): Promise<void> {
+  private async refreshUpdate(
+    key: string,
+    ref: string,
+    localDigest: string,
+    platform?: () => Promise<{ os?: string; arch?: string; variant?: string }>,
+  ): Promise<void> {
     if (this.updateInFlight.has(key)) return;
     this.updateInFlight.add(key);
     try {
       const state = await imageUpdateState(ref, localDigest);
+      // For a real update, also read what the new image is (build date, version, source) so the
+      // UI can say "1.4.2 (Nov 12) → 1.4.3 (Nov 28)" instead of just "update".
+      let remote: RemoteImageMeta | null = null;
+      if (state === 'update') {
+        const plat = platform ? await platform().catch(() => ({})) : {};
+        remote = await remoteImageMeta(ref, plat).catch(() => null);
+      }
       this.updateCache.set(key, {
         at: Date.now(),
         hasUpdate: state === 'update' ? true : state === 'current' ? false : null,
         localBuild: state === 'local',
+        state,
+        remote,
       });
     } catch {
-      this.updateCache.set(key, { at: Date.now(), hasUpdate: null });
+      this.updateCache.set(key, { at: Date.now(), hasUpdate: null, state: 'unknown' });
     } finally {
       this.updateInFlight.delete(key);
     }
+  }
+
+  /** Drop cached update results for these images and re-check them now (the "Check now" button). */
+  private async recheckUpdates(api: DockerApi): Promise<{ checked: number; updates: number; local: number; unknown: number }> {
+    const [containers, images] = await Promise.all([api.listContainers(true), api.listImages()]);
+    const digestByImageId = new Map<string, string | null>();
+    for (const im of images) digestByImageId.set(im.Id, DockerConnector.localDigest(im.RepoDigests));
+    const jobs = new Map<string, Promise<void>>();
+    for (const c of containers) {
+      if (c.State !== 'running' || !c.Image || !c.ImageID) continue;
+      const local = digestByImageId.get(c.ImageID);
+      if (!local) continue;
+      const key = `${c.Image}@@${local}`;
+      if (jobs.has(key)) continue;
+      this.updateCache.delete(key);
+      const imageId = c.ImageID;
+      jobs.set(key, this.refreshUpdate(key, c.Image, local, () => DockerConnector.platformOf(api, imageId)));
+    }
+    await Promise.all(jobs.values());
+    const results = [...jobs.keys()].map((k) => this.updateCache.get(k));
+    return {
+      checked: results.length,
+      updates: results.filter((r) => r?.state === 'update').length,
+      local: results.filter((r) => r?.state === 'local').length,
+      unknown: results.filter((r) => !r || r.state === 'unknown').length,
+    };
+  }
+
+  /** OS/arch of a local image, to read the matching platform from a multi-arch registry index. */
+  private static async platformOf(api: DockerApi, imageId: string): Promise<{ os?: string; arch?: string; variant?: string }> {
+    const img = await api.inspectImage(imageId);
+    return { os: img.Os, arch: img.Architecture, variant: img.Variant };
   }
 
   /**
@@ -870,6 +966,14 @@ export class DockerConnector implements Connector {
         });
       }
 
+      if (operationId === 'check-image-updates') {
+        const r = await this.recheckUpdates(api);
+        const parts = [`${r.updates} with a newer image`];
+        if (r.local) parts.push(`${r.local} built on the host`);
+        if (r.unknown) parts.push(`${r.unknown} couldn't be checked`);
+        return { ok: true, message: `Checked ${r.checked} image${r.checked === 1 ? '' : 's'}: ${parts.join(', ')}.` };
+      }
+
       if (operationId === 'pull-image') {
         const image = str(values.image);
         if (!image) return { ok: false, message: 'An image name is required.' };
@@ -912,8 +1016,8 @@ export class DockerConnector implements Connector {
     if (kind === CONTAINER_KIND) {
       const containers = await api.listContainers(true);
       const repoDigests = new Map<string, string>();
-      const localBuilds = new Set<string>();
-      const updates = await this.updatesByContainerId(api, containers, repoDigests, localBuilds).catch(() => new Map<string, boolean | null>());
+      const infos = new Map<string, ContainerUpdateInfo>();
+      const updates = await this.updatesByContainerId(api, containers, repoDigests, infos).catch(() => new Map<string, boolean | null>());
       return containers
         .map((c) => {
           const r = this.containerToResource(c);
@@ -927,8 +1031,11 @@ export class DockerConnector implements Connector {
           // Fix cards (topology/image-fix.ts) tell "runs the newest image" apart from "couldn't check".
           const known = c.Id ? updates.get(c.Id) : undefined;
           if (typeof known === 'boolean') r.details = { ...r.details, update_available: known };
+          // What kind of update (if any) and what it is — see docs/connectors/docker.md "Update states".
+          const info = c.Id ? infos.get(c.Id) : undefined;
+          if (info) r.details = { ...r.details, ...updateDetails(info) };
           // Built on the host under a published image's name: the registry tag isn't its source.
-          if (c.Id && localBuilds.has(c.Id)) r.details = { ...r.details, image_source: 'built_locally' };
+          if (info?.state === 'local') r.details = { ...r.details, image_source: 'built_locally' };
           return r;
         })
         .sort((a, b) => a.name.localeCompare(b.name));
@@ -1193,7 +1300,7 @@ export class DockerConnector implements Connector {
         if (local && ref) {
           const key = `${ref}@@${local}`;
           const cached = this.updateCache.get(key);
-          if (!cached || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshUpdate(key, ref, local);
+          if (!cached || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshUpdate(key, ref, local, () => DockerConnector.platformOf(api, inspect.Image!));
           const value = !cached ? 'checking…'
             : cached.hasUpdate === true ? 'Newer image available'
             : cached.hasUpdate === false ? 'Up to date'
@@ -1559,7 +1666,7 @@ export class DockerConnector implements Connector {
     api: DockerApi,
     containers: DockerContainer[],
     repoDigests?: Map<string, string>,
-    localBuilds?: Set<string>,
+    infos?: Map<string, ContainerUpdateInfo>,
   ): Promise<Map<string, boolean | null>> {
     const out = new Map<string, boolean | null>();
     let images: Awaited<ReturnType<DockerApi['listImages']>>;
@@ -1569,6 +1676,7 @@ export class DockerConnector implements Connector {
       return out;
     }
     const digestByImageId = new Map<string, string | null>();
+    const imageById = new Map(images.map((im) => [im.Id, im]));
     for (const im of images) {
       digestByImageId.set(im.Id, DockerConnector.localDigest(im.RepoDigests));
       const rd = im.RepoDigests?.find((d) => d.includes('@'));
@@ -1579,12 +1687,30 @@ export class DockerConnector implements Connector {
       const local = digestByImageId.get(c.ImageID);
       // No registry digest at all → unknown. (With Docker's containerd image store even local builds
       // get one, so "built here" is decided by the registry check in imageUpdateState instead.)
-      if (!local) { out.set(c.Id, null); continue; }
+      if (!local) {
+        out.set(c.Id, null);
+        infos?.set(c.Id, { state: 'unknown', reason: 'no registry digest', ref: c.Image });
+        continue;
+      }
       const key = `${c.Image}@@${local}`;
       const cached = this.updateCache.get(key);
-      if (!cached || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshUpdate(key, c.Image, local);
+      const imageId = c.ImageID;
+      if (!cached || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshUpdate(key, c.Image, local, () => DockerConnector.platformOf(api, imageId));
       out.set(c.Id, cached?.hasUpdate ?? null);
-      if (cached?.localBuild) localBuilds?.add(c.Id);
+      if (infos) {
+        const im = imageById.get(c.ImageID);
+        const labels = im?.Labels ?? {};
+        infos.set(c.Id, {
+          state: cached ? (cached.state ?? (cached.hasUpdate === true ? 'update' : cached.hasUpdate === false ? 'current' : cached.localBuild ? 'local' : 'unknown')) : 'checking',
+          checkedAt: cached ? new Date(cached.at).toISOString() : undefined,
+          ref: c.Image,
+          localDigest: local,
+          localCreated: im?.Created ? new Date(im.Created * 1000).toISOString() : undefined,
+          localVersion: labels['org.opencontainers.image.version'] || undefined,
+          localSource: labels['org.opencontainers.image.source'] || undefined,
+          remote: cached?.remote ?? undefined,
+        });
+      }
     }
     return out;
   }

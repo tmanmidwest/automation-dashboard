@@ -13,8 +13,39 @@ export interface FleetMember {
   ports?: string;
   /** running | exited | paused | unhealthy | created | restarting | dead | … */
   status: string;
-  /** A newer image is available in the registry. */
+  /** A newer *published* image is available for its tag — "Pull & recreate" would change it. */
   hasUpdate: boolean;
+  /** What kind of update this is and what it would change (absent for stopped containers). */
+  update?: FleetImageUpdate;
+}
+
+/**
+ * One container's image-update state. Exactly one applies:
+ * - `pull`    — the tag now points at a different published image (Pull & recreate)
+ * - `source`  — built on the host by App Replicator and the git repo has new commits (Redeploy from git)
+ * - `local`   — built on the host; the registry tag isn't its source, nothing to pull
+ * - `current` — running the image the tag points at
+ * - `unknown` — registry couldn't be read (private, offline, rate-limited)
+ * - `checking`— not checked yet (first look after a restart)
+ */
+export type FleetUpdateKind = 'pull' | 'source' | 'local' | 'current' | 'unknown' | 'checking';
+
+export interface FleetImageUpdate {
+  kind: FleetUpdateKind;
+  /** When the registry was last asked (ISO). */
+  checkedAt?: string;
+  /** "Docker Hub", "ghcr.io", … */
+  registry?: string;
+  /** Running image: short digest, build date (ISO), OCI version label. */
+  current?: { digest?: string; created?: string; version?: string };
+  /** What the tag points at now (kind `pull`). */
+  available?: { digest?: string; created?: string; version?: string };
+  /** Release-notes link from the image's OCI source label. */
+  notesUrl?: string;
+  /** Kind `source`: deployed commit → repo tip. */
+  commits?: { from?: string; to?: string };
+  /** Why it couldn't be checked (kind `unknown`). */
+  reason?: string;
 }
 
 /** A compose project (or the synthetic "ungrouped" bucket) on one host. */
@@ -26,8 +57,10 @@ export interface FleetStack {
   status: string;
   containers: number;
   running: number;
-  /** How many member containers have an image update available. */
+  /** How many member containers have a published image update to pull. */
   updates: number;
+  /** Set when App Replicator deployed this stack: its deployment, and whether the git repo moved. */
+  replicator?: { deploymentId: string; name: string; sourceUpdate: boolean; deployedCommit?: string; availableCommit?: string };
   /** Cerebro-managed (has stored compose → redeploy/rollback/drift available). */
   managed: boolean;
   members: FleetMember[];

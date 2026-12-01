@@ -325,6 +325,21 @@ more than `/info` + `/system/df` deliver.
     image was built on the host — no chip, no count, `details.image_source = 'built_locally'`, and the
     container detail says "Built on this host — no registry update (rebuild to update)". Only a digest
     the registry knows counts as a pullable update. Pulling the tag would have replaced the local build.
+- **Update states** (Docker Fleet). Each running container gets exactly one state, so one amber
+  "update" chip no longer covers everything. The connector writes them as `update_*` resource details
+  (`updateDetails()`), and `docker-fleet.service.ts` turns them into `FleetMember.update`:
+  | State | Meaning | Fleet shows | Action |
+  |---|---|---|---|
+  | `pull` | The tag points to a different **published** image | amber **new image** + `current → available` (version only when the two differ, otherwise short digest + build date), registry, release-notes link (OCI `source` label), "checked X ago" | **Pull & recreate** |
+  | `source` | Built by App Replicator from git, and the repo moved (`ReplicatorDeployment.updateAvailable`) | blue **source changed** + `git abc1234 → def5678` | **Redeploy from git** (stack row) |
+  | `local` | Built on the host, nothing to pull | quiet grey "built here" | Recreate **without pulling** |
+  | `current` / `unknown` / `checking` | Up to date, can't read the registry, or not checked yet | nothing (the reason is in the tooltip) | — |
+  For a real update, `remoteImageMeta()` also reads the new image's config (index → platform manifest
+  → config blob, matched to the running image's OS/arch), and the result is cached with the 6h check.
+  Base images leak version labels (ollama says "24.04"), so a version that's the same on both sides is
+  ignored. The **Check for updates** button runs the `check-image-updates` operation on every online
+  host, which clears that host's cache and re-checks it. Fleet-wide **Pull updates** and per-stack
+  Update never pull over a `local`/`source` image.
 
 ## Git-source stacks (Phase 6)
 
