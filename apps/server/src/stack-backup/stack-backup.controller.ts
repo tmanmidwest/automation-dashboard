@@ -7,6 +7,7 @@ import { StackRestoreService } from './stack-restore.service';
 import { StackBackupSetService } from './stack-backup-set.service';
 import { StackBackupAssuranceService } from './stack-backup-assurance.service';
 import { StackHostRestoreService } from './stack-host-restore.service';
+import { StackBackupScheduler } from './stack-backup-scheduler.service';
 import type {
   AddSetMembersInput, IgnoreStackInput, SaveBackupSetInput,
   BindSecretInput, ExecuteRestoreInput, RestorePlanInput, RunBackupInput, SaveBackupPolicyInput,
@@ -28,6 +29,7 @@ export class StackBackupController {
     private readonly sets: StackBackupSetService,
     private readonly assurance: StackBackupAssuranceService,
     private readonly hostRestores: StackHostRestoreService,
+    private readonly scheduler: StackBackupScheduler,
   ) {}
 
   // ── Assurance: repository integrity checks + scheduled test restores ──
@@ -214,6 +216,18 @@ export class StackBackupController {
   @SessionOnly()
   checkTarget(@Param('id') id: string, @Query('init') init?: string) {
     return this.targets.check(id, init === '1' || init === 'true');
+  }
+
+  /**
+   * Clear stale restic locks — ones left by a run that is no longer alive. A live
+   * run's lock is never removed. Retention, checks, backups and restores already
+   * do this on their own when a lock blocks them; this is the manual escape hatch.
+   */
+  @Post('targets/:id/unlock')
+  @RequirePermissions('backup:write')
+  @SessionOnly()
+  unlockTarget(@Param('id') id: string) {
+    return this.scheduler.unlockTarget(id);
   }
 
   // ── Hosts & candidates ──

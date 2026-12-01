@@ -26,7 +26,7 @@ import { pushDir, relayRoot } from './relay';
 import { mkdir, rm } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import {
-  decodeTags, dumpFile, listFiles, listSnapshots, parseBackupSummary, PRE_RESTORE_TAG, resticEnv, runResticLocalTolerant,
+  decodeTags, dumpFile, listFiles, listSnapshots, parseBackupSummary, PRE_RESTORE_TAG, resticEnv, retryIfStaleLocked, runResticLocalTolerant,
   type ResticRepoAuth,
 } from './restic-cli';
 import { removeHostDir, writeHostDir } from './helper-runner';
@@ -741,7 +741,11 @@ export class StackRestoreService {
               ...volumes.flatMap((v) => ['--include', volPath(v.source)]),
             ];
             say(`Running ${target.helperImage} to restore ${volumes.length} volume(s)…`);
-            const res = await runHelper({ ssh: access.ssh!, image: target.helperImage, env: resticEnv(hostAuth), mounts, args, timeoutMs: RESTORE_TIMEOUT_MS });
+            const res = await retryIfStaleLocked(
+              () => this.targets.authFor(plan.targetId),
+              () => runHelper({ ssh: access.ssh!, image: target.helperImage, env: resticEnv(hostAuth), mounts, args, timeoutMs: RESTORE_TIMEOUT_MS }),
+              say,
+            );
             if (res.stdout.trim()) log.push(res.stdout.trim());
             if (res.stderr.trim()) log.push(res.stderr.trim());
             if (res.code !== 0) throw new Error(`restic restore failed (exit ${res.code})${resticFailReason(res.stderr)}`);
@@ -1093,10 +1097,14 @@ export class StackRestoreService {
     try {
       const includes = volumes.map((v) => `${root}/volumes/${v.source}`);
       say(`Restoring ${volumes.length} volume(s) into staging on Cerebro…`);
-      const res = await runResticLocalTolerant(
-        auth,
-        ['restore', plan.snapshot.id, '--target', staging, '--overwrite', 'if-changed', ...includes.flatMap((i) => ['--include', i])],
-        RESTORE_TIMEOUT_MS,
+      const res = await retryIfStaleLocked(
+        async () => auth,
+        () => runResticLocalTolerant(
+          auth,
+          ['restore', plan.snapshot.id, '--target', staging, '--overwrite', 'if-changed', ...includes.flatMap((i) => ['--include', i])],
+          RESTORE_TIMEOUT_MS,
+        ),
+        say,
       );
       if (res.stdout.trim()) log.push(res.stdout.trim());
       if (res.stderr.trim()) log.push(res.stderr.trim());
