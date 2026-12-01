@@ -31,7 +31,7 @@ import {
 } from './docker-api';
 import { DockerStackService, projectName, type StackDeployTarget } from './docker-stack.service';
 import { effectiveSshHost, runSsh, type SshConfig } from './docker-ssh';
-import { remoteDigest } from './docker-registry';
+import { imageUpdateState } from './docker-registry';
 
 const HOST_KIND = 'docker_host';
 const STACK_KIND = 'stack';
@@ -412,8 +412,11 @@ export class DockerConnector implements Connector {
     return null;
   }
 
-  /** Image-update cache, keyed by `${ref}@@${localDigest}`. hasUpdate null = unknown/unchecked. */
-  private readonly updateCache = new Map<string, { at: number; hasUpdate: boolean | null }>();
+  /**
+   * Image-update cache, keyed by `${ref}@@${localDigest}`. hasUpdate null = unknown/unchecked;
+   * localBuild = the running image was built on the host under a published name (no registry update).
+   */
+  private readonly updateCache = new Map<string, { at: number; hasUpdate: boolean | null; localBuild?: boolean }>();
   private readonly updateInFlight = new Set<string>();
 
   /** Host telemetry cache (keyed by instance id), collected over SSH and refreshed in the background. */
@@ -425,8 +428,12 @@ export class DockerConnector implements Connector {
     if (this.updateInFlight.has(key)) return;
     this.updateInFlight.add(key);
     try {
-      const remote = await remoteDigest(ref);
-      this.updateCache.set(key, { at: Date.now(), hasUpdate: remote ? remote !== localDigest : null });
+      const state = await imageUpdateState(ref, localDigest);
+      this.updateCache.set(key, {
+        at: Date.now(),
+        hasUpdate: state === 'update' ? true : state === 'current' ? false : null,
+        localBuild: state === 'local',
+      });
     } catch {
       this.updateCache.set(key, { at: Date.now(), hasUpdate: null });
     } finally {
@@ -905,7 +912,8 @@ export class DockerConnector implements Connector {
     if (kind === CONTAINER_KIND) {
       const containers = await api.listContainers(true);
       const repoDigests = new Map<string, string>();
-      const updates = await this.updatesByContainerId(api, containers, repoDigests).catch(() => new Map<string, boolean | null>());
+      const localBuilds = new Set<string>();
+      const updates = await this.updatesByContainerId(api, containers, repoDigests, localBuilds).catch(() => new Map<string, boolean | null>());
       return containers
         .map((c) => {
           const r = this.containerToResource(c);
@@ -919,6 +927,8 @@ export class DockerConnector implements Connector {
           // Fix cards (topology/image-fix.ts) tell "runs the newest image" apart from "couldn't check".
           const known = c.Id ? updates.get(c.Id) : undefined;
           if (typeof known === 'boolean') r.details = { ...r.details, update_available: known };
+          // Built on the host under a published image's name: the registry tag isn't its source.
+          if (c.Id && localBuilds.has(c.Id)) r.details = { ...r.details, image_source: 'built_locally' };
           return r;
         })
         .sort((a, b) => a.name.localeCompare(b.name));
@@ -1187,6 +1197,7 @@ export class DockerConnector implements Connector {
           const value = !cached ? 'checking…'
             : cached.hasUpdate === true ? 'Newer image available'
             : cached.hasUpdate === false ? 'Up to date'
+            : cached.localBuild ? 'Built on this host — no registry update (rebuild to update)'
             : 'Unknown';
           general.push({ label: 'Image update', value, variant: cached?.hasUpdate === true ? 'warn' : 'default' });
         }
@@ -1544,7 +1555,12 @@ export class DockerConnector implements Connector {
    * cached registry-digest comparison as the overview count. Non-blocking: unknown entries kick off
    * a background refresh. Used to surface "update available" on stacks and their member containers.
    */
-  private async updatesByContainerId(api: DockerApi, containers: DockerContainer[], repoDigests?: Map<string, string>): Promise<Map<string, boolean | null>> {
+  private async updatesByContainerId(
+    api: DockerApi,
+    containers: DockerContainer[],
+    repoDigests?: Map<string, string>,
+    localBuilds?: Set<string>,
+  ): Promise<Map<string, boolean | null>> {
     const out = new Map<string, boolean | null>();
     let images: Awaited<ReturnType<DockerApi['listImages']>>;
     try {
@@ -1561,11 +1577,14 @@ export class DockerConnector implements Connector {
     for (const c of containers) {
       if (c.State !== 'running' || !c.Image || !c.ImageID || !c.Id) continue;
       const local = digestByImageId.get(c.ImageID);
-      if (!local) { out.set(c.Id, null); continue; } // locally-built / no registry digest → unknown
+      // No registry digest at all → unknown. (With Docker's containerd image store even local builds
+      // get one, so "built here" is decided by the registry check in imageUpdateState instead.)
+      if (!local) { out.set(c.Id, null); continue; }
       const key = `${c.Image}@@${local}`;
       const cached = this.updateCache.get(key);
       if (!cached || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshUpdate(key, c.Image, local);
       out.set(c.Id, cached?.hasUpdate ?? null);
+      if (cached?.localBuild) localBuilds?.add(c.Id);
     }
     return out;
   }

@@ -59,16 +59,61 @@ export async function remoteDigest(ref: string): Promise<string | null> {
   const p = parseImageRef(ref);
   if (!p) return null;
   try {
-    let res = await manifestReq(p, undefined);
-    if (res.status === 401 && res.authenticate) {
-      const token = await fetchToken(res.authenticate);
-      if (token) res = await manifestReq(p, token);
-    }
+    const res = await authedManifestReq(p, encodeURIComponent(p.tag));
     if (res.status >= 200 && res.status < 300 && res.digest) return res.digest;
     return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the image tag's registry holds a manifest with this exact digest. True = it was
+ * published there (pulled), false = the registry has never heard of it (built on the host and
+ * only *named* like the published image), null = couldn't tell (auth, offline, rate limit).
+ */
+export async function registryHasDigest(ref: string, digest: string): Promise<boolean | null> {
+  const p = parseImageRef(ref);
+  if (!p || !/^sha256:[a-f0-9]{64}$/.test(digest)) return null;
+  try {
+    const res = await authedManifestReq(p, digest);
+    if (res.status >= 200 && res.status < 300) return true;
+    if (res.status === 404) return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How a running image compares with its tag in the registry:
+ * - `update`  — the tag now points at a different, published image (a pull would change it)
+ * - `current` — the running image is what the tag points at
+ * - `local`   — the running image was never published under that name (compose `build:` /
+ *               `docker build -t` on the host), so the registry tag says nothing about it
+ * - `unknown` — couldn't reach / authenticate to the registry
+ */
+export type ImageUpdateState = 'update' | 'current' | 'local' | 'unknown';
+
+export async function imageUpdateState(ref: string, localDigest: string): Promise<ImageUpdateState> {
+  const remote = await remoteDigest(ref);
+  if (!remote) return 'unknown';
+  if (remote === localDigest) return 'current';
+  // Digests differ. Only call it an update when the running image really came from this registry;
+  // a locally built image tagged like the upstream one (e.g. ghcr.io/maziggy/bambuddy:latest built
+  // from git by App Replicator) never matches, and "pulling the update" would swap the build out.
+  const published = await registryHasDigest(ref, localDigest);
+  if (published === false) return 'local';
+  return published === true ? 'update' : 'unknown';
+}
+
+async function authedManifestReq(p: ParsedRef, reference: string): Promise<ManifestRes> {
+  let res = await manifestReq(p, reference, undefined);
+  if (res.status === 401 && res.authenticate) {
+    const token = await fetchToken(res.authenticate);
+    if (token) res = await manifestReq(p, reference, token);
+  }
+  return res;
 }
 
 /**
@@ -131,12 +176,12 @@ interface ManifestRes {
   authenticate?: string;
 }
 
-function manifestReq(p: ParsedRef, token?: string): Promise<ManifestRes> {
+function manifestReq(p: ParsedRef, reference: string, token?: string): Promise<ManifestRes> {
   const headers: Record<string, string> = { Accept: MANIFEST_ACCEPT };
   if (token) headers.Authorization = `Bearer ${token}`;
   return new Promise((resolve, reject) => {
     const req = https.request(
-      { method: 'GET', hostname: p.host, path: `/v2/${p.repo}/manifests/${encodeURIComponent(p.tag)}`, headers, timeout: 15000 },
+      { method: 'GET', hostname: p.host, path: `/v2/${p.repo}/manifests/${reference}`, headers, timeout: 15000 },
       (r) => {
         // Drain the body; we only need the digest header.
         r.on('data', () => {});

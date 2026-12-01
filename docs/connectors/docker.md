@@ -317,6 +317,14 @@ more than `/info` + `/system/df` deliver.
   available" marker on each outdated member, and the container detail's "Image update" line turns amber.
   The `warn` `ConnectorDetailItem` variant and the amber `updates` tag-chip are generic (reusable by any
   connector). Pairs with **recreate** to pull the newer image.
+  - **Locally built images are not "updates"** (`imageUpdateState` in `docker-registry.ts`). With Docker's
+    containerd image store every image has a repo digest, even ones compose built from a `build:` section.
+    When such a build is tagged like a published image (App Replicator's bambuddy builds
+    `ghcr.io/maziggy/bambuddy:latest` from git), its digest never matches the registry tag. So when the
+    digests differ, Cerebro also asks the registry whether it has the *running* digest: if not (404), the
+    image was built on the host — no chip, no count, `details.image_source = 'built_locally'`, and the
+    container detail says "Built on this host — no registry update (rebuild to update)". Only a digest
+    the registry knows counts as a pullable update. Pulling the tag would have replaced the local build.
 
 ## Git-source stacks (Phase 6)
 
