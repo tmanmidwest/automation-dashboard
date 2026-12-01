@@ -1,6 +1,7 @@
 import type { QuiesceMode, StackHook } from '@cerebro/shared';
 import type { DockerApi } from '../connectors/docker/docker-api';
 import { runSsh, type SshConfig } from '../connectors/docker/docker-ssh';
+import { lifelineKind } from '../connectors/docker/cerebro-lifeline';
 import type { StackInspection } from './stack-inspect';
 
 /**
@@ -30,11 +31,36 @@ export async function quiesceStack(
   inspection: StackInspection,
   mode: QuiesceMode,
   say: (line: string) => void,
+  /** The Docker connector's endpoint — used to spot the socket proxy Cerebro talks through. */
+  endpoint = '',
 ): Promise<Resume> {
   if (mode === 'hot') return async () => { /* nothing to undo */ };
 
+  // Never stop what Cerebro itself depends on to finish this backup (see
+  // cerebro-lifeline.ts). Stopping Cerebro's own stack would kill the process
+  // running the backup (and its database), so that stack is captured hot.
+  // Stopping the socket proxy cuts Cerebro off from the host: it could never
+  // start the stack again, and every later backup on the host would fail.
+  const kinds = new Map(inspection.containers.map((c) => [c.id, lifelineKind(c, endpoint)]));
+  const selfContainer = inspection.containers.find((c) => kinds.get(c.id) === 'cerebro');
+  if (selfContainer) {
+    say(
+      `WARNING: this stack runs Cerebro itself (${selfContainer.name}), so it is captured without ` +
+      `${mode === 'pause' ? 'pausing' : 'stopping'} it — that would stop the backup partway through. ` +
+      'For a consistent copy of its database, add a pre-hook such as pg_dump.',
+    );
+    return async () => { /* nothing to undo */ };
+  }
+  const kept = inspection.containers.filter((c) => kinds.get(c.id) === 'socket-proxy' && RUNNING.has(c.state ?? ''));
+  if (kept.length) {
+    say(
+      `Leaving ${kept.map((c) => c.name).join(', ')} running: it is the Docker socket proxy Cerebro uses to ` +
+      'reach this host, and stopping it would cut Cerebro off before it could start the stack again.',
+    );
+  }
+
   const targets = inspection.containers
-    .filter((c) => RUNNING.has(c.state ?? ''))
+    .filter((c) => RUNNING.has(c.state ?? '') && !kinds.get(c.id))
     .sort((a, b) => (b.created ?? 0) - (a.created ?? 0)); // dependents first
 
   if (!targets.length) {

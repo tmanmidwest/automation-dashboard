@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- **Stack backups no longer stop the socket proxy Cerebro talks through, or Cerebro itself.** A
+  `stop`/`pause` backup of a stack holding the host's Docker socket proxy (e.g. `dockerproxy` in a
+  `cerebro_client` stack) stopped it, which cut Cerebro off: the stack was left stopped and every
+  later stack on that host failed with "connection refused". The proxy now stays running while the
+  rest of its stack is quiesced, and a stack that runs Cerebro itself is captured without stopping
+  (with a warning to add a dump hook). Docker Fleet's matching update guard now also recognises
+  proxies named `dockerproxy` and ones spotted by their socket mount + published port.
 - **Act Now Update: "Back up first" now always backs up.** A stack with no backup set up was
   skipped ("No backup is set up for this stack") and the update went ahead with no backup. It now
   gets a one-off backup first (a manual-only Stack Backups entry on the only target, or the one

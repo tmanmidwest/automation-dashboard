@@ -18,7 +18,7 @@ import type {
   RawConsoleUpstream,
   TestConnectionResult,
 } from '@cerebro/shared';
-import { hostname } from 'os';
+import { lifelineKind } from './cerebro-lifeline';
 import {
   DockerApi,
   DockerApiError,
@@ -392,14 +392,21 @@ export class DockerConnector implements Connector {
   private async recreateBlockedReason(api: DockerApi, ctx: ConnectorContext, id: string): Promise<string | null> {
     const info = await api.inspectContainerFull(id);
     const name = (info.Name ?? '').replace(/^\//, '');
-    const image = String(info.Config?.Image ?? '');
-    const endpoint = String(ctx.config.endpoint ?? '');
-    const viaTcp = /^(tcp|https?):\/\//i.test(endpoint);
-    if (viaTcp && /socket-?proxy/i.test(`${image} ${name}`)) {
+    const raw = info as unknown as {
+      Mounts?: { Source?: string; Destination?: string }[];
+      NetworkSettings?: { Ports?: Record<string, { HostPort?: string }[] | null> };
+    };
+    const kind = lifelineKind({
+      id: info.Id ?? id,
+      name,
+      image: String(info.Config?.Image ?? ''),
+      mounts: (raw.Mounts ?? []).map((m) => ({ source: m.Source, destination: m.Destination })),
+      ports: Object.values(raw.NetworkSettings?.Ports ?? {}).flatMap((b) => (b ?? []).map((x) => ({ hostPort: x.HostPort }))),
+    }, String(ctx.config.endpoint ?? ''));
+    if (kind === 'socket-proxy') {
       return `"${name}" looks like the Docker socket proxy Cerebro uses to reach this host. Updating it from Cerebro would cut Cerebro off halfway through, so update it on the host instead: docker compose pull && docker compose up -d in its folder.`;
     }
-    const self = hostname();
-    if (self && (info.Id ?? '').startsWith(self)) {
+    if (kind === 'cerebro') {
       return `"${name}" is Cerebro itself. Update it on the host (docker compose pull && docker compose up -d) — it can't replace its own container while running in it.`;
     }
     return null;
