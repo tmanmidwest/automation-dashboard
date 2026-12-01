@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Server, Boxes, Network, Cpu, Users as UsersIcon, Activity, Clock, DollarSign, TrendingUp, CalendarDays, Archive, HardDrive, ShieldCheck, ShieldAlert, HeartPulse, Gauge, Radio, RefreshCw, AlertTriangle, GripVertical, Eye, EyeOff, Settings2, RotateCcw, Siren, BellOff, X, ChevronRight } from 'lucide-react';
 import type { VersionInfo, DashboardOverview, OverviewSource, MonitorSummary, MonitorStatus, TimelineEvent, TimelineKind, TimelineSeverity, TimelinePage } from '@cerebro/shared';
 import { api } from '@/lib/api';
+import { ATTN_PREF_KEY, EMPTY_ATTN, ackKey, isSilenced, normalizeAttn, pruneAttn, silenceCriticals, type AttnState } from '@/lib/attention-acks';
 import { useAuth } from '@/auth/AuthContext';
 import { Button } from '@/components/ui/button';
 import { ACT_NOW_PERMS, ActNowTile } from '@/components/ActNowTile';
@@ -472,11 +473,24 @@ export function Dashboard() {
     });
   }, []);
 
-  // P3: acknowledged attention items (session-scoped — hide the current noise; a new
-  // occurrence re-surfaces) and the Red Alert klaxon's silence toggle.
-  const [acked, setAcked] = useState<Set<string>>(new Set());
-  const ackItem = useCallback((key: string) => setAcked((prev) => new Set(prev).add(key)), []);
-  const [alarmSilenced, setAlarmSilenced] = useState(false);
+  // Dismissed attention items and the Red Alert silence, persisted per user so they survive
+  // reloads (see lib/attention-acks for when an item/alarm comes back).
+  const [attn, setAttn] = useState<AttnState>(EMPTY_ATTN);
+  const attnLoaded = useRef(false);
+  useEffect(() => {
+    attnLoaded.current = false;
+    api.get<{ value: unknown }>(`/api/account/preferences/${ATTN_PREF_KEY}`)
+      .then((r) => { attnLoaded.current = true; setAttn(normalizeAttn(r.value)); })
+      .catch(() => { attnLoaded.current = true; setAttn({ ...EMPTY_ATTN }); });
+  }, [user?.id]);
+  const updateAttn = useCallback((fn: (prev: AttnState) => AttnState) => {
+    setAttn((prev) => {
+      const next = fn(prev);
+      if (next !== prev && attnLoaded.current) api.put(`/api/account/preferences/${ATTN_PREF_KEY}`, { value: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+  const ackItem = useCallback((key: string) => updateAttn((prev) => ackKey(prev, key, Date.now())), [updateAttn]);
 
   // P3: per-feed refresh cadence, persisted server-side alongside the layout.
   const [cadence, setCadence] = useState<Cadence>(DEFAULT_CADENCE);
@@ -641,7 +655,7 @@ export function Dashboard() {
     .filter((e) => (e.severity === 'critical' || e.severity === 'warning') && nowMs - new Date(e.ts).getTime() < 30 * 60_000)
     .filter((e) => { if (seenAttnTitles.has(e.title)) return false; seenAttnTitles.add(e.title); return true; })
     .slice(0, 6);
-  // Unified attention list so each item can be acknowledged (session-scoped) and counted once.
+  // Unified attention list so each item can be acknowledged (saved per user) and counted once.
   const attnItemsAll: AttnItem[] = [
     ...offline.map((s): AttnItem => ({ key: `conn:${s.name}`, color: 'hsl(var(--destructive))', label: `Connector offline · ${s.name}`, detail: s.message ?? 'unreachable', to: s.id ? `/connectors/${s.id}` : '/connectors', dest: 'Connector', critical: true })),
     ...monDown.map((m): AttnItem => ({ key: `mon:${m.id}`, color: 'hsl(var(--destructive))', label: `Monitor down · ${m.name}`, detail: m.lastLatencyMs != null ? `${m.lastLatencyMs} ms` : 'no response', to: `/monitors/${m.id}`, dest: 'Monitor', critical: true })),
@@ -650,13 +664,27 @@ export function Dashboard() {
       return { key: `ev:${e.id}`, color: TL_SEVERITY[e.severity].dot, label: e.title, detail: e.actor?.email ?? TL_KIND_LABEL[e.kind], to: t.to, dest: t.label.split(' · ')[0], critical: e.severity === 'critical' };
     }),
   ];
-  const attnItems = attnItemsAll.filter((i) => !acked.has(i.key));
+  const attnItems = attnItemsAll.filter((i) => !(i.key in attn.acks));
   const attnCount = attnItems.length;
-  const hasCritical = attnItems.some((i) => i.critical);
-  // Red Alert: a page-level klaxon when anything critical is unacknowledged. Auto-clears (and
-  // re-arms) as criticals come and go; the operator can silence the current alarm.
-  useEffect(() => { if (!hasCritical) setAlarmSilenced(false); }, [hasCritical]);
-  const redAlert = hasCritical && !alarmSilenced;
+  const criticalKeys = attnItems.filter((i) => i.critical).map((i) => i.key);
+  const hasCritical = criticalKeys.length > 0;
+  // Red Alert: a page-level klaxon when anything critical is unacknowledged. Silence holds for
+  // the criticals showing at the time (up to a day); a new critical re-arms it.
+  const redAlert = hasCritical && !isSilenced(attn, criticalKeys, nowMs);
+  const silenceAlarm = () => updateAttn((prev) => silenceCriticals(prev, criticalKeys, Date.now()));
+  // Forget dismissals that no longer matter (recovered connector/monitor, old events, expired
+  // silence) — only once the saved state and the relevant feed have actually loaded.
+  const presentConn = offline.map((s) => `conn:${s.name}`).join('|');
+  const presentMon = monDown.map((m) => `mon:${m.id}`).join('|');
+  useEffect(() => {
+    if (!attnLoaded.current) return;
+    updateAttn((prev) => pruneAttn(
+      prev,
+      { conn: new Set(presentConn ? presentConn.split('|') : []), mon: new Set(presentMon ? presentMon.split('|') : []) },
+      { conn: overview !== null, mon: monitors !== null },
+      Date.now(),
+    ));
+  }, [presentConn, presentMon, overview !== null, monitors !== null, attn, updateAttn]);
 
   // Normalized rows for the two status panels; healthy entries collapse to glyphs.
   const monitorItems: StatusItem[] = (monitors ?? [])
@@ -930,7 +958,7 @@ export function Dashboard() {
   return (
     <div className="animate-fade-in space-y-4">
       {/* Red Alert (P3): a pulsing red vignette + klaxon bar whenever something critical is
-          unacknowledged. Silenceable; re-arms when a new critical appears. */}
+          unacknowledged. Silenceable (saved); re-arms on a new critical or after a day. */}
       {redAlert && (
         <div
           className="pointer-events-none fixed inset-0 z-40 animate-pulse"
@@ -945,7 +973,7 @@ export function Dashboard() {
           <span className="font-lcars text-xs tracking-[0.14em] text-destructive/80 tabular-nums">
             {attnItems.filter((i) => i.critical).length} critical
           </span>
-          <Button variant="outline" size="sm" className="ml-auto" onClick={() => setAlarmSilenced(true)}>
+          <Button variant="outline" size="sm" className="ml-auto" onClick={silenceAlarm} title="Silence these alerts — re-arms on a new critical, or after 24 hours">
             <BellOff className="h-4 w-4" />
             Silence
           </Button>
