@@ -8,6 +8,7 @@ import { renderComposeOverride } from './compose-override';
 import { RepoIntrospectService } from './repo-introspect.service';
 import { remapComposePorts, type PortRemap } from './compose-port-remap';
 import type { ReplicatorPort } from '@cerebro/shared';
+import { explainNameConflict } from './name-conflict-hint';
 
 /** The hardcoded ports this deployment moved, as compose rewrites. */
 function remapsOf(portList: ReplicatorPort[]): PortRemap[] {
@@ -81,7 +82,7 @@ export class DockerDeployTarget implements DeployTarget {
         target, spec.targetInstanceId, spec.project, compose, env,
         { pull: true, forceRecreate: spec.forceRebuild }, overrideCompose, onPhase,
       );
-      return { ok: res.ok, message: res.message, deployedCommit: null };
+      return { ok: res.ok, message: res.ok ? res.message : explainNameConflict(res.message), deployedCommit: null };
     }
     if (!spec.source.gitUrl) return { ok: false, message: 'This app has neither a Git repository nor a pasted compose file.' };
     const gitUrl = spec.source.gitUrl;
@@ -114,7 +115,7 @@ export class DockerDeployTarget implements DeployTarget {
       onPhase,
     );
     const commit = await this.latestCommit(spec.targetInstanceId, spec.project);
-    return { ok: result.ok, message: result.message, deployedCommit: commit, gitPath: result.gitPath };
+    return { ok: result.ok, message: result.ok ? result.message : explainNameConflict(result.message), deployedCommit: commit, gitPath: result.gitPath };
   }
 
   async destroy(ctx: DestroyContext): Promise<{ problems: string[] }> {
