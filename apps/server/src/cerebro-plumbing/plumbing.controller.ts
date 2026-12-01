@@ -38,6 +38,23 @@ export class PlumbingController {
     return this.plumbing.start(instanceId, { apply: true, acceptReview: body?.acceptReview === true, actor: user?.email });
   }
 
+  /**
+   * Proxy rescue: ask the health agent on the host's machine to bring the proxy
+   * back (restore the previous one, start it, or restart it) when Cerebro can't reach the host.
+   */
+  @Post('hosts/:instanceId/rescue')
+  @RequirePermissions('connectors:action')
+  rescue(@Param('instanceId') instanceId: string, @CurrentUser() user: SessionUser) {
+    return this.plumbing.rescue(instanceId, user?.email);
+  }
+
+  /** Pick the health agent that rescues this host (null = match automatically). */
+  @Put('hosts/:instanceId/rescue-agent')
+  @RequirePermissions('connectors:write')
+  setRescueAgent(@Param('instanceId') instanceId: string, @Body() body: { agentId?: string | null }) {
+    return this.plumbing.setRescueAgent(instanceId, body?.agentId ? String(body.agentId) : null);
+  }
+
   @Put('policy')
   @RequirePermissions('connectors:write')
   async setPolicy(@Body() body: { policy?: string }) {

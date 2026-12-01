@@ -448,6 +448,34 @@ export interface FabricDesktopStoppedFrame {
   ok: boolean;
 }
 
+/** broker → agent: bring back the socket proxy container (docs/cerebro-plumbing.md). Signed like updates-repair. */
+export interface FabricProxyRescueFrame {
+  t: 'proxy-rescue';
+  runId: string;
+  container: string;
+  /** Host port Cerebro reaches the proxy on; the agent checks it answers there afterwards. */
+  port: number;
+  issuedAt?: number;
+  sig?: string;
+}
+
+export interface FabricProxyRescueOutcome {
+  ok: boolean;
+  /** restored-previous | started | restarted | none */
+  action: string;
+  message: string;
+  /** The proxy answers on its port afterwards (checked from the agent's own machine). */
+  answers?: boolean;
+}
+
+/** agent → broker: outcome of `proxy-rescue`. */
+export interface FabricProxyRescueResultFrame {
+  t: 'proxy-rescue-result';
+  runId: string;
+  container: string;
+  result: FabricProxyRescueOutcome;
+}
+
 export type FabricAgentToBroker =
   | FabricHelloFrame
   | FabricHeartbeatFrame
@@ -463,7 +491,8 @@ export type FabricAgentToBroker =
   | FabricHealthFrame
   | FabricUpdatesFrame
   | FabricUpdatesLogFrame
-  | FabricUpdatesResultFrame;
+  | FabricUpdatesResultFrame
+  | FabricProxyRescueResultFrame;
 export type FabricBrokerToAgent =
   | FabricHelloAckFrame
   | FabricPingFrame
@@ -480,7 +509,8 @@ export type FabricBrokerToAgent =
   | FabricUpdatesCheckFrame
   | FabricUpdatesInstallFrame
   | FabricUpdatesRebootFrame
-  | FabricUpdatesRepairFrame;
+  | FabricUpdatesRepairFrame
+  | FabricProxyRescueFrame;
 export type FabricControlFrame = FabricAgentToBroker | FabricBrokerToAgent;
 
 /** Bytes of big-endian streamId prefixing every BINARY tunnel-data frame. */
@@ -489,7 +519,7 @@ export const FABRIC_STREAM_HEADER_BYTES = 4;
 /** Latest agent version the broker serves. **Keep in sync with `agentVersion`
  * in agent/main.go** — the broker sends this in hello-ack and an older agent
  * self-updates from `/api/fabric/agent/binary`. */
-export const FABRIC_AGENT_VERSION = '0.10.0';
+export const FABRIC_AGENT_VERSION = '0.11.0';
 
 /** Default cadence/liveness constants, shared so agent and broker agree. */
 export const FABRIC_HEARTBEAT_MS = 15_000;

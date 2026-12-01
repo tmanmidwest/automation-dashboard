@@ -68,6 +68,11 @@ CEREBRO_URL=http://localhost:3000 ENROLL=cbroenroll_… ./cerebro-agent
   restarts only run on a signed command from Cerebro, and `CEREBRO_OS_UPDATES=report`
   (check only) or `off` in `config.env` opts the machine out. See
   [`docs/os-updates.md`](../docs/os-updates.md).
+- `proxy-rescue-result` — the outcome of a signed `proxy-rescue` command: on a Docker
+  host, put back / start / restart the socket proxy Cerebro reaches the host through,
+  via the local Docker socket, when Cerebro itself can't reach it. Only touches a
+  socket-proxy container; `CEREBRO_PROXY_RESCUE=off` in `config.env` opts out. See
+  [`docs/cerebro-plumbing.md`](../docs/cerebro-plumbing.md).
 
 Authentication is a bearer credential over TLS (sha256-stored server-side, like a
 Cerebro API token). mTLS is the Phase-5 hardening target.

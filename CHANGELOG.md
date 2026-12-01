@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the backups, updates the *data check* status), each with a tooltip. Testing the connection
   never changed the data check, which made a FAILED data check look like Check was failing.
 ### Added
+- **Cerebro plumbing: proxy rescue through the health agent.** When Cerebro can't reach a Docker
+  host because neither its socket proxy nor the test proxy answers (after a failed guarded update,
+  at boot after an interrupted one, or by hand with **Rescue** on the host row), it asks the Cerebro
+  health agent on that machine to bring the proxy back through its local Docker socket: put back the
+  previous proxy an update left aside, start it, or restart it. Fixed, signed command; acts only on a
+  socket-proxy container; opt out per box with `CEREBRO_PROXY_RESCUE=off`. The agent is matched to
+  the host by IP or hostname, or picked by hand. Rescues show in the host's history and alert.
+  Needs **agent 0.11.0** (agents update themselves after the redeploy).
 - **Cerebro plumbing: guarded updates for the Docker socket proxies.** Docker Fleet has a new
   **Cerebro plumbing** panel listing the socket proxy Cerebro reaches each host through (and
   Cerebro's own stack), apart from ordinary containers. **Check** pulls the new proxy image, runs it

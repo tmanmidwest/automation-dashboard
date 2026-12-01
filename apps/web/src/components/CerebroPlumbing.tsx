@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Loader2, ShieldCheck, ShieldAlert, ShieldX, ArrowUpCircle, FlaskConical, History, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, ShieldCheck, ShieldAlert, ShieldX, ArrowUpCircle, FlaskConical, History, LifeBuoy, X } from 'lucide-react';
 import type { ConnectorJobStatus, PlumbingHost, PlumbingOverview, PlumbingRun, PlumbingVerdict } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { Card, CardContent } from '@/components/ui/card';
@@ -10,7 +10,9 @@ import { cn } from '@/lib/utils';
  * Docker Fleet → Cerebro plumbing: the socket proxy Cerebro reaches each host
  * through, kept apart from ordinary containers. "Check" runs the new image as a
  * test proxy and probes it without changing anything; "Update" does the canary
- * handoff with automatic rollback. See docs/cerebro-plumbing.md.
+ * handoff with automatic rollback. "Rescue" asks the health agent on a host's
+ * machine to bring the proxy back when Cerebro can't reach the host.
+ * See docs/cerebro-plumbing.md.
  */
 export function CerebroPlumbing({ canAct, canWrite, onChanged }: { canAct: boolean; canWrite: boolean; onChanged?: () => void }) {
   const [data, setData] = useState<PlumbingOverview | null>(null);
@@ -26,7 +28,7 @@ export function CerebroPlumbing({ canAct, canWrite, onChanged }: { canAct: boole
       setData(d);
       setErr(null);
       // Open by default when something needs attention.
-      if (d.hosts.some((h) => h.proxy?.updateAvailable || h.running || h.canaries.length)) setOpen(true);
+      if (d.hosts.some((h) => h.proxy?.updateAvailable || h.running || h.canaries.length || (!h.online && h.rescue?.proxyName))) setOpen(true);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : 'Could not load Cerebro plumbing.');
     }
@@ -72,6 +74,37 @@ export function CerebroPlumbing({ canAct, canWrite, onChanged }: { canAct: boole
       setNotes((n) => ({ ...n, [h.instanceId]: { ok: false, text: e instanceof ApiError ? e.message : 'Could not start.' } }));
     } finally {
       setBusy((b) => { const x = { ...b }; delete x[h.instanceId]; return x; });
+    }
+  }
+
+  async function rescue(h: PlumbingHost) {
+    const r = h.rescue;
+    if (!r?.agentId || !r.proxyName) return;
+    if (!confirm(
+      `Rescue ${r.proxyName} on ${h.hostName}?\n\nThe health agent ${r.agentName} on that machine will, through its own local Docker socket, ` +
+      'put back the previous proxy if an update left one aside, otherwise start the proxy if it is stopped, or restart it. It touches nothing else.',
+    )) return;
+    setBusy((b) => ({ ...b, [h.instanceId]: `Rescuing via ${r.agentName}…` }));
+    setNotes((n) => { const x = { ...n }; delete x[h.instanceId]; return x; });
+    try {
+      const { jobId } = await api.post<{ jobId: string }>(`/api/docker/plumbing/hosts/${h.instanceId}/rescue`, {});
+      const job = await waitForJob(h.instanceId, jobId);
+      await load();
+      setNotes((n) => ({ ...n, [h.instanceId]: { ok: job?.status === 'success', text: job?.message ?? 'Finished.' } }));
+      onChanged?.();
+    } catch (e) {
+      setNotes((n) => ({ ...n, [h.instanceId]: { ok: false, text: e instanceof ApiError ? e.message : 'Could not start the rescue.' } }));
+    } finally {
+      setBusy((b) => { const x = { ...b }; delete x[h.instanceId]; return x; });
+    }
+  }
+
+  async function setRescueAgent(h: PlumbingHost, agentId: string) {
+    try {
+      await api.put(`/api/docker/plumbing/hosts/${h.instanceId}/rescue-agent`, { agentId: agentId || null });
+      await load();
+    } catch (e) {
+      setNotes((n) => ({ ...n, [h.instanceId]: { ok: false, text: e instanceof ApiError ? e.message : 'Could not save the rescue agent.' } }));
     }
   }
 
@@ -145,7 +178,8 @@ export function CerebroPlumbing({ canAct, canWrite, onChanged }: { canAct: boole
                   </thead>
                   <tbody>
                     {data.hosts.map((h) => (
-                      <HostRow key={h.instanceId} h={h} canAct={canAct} busy={busy[h.instanceId]} note={notes[h.instanceId]}
+                      <HostRow key={h.instanceId} h={h} canAct={canAct} canWrite={canWrite} agents={data.agents ?? []}
+                        onRescue={rescue} onSetAgent={setRescueAgent} busy={busy[h.instanceId]} note={notes[h.instanceId]}
                         onRun={run} onHistory={showHistory} history={history?.instanceId === h.instanceId ? history.runs : null}
                         onCloseHistory={() => setHistory(null)} />
                     ))}
@@ -188,7 +222,9 @@ function VerdictChip({ v }: { v?: PlumbingVerdict | null }) {
 const when = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : '');
 
 function HostRow(p: {
-  h: PlumbingHost; canAct: boolean; busy?: string; note?: { ok: boolean; text: string };
+  h: PlumbingHost; canAct: boolean; canWrite: boolean; busy?: string; note?: { ok: boolean; text: string };
+  agents: { id: string; name: string; online: boolean }[];
+  onRescue: (h: PlumbingHost) => void; onSetAgent: (h: PlumbingHost, agentId: string) => void;
   onRun: (h: PlumbingHost, kind: 'check' | 'update') => void;
   onHistory: (instanceId: string) => void; history: PlumbingRun[] | null; onCloseHistory: () => void;
 }) {
@@ -196,18 +232,43 @@ function HostRow(p: {
   const check = h.lastCheck;
   const lastUpdate = h.lastUpdate;
   const running = p.busy || (h.running ? (h.running.kind === 'check' ? 'Checking…' : 'Updating…') : null);
+  const r = h.rescue;
+  const rescueWhyNot = !r?.proxyName ? 'Cerebro has not seen a proxy on this host yet, so it does not know what to bring back.'
+    : !r.agentId ? (r.ambiguous.length ? 'Several agents could be on this machine. Pick one under the host name.' : 'No health agent found on this machine. Install the Cerebro agent there, or pick one under the host name.')
+    : !r.agentOnline ? `The agent ${r.agentName} is offline.`
+    : !r.agentSupports ? `The agent ${r.agentName} runs ${r.agentVersion ?? 'an old version'}; rescue needs 0.11.0 or newer (agents update themselves after Cerebro is redeployed).`
+    : null;
+  const showRescue = !!r && !h.unsupported && (!h.online || (h.proxy && h.proxy.status !== 'running') || h.canaries.length > 0);
   return (
     <>
       <tr className="border-t border-border align-top">
         <td className="px-2 py-1.5">
           <div>{h.hostName}</div>
           {!h.online && <div className="text-xs text-destructive">{h.error ?? 'offline'}</div>}
+          {r && r.port != null && (
+            <div className="mt-0.5 flex items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground" title="The health agent that can bring this host's proxy back if Cerebro can't reach it">
+              <LifeBuoy className="h-3 w-3 shrink-0" />
+              {p.canWrite
+                ? (
+                  <select className="bg-transparent text-[11px] text-muted-foreground" value={r.match === 'chosen' ? r.agentId ?? '' : ''}
+                    onChange={(e) => p.onSetAgent(h, e.target.value)} aria-label={`Rescue agent for ${h.hostName}`}>
+                    <option value="">{r.agentId && r.match !== 'chosen' ? `${r.agentName} (matched by ${r.match})` : r.ambiguous.length ? 'several match: pick one' : 'no agent found: pick one'}</option>
+                    {p.agents.map((a) => <option key={a.id} value={a.id}>{a.name}{a.online ? '' : ' (offline)'}</option>)}
+                  </select>
+                )
+                : <span>{r.agentName ?? 'no rescue agent'}</span>}
+              {r.agentId && !r.agentOnline && <span className="ml-1 text-amber-400">offline</span>}
+              {r.agentId && r.agentOnline && !r.agentSupports && <span className="ml-1 text-amber-400">needs agent 0.11+</span>}
+            </div>
+          )}
         </td>
         <td className="px-2 py-1.5">
           {h.proxy
             ? <><div className="font-mono text-xs">{h.proxy.name}</div>
               <div className="text-[11px] text-muted-foreground">{h.proxy.stack ?? 'no stack'}{h.proxy.labelled ? ' · labelled' : ''}</div></>
-            : <span className="text-xs text-muted-foreground">{h.unsupported ?? '—'}</span>}
+            : !h.online && r?.proxyName
+              ? <><div className="font-mono text-xs text-muted-foreground">{r.proxyName}</div><div className="text-[11px] text-muted-foreground">last seen; not reachable now</div></>
+              : <span className="text-xs text-muted-foreground">{h.unsupported ?? '—'}</span>}
           {h.canaries.length > 0 && <div className="text-[11px] text-amber-400">Test proxy still running: {h.canaries.join(', ')}</div>}
         </td>
         <td className="px-2 py-1.5">
@@ -228,6 +289,7 @@ function HostRow(p: {
               {check.reasons?.length ? <div className="mt-0.5 text-[11px] text-muted-foreground">{check.reasons.join(' ')}</div> : null}</>
             : <span className="text-muted-foreground">Not checked yet</span>}
           {lastUpdate && <div className="mt-0.5 text-[11px] text-muted-foreground">Last update: {lastUpdate.status} {when(lastUpdate.finishedAt ?? lastUpdate.startedAt)}</div>}
+          {h.lastRescue && <div className={cn('mt-0.5 text-[11px]', h.lastRescue.status === 'rescued' ? 'text-muted-foreground' : 'text-amber-400')}>Last rescue: {h.lastRescue.status} {when(h.lastRescue.finishedAt ?? h.lastRescue.startedAt)}</div>}
         </td>
         <td className="px-2 py-1.5 whitespace-nowrap text-right">
           {running
@@ -242,6 +304,13 @@ function HostRow(p: {
                 </Button>
               </>
             )}
+          {!running && showRescue && p.canAct && (
+            <Button variant="outline" size="sm" disabled={!!rescueWhyNot}
+              title={rescueWhyNot ?? `Ask the health agent ${r!.agentName} to bring ${r!.proxyName} back: put the previous proxy back, start it, or restart it`}
+              onClick={() => p.onRescue(h)}>
+              <LifeBuoy className="h-4 w-4 text-amber-400" /> Rescue
+            </Button>
+          )}
           <Button variant="ghost" size="sm" title="History" onClick={() => p.onHistory(h.instanceId)}><History className="h-4 w-4" /></Button>
         </td>
       </tr>
@@ -254,7 +323,7 @@ function HostRow(p: {
             <div className="rounded-md border border-border p-2 text-xs">
               <div className="mb-1 flex items-center"><span className="font-medium">History</span>
                 <button className="ml-auto" onClick={p.onCloseHistory}><X className="h-3.5 w-3.5" /></button></div>
-              {p.history.length === 0 && <div className="text-muted-foreground">No checks or updates yet.</div>}
+              {p.history.length === 0 && <div className="text-muted-foreground">No checks, updates or rescues yet.</div>}
               {p.history.map((r) => (
                 <details key={r.id} className="border-t border-border py-1">
                   <summary className="cursor-pointer">

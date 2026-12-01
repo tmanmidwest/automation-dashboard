@@ -37,7 +37,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const agentVersion = "0.10.0"
+const agentVersion = "0.11.0"
 
 // Connection-loop sentinels. errAgentGone means the broker positively reported
 // this agent was removed (HTTP 410) — we self-uninstall. errAuthRejected means
@@ -70,6 +70,8 @@ type config struct {
 	Mode string
 	// OSUpdates is CEREBRO_OS_UPDATES: on (default), report (check only) or off.
 	OSUpdates string
+	// ProxyRescue is CEREBRO_PROXY_RESCUE: on (default) or off. See proxyrescue.go.
+	ProxyRescue string
 }
 
 func (c config) isWaypoint() bool { return c.Mode == "waypoint" }
@@ -695,6 +697,8 @@ type ctrlFrame struct {
 	Reboot   string `json:"reboot"`
 	IssuedAt int64  `json:"issuedAt"`
 	Sig      string `json:"sig"`
+	// Proxy rescue: the socket proxy container to bring back (Port above is the port Cerebro reaches it on).
+	Container string `json:"container"`
 	// Remote Desktop (P1 + P3)
 	ID       string `json:"id"`
 	Username string `json:"username"`
@@ -839,6 +843,8 @@ func (s *session) onControl(msg []byte) {
 			return
 		}
 		go updates.restart(c.RunID)
+	case "proxy-rescue":
+		go handleProxyRescue(s.cfg, s.cred, c, updates.emit)
 	case "ping":
 		// no action
 	}
@@ -1054,11 +1060,12 @@ func loadConfig() config {
 		stateDir = configDir
 	}
 	return config{
-		URL:       strings.TrimRight(get("CEREBRO_URL"), "/"),
-		Enroll:    get("ENROLL"),
-		StateDir:  stateDir,
-		Mode:      mode,
-		OSUpdates: get("CEREBRO_OS_UPDATES"),
+		URL:         strings.TrimRight(get("CEREBRO_URL"), "/"),
+		Enroll:      get("ENROLL"),
+		StateDir:    stateDir,
+		Mode:        mode,
+		OSUpdates:   get("CEREBRO_OS_UPDATES"),
+		ProxyRescue: get("CEREBRO_PROXY_RESCUE"),
 	}
 }
 
