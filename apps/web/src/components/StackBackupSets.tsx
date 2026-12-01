@@ -56,11 +56,17 @@ function StatusChip({ status }: { status: CoverageStatus }) {
  * Every compose stack on every Docker host and how well it is backed up — the
  * question a list of configured backups cannot answer: what has NO backup?
  */
-export function CoverageCard({ canWrite, sets, refreshKey, onBackUp, onChanged }: {
+export function CoverageCard({ canWrite, sets, refreshKey, runningPolicyIds, onRunNow, onAttention, onBackUp, onChanged }: {
   canWrite: boolean;
   sets: StackBackupSet[];
   /** Bump to reload after something elsewhere on the page changed. */
   refreshKey: number;
+  /** Backups running right now, so their rows can say so. */
+  runningPolicyIds?: Set<string>;
+  /** Run an already-configured stack's backup now. */
+  onRunNow?: (policyId: string) => void;
+  /** How many stacks need attention, after each scan. */
+  onAttention?: (n: number) => void;
   onBackUp: (connectorInstanceId: string, stackName: string) => void;
   onChanged: () => void;
 }) {
@@ -88,6 +94,7 @@ export function CoverageCard({ canWrite, sets, refreshKey, onBackUp, onChanged }
   }
 
   const attentionCount = report ? ATTENTION.reduce((n, s) => n + report.totals[s], 0) : 0;
+  useEffect(() => { if (report) onAttention?.(attentionCount); }, [report, attentionCount, onAttention]);
 
   return (
     <Card className="mb-6">
@@ -188,10 +195,22 @@ export function CoverageCard({ canWrite, sets, refreshKey, onBackUp, onChanged }
                               )}
                             </div>
                           </div>
+                          {canWrite && onRunNow && r.policyId && !['ignored', 'unprotected', 'missing'].includes(r.status) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={runningPolicyIds?.has(r.policyId)}
+                              onClick={() => onRunNow(r.policyId!)}
+                            >
+                              {runningPolicyIds?.has(r.policyId)
+                                ? <><Loader2 className="h-4 w-4 animate-spin" /> Backing up…</>
+                                : <><HardDriveDownload className="h-4 w-4" /> Back up now</>}
+                            </Button>
+                          )}
                           {canWrite && r.status === 'unprotected' && (
                             <div className="flex items-center gap-2">
                               <Button size="sm" variant="outline" onClick={() => onBackUp(r.connectorInstanceId, r.stackName)}>
-                                <HardDriveDownload className="h-4 w-4" /> Back up
+                                <Plus className="h-4 w-4" /> Set up backup
                               </Button>
                               {setsForHost.length > 0 && (
                                 <select
