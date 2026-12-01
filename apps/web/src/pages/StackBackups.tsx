@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Archive, CalendarClock, CheckCircle2, Database, Download, Folder, FolderOpen, HardDriveDownload,
-  HardDriveUpload, KeyRound, Layers, Loader2, Lock, Plus, RefreshCw, ScrollText, Search, Server, ShieldCheck, Trash2,
+  HardDriveUpload, KeyRound, Layers, Loader2, Lock, Plus, RefreshCw, ScrollText, Search, Server, ShieldCheck, Trash2, Unlock,
   TriangleAlert,
 } from 'lucide-react';
 import type {
@@ -150,6 +150,8 @@ export function StackBackups() {
   const [restores, setRestores] = useState<StackRestoreRun[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** Result of the last Unlock per repository, shown under its row. */
+  const [unlockNote, setUnlockNote] = useState<Record<string, string>>({});
 
   const [targetDialog, setTargetDialog] = useState<StackBackupTarget | 'new' | null>(null);
   const [policyDialog, setPolicyDialog] = useState<StackBackupPolicy | 'new' | null>(null);
@@ -577,6 +579,19 @@ export function StackBackups() {
                       <Button
                         size="sm"
                         variant="outline"
+                        title="Remove locks left by a restic run that is no longer running. A running backup's lock is never touched. Cerebro also does this on its own when a lock gets in the way."
+                        disabled={busy === `unlock:${t.id}`}
+                        onClick={() => act(`unlock:${t.id}`, async () => {
+                          const r = await api.post<{ removed: boolean; message: string }>(`/api/stack-backup/targets/${t.id}/unlock`);
+                          setUnlockNote((n) => ({ ...n, [t.id]: r.message }));
+                        })}
+                      >
+                        {busy === `unlock:${t.id}` ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Unlock className="h-4 w-4 mr-2" />}
+                        Unlock
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
                         disabled={busy === `init:${t.id}`}
                         onClick={() => act(`init:${t.id}`, () => api.post(`/api/stack-backup/targets/${t.id}/check?init=1`))}
                       >
@@ -592,6 +607,9 @@ export function StackBackups() {
                         <Trash2 className="h-4 w-4" />
                       </Button>
                     </div>
+                  )}
+                  {unlockNote[t.id] && (
+                    <div className="basis-full text-xs text-muted-foreground pl-8">{unlockNote[t.id]}</div>
                   )}
                 </div>
               ))}

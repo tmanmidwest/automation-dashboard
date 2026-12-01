@@ -683,6 +683,42 @@ Now such a run's status is **`partial`** (shown as **Incomplete**, amber):
 Not built (possible follow-ups): a per-policy "treat unreadable files as a failure" toggle, and
 reducing false positives at the source (auto-excluding sockets, retrying locked files).
 
+## Repository locks (2026-12)
+
+restic locks a repository while it works: backups and restores take a shared lock, while `forget`,
+`prune` and `check` need it to themselves. A restic that dies without cleaning up leaves its lock
+behind, and from then on every retention pass and integrity check fails with "repository is
+locked" until someone runs `restic unlock`. That happened live on 2026-12-01: a snapshot listing
+hit its 2-minute timeout, was killed, and blocked the nightly retention of a whole repository.
+
+How Cerebro handles it now:
+
+- **Read-only commands take no lock.** `snapshots`, `ls`, `dump` and `cat config` run with
+  `--no-lock`, so browsing, listing or planning a restore can never block a backup or strand a lock.
+- **A timed-out restic is cancelled, not killed.** It gets SIGINT, its output pipes stay open, and
+  it has 60 s to remove its own lock before SIGKILL. (Node's `execFile` timeout closes the pipes
+  first, so restic died of SIGPIPE mid-cleanup. That was the root cause, so restic is run with
+  `spawn` instead.)
+- **Stale locks are cleared on their own.** Nightly retention runs `restic unlock` before it starts.
+  Retention, integrity checks, backups and restores clear stale locks and try once more when a
+  lock stops them. Clearing uses the full credential from the server, because a host's
+  append-only key can't delete lock files.
+- **A live run's lock is never touched.** Plain `restic unlock` only removes locks restic considers
+  stale: not refreshed for 30 minutes (a running restic refreshes every 5), or held by a process
+  that no longer exists on this same machine. `--remove-all` is never used. A lock that is still
+  there after clearing belongs to a run that is really working (or one that stopped less than 30
+  minutes ago), so:
+  - retention is retried hourly, up to 3 times, before it raises `retention.failure`;
+  - an integrity check reports *Skipped, retried later*, not *FAILED*;
+  - a backup or restore fails with that reason, as before.
+- **Unlock button** (Stack Backups → Repositories, and the MCP tool `unlock_stack_backup_target`).
+  This is the manual escape hatch, and it is just as safe: stale locks only, and it waits its turn
+  in the repository's queue.
+- **The restic cache persists** (`RESTIC_CACHE_DIR=/data/restic-cache`, compose volume
+  `cerebro_restic_cache`). Without it, the first listing after a redeploy re-downloads every index
+  file, which is what made that listing slow enough to time out. Snapshot listings also now get 10
+  minutes instead of 2.
+
 ## Data model
 
 Phase 1 (migration `0031_stack_backup`):
@@ -734,7 +770,7 @@ for S3), with `…:provider-host` for the append-only key handed to hosts.
 - **Tool catalog** (`tools/tool-catalog.service.ts`) — `get_stack_backup_coverage`,
   `list_stack_backup_sets`, `list_stack_backups`,
   `list_stack_backup_runs`, `list_stack_snapshots`, `list_stack_backup_targets`, `get_stack_secrets`
-  (read); `backup_stack_now` and `verify_stack_backup` (confirm-gated actions, passphrases redacted
+  (read); `backup_stack_now`, `verify_stack_backup` and `unlock_stack_backup_target` (confirm-gated actions, passphrases redacted
   from the audit trail); `plan_stack_restore` (a dry run, so it is a read). Executing a restore is
   deliberately **not** a tool — it overwrites data and belongs behind the wizard's review step
 - **Vault UI** — `/settings/secrets` shows "used by N stacks" per key from the binding map, and
@@ -779,10 +815,8 @@ the vault came back first. `embed` mode is the escape hatch for when that orderi
   driver options — hence capturing `Driver` + `Options` in the manifest.
 - **Helper image availability** — `restic/restic` must be pullable on each host. The tag is
   configurable per target so it can point at a local registry, and it should be pinned in production.
-- **Repo locking** — concurrent backups to one repository are serialized per target. A killed run can
-  leave a stale lock, which surfaces as a `retention.failure` alert telling the operator to run
-  `restic unlock`; automatic unlocking is deliberately not done, since a "stale" lock may be a live
-  run on another machine.
+- **Repo locking** — concurrent backups to one repository are serialized per target, and stale
+  locks are cleared automatically (see [Repository locks](#repository-locks-2026-12)).
 - **Single-process scheduling.** The minute tick assumes one Cerebro instance. Running replicas would
   need the lock moved into Postgres or Redis (both already in the stack).
 - **`stop` mode restarts containers, it does not re-run compose.** Ordering is inferred from

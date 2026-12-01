@@ -20,7 +20,7 @@ import { SecretCaptureService, detectFileSecrets, redactCompose } from './secret
 import { bindSlug, inspectStack, manifestOf, type StackInspection } from './stack-inspect';
 import { synthesizeCompose } from './compose-synth';
 import { appendHostFiles, removeHostDir, runHelper, writeHostDir, type HelperMount } from './helper-runner';
-import { friendlyRestic, parseBackupSummary, parseUnreadable, resticEnv, runResticLocalTolerant, type UnreadablePath } from './restic-cli';
+import { friendlyRestic, parseBackupSummary, parseUnreadable, resticEnv, retryIfStaleLocked, runResticLocalTolerant, type UnreadablePath } from './restic-cli';
 import { quiesceStack, runHooks, type Resume } from './quiesce';
 import { cleanOverrides, inheritedColumns, setSealKey, transferFor } from './set-inherit';
 import {
@@ -698,10 +698,14 @@ export class StackBackupService {
           say(`Pulled ${relay.sources.length} source(s); running restic on Cerebro…`);
 
           const auth = await this.targets.authFor(policy.targetId);
-          res = await runResticLocalTolerant(
-            auth,
-            ['backup', root, '--json', '--host', sanitizeHost(host.name), ...tags],
-            BACKUP_TIMEOUT_MS,
+          res = await retryIfStaleLocked(
+            async () => auth,
+            () => runResticLocalTolerant(
+              auth,
+              ['backup', root, '--json', '--host', sanitizeHost(host.name), ...tags],
+              BACKUP_TIMEOUT_MS,
+            ),
+            say,
           );
         } finally {
           this.relayBusy = false;
@@ -745,14 +749,18 @@ export class StackBackupService {
 
         say(`Running ${target.helperImage} on the host…`);
         try {
-          res = await runHelper({
-            ssh: ssh!,
-            image: target.helperImage,
-            env: resticEnv(auth),
-            mounts,
-            args: ['backup', '/data', '--json', '--host', sanitizeHost(host.name), ...tags],
-            timeoutMs: BACKUP_TIMEOUT_MS,
-          });
+          res = await retryIfStaleLocked(
+            () => this.targets.authFor(policy.targetId),
+            () => runHelper({
+              ssh: ssh!,
+              image: target.helperImage,
+              env: resticEnv(auth),
+              mounts,
+              args: ['backup', '/data', '--json', '--host', sanitizeHost(host.name), ...tags],
+              timeoutMs: BACKUP_TIMEOUT_MS,
+            }),
+            say,
+          );
         } finally {
           // A stack left paused or stopped by a failed backup is a far worse
           // outcome than the failed backup itself.

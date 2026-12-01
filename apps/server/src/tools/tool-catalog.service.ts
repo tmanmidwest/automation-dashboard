@@ -26,6 +26,7 @@ import { IngressService } from '../app-replicator/ingress.service';
 import { RemovedDeploymentsService } from '../app-replicator/removed-deployments.service';
 import { StackBackupService } from '../stack-backup/stack-backup.service';
 import { StackBackupSetService } from '../stack-backup/stack-backup-set.service';
+import { StackBackupScheduler } from '../stack-backup/stack-backup-scheduler.service';
 import { StackRestoreService } from '../stack-backup/stack-restore.service';
 import { OsUpdatesService } from '../os-updates/os-updates.service';
 import { ActNowService } from '../act-now/act-now.service';
@@ -84,6 +85,7 @@ export class ToolCatalogService {
     private readonly stackBackups: StackBackupService,
     private readonly stackRestores: StackRestoreService,
     private readonly stackBackupSets: StackBackupSetService,
+    private readonly stackBackupScheduler: StackBackupScheduler,
     private readonly osUpdates: OsUpdatesService,
     private readonly actNow: ActNowService,
     private readonly topology: TopologyService,
@@ -645,6 +647,15 @@ export class ToolCatalogService {
     }
 
     if (has('backup:write')) {
+      action({
+        name: 'unlock_stack_backup_target',
+        description:
+          'Clear stale restic locks on a stack backup repository — locks left by a restic run that is no longer alive (not refreshed for 30 minutes). A live run\'s lock is never removed. Retention, integrity checks, backups and restores already clear stale locks on their own when blocked; use this when a repository still reports "locked".',
+        permission: 'backup:write',
+        inputSchema: { targetId: z.string().describe('Backup repository (target) id, from list_stack_backup_targets') },
+        run: ({ targetId }) => this.stackBackupScheduler.unlockTarget(targetId as string),
+      });
+
       action({
         name: 'backup_stack_now',
         description:

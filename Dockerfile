@@ -124,7 +124,11 @@ RUN mkdir -p /data/signal
 ARG TRIVY_VERSION=0.76.1
 ARG TRIVY_CHECKSUMS_SHA256=885debc41b570179e81af560e5f393a66be29b9ff8c52915674f3eb2304c535d
 ENV TRIVY_CACHE_DIR=/data/trivy
-RUN set -u; mkdir -p /data/trivy; cd /tmp \
+# restic's local index/metadata cache. Without it every listing after a redeploy
+# re-downloads every index file from B2, which can take minutes on a big
+# repository. Mount a volume here (compose: cerebro_restic_cache) to keep it.
+ENV RESTIC_CACHE_DIR=/data/restic-cache
+RUN set -u; mkdir -p /data/trivy /data/restic-cache; cd /tmp \
  && case "$(dpkg --print-architecture)" in amd64) TA=Linux-64bit;; arm64) TA=Linux-ARM64;; *) TA=;; esac \
  && TAR="trivy_${TRIVY_VERSION}_${TA}.tar.gz" SUMS="trivy_${TRIVY_VERSION}_checksums.txt" \
  && BASE="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}" \

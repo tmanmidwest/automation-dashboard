@@ -9,7 +9,7 @@ import { BackupTargetService, integrityDueAt } from './backup-target.service';
 import { StackBackupService } from './stack-backup.service';
 import { StackRestoreService } from './stack-restore.service';
 import { StackBackupScheduler } from './stack-backup-scheduler.service';
-import { runResticLocalTolerant } from './restic-cli';
+import { clearStaleLocks, isLockedOutput, runResticLocalTolerant } from './restic-cli';
 import { describeSchedule, isDue, nextRunAt, type BackupSchedule } from '../common/backup-schedule';
 import { SNAPSHOT_STATUSES } from './run-status';
 
@@ -304,6 +304,7 @@ export class StackBackupAssuranceService {
       const pct = Math.min(100, Math.max(1, before.integrityReadPercent || 5));
       let status = 'error' as 'ok' | 'error';
       let message = '';
+      let lockedByOther = false as boolean;
       const ran = await this.scheduler.exclusive(targetId, async () => {
         await this.prisma.stackBackupTarget.update({
           where: { id: targetId },
@@ -312,7 +313,20 @@ export class StackBackupAssuranceService {
         const started = Date.now();
         try {
           const auth = await this.targets.authFor(targetId);
-          const r = await runResticLocalTolerant(auth, ['check', `--read-data-subset=${pct}%`], CHECK_TIMEOUT_MS);
+          const check = () => runResticLocalTolerant(auth, ['check', `--read-data-subset=${pct}%`], CHECK_TIMEOUT_MS);
+          // A lock is not damage. Clear stale locks first (a killed restic's
+          // leftovers; a live run's lock is never touched), and if the repository
+          // is still locked after one retry, report it as busy, not as a problem.
+          await clearStaleLocks(auth).catch(() => false);
+          let r = await check();
+          if (r.code !== 0 && isLockedOutput(`${r.stderr}\n${r.stdout}`)) {
+            await clearStaleLocks(auth).catch(() => false);
+            r = await check();
+            if (r.code !== 0 && isLockedOutput(`${r.stderr}\n${r.stdout}`)) {
+              lockedByOther = true;
+              return;
+            }
+          }
           const mins = Math.round((Date.now() - started) / 60_000);
           const took = mins < 1 ? 'under a minute' : `${mins} min`;
           if (r.code === 0) {
@@ -326,14 +340,16 @@ export class StackBackupAssuranceService {
         }
       });
 
-      if (!ran) {
+      if (!ran || lockedByOther) {
         // A backup or prune holds the repository. Leave the due date alone so the
         // next nightly sweep (or another click) tries again.
         await this.prisma.stackBackupTarget.update({
           where: { id: targetId },
           data: {
             integrityStatus: before.integrityStatus === 'running' ? 'never' : before.integrityStatus,
-            integrityMessage: 'Skipped — a backup was using the repository. It will be retried.',
+            integrityMessage: lockedByOther
+              ? 'Skipped — another restic run is still using the repository. It will be retried.'
+              : 'Skipped — a backup was using the repository. It will be retried.',
           },
         }).catch(() => undefined);
         return;

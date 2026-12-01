@@ -67,6 +67,9 @@ services:
       # Trivy's vulnerability database (~1 GB), kept so the nightly image scan doesn't
       # re-download it after every redeploy. Optional.
       - cerebro_trivy:/data/trivy
+      # restic's index cache for stack backups / Backblaze, kept so snapshot listings
+      # and retention stay fast right after a redeploy. Optional; safe to delete.
+      - cerebro_restic_cache:/data/restic-cache
       # Fabric RDP session recordings — shared with the guacd sidecar (guacd writes,
       # the app serves them back for playback). See docs/fabric-remote-access.md.
       - cerebro_fabric_recordings:/recordings
@@ -138,4 +141,5 @@ volumes:
   cerebro_redis:
   cerebro_signal:
   cerebro_fabric_recordings:
+  cerebro_restic_cache:
   cerebro_trivy:
