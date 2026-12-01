@@ -31,7 +31,8 @@ import {
 } from './docker-api';
 import { DockerStackService, projectName, type StackDeployTarget } from './docker-stack.service';
 import { effectiveSshHost, runSsh, type SshConfig } from './docker-ssh';
-import { imageUpdateState, parseImageRef, releaseNotesUrl, remoteImageMeta, type ImageUpdateState, type RemoteImageMeta } from './docker-registry';
+import { imageUpdateState, listTags, parseImageRef, releaseNotesUrl, remoteImageMeta, type ImageUpdateState, type RemoteImageMeta } from './docker-registry';
+import { parseTag, pickCandidates } from '../../topology/fix-candidates';
 
 const HOST_KIND = 'docker_host';
 const STACK_KIND = 'stack';
@@ -380,6 +381,12 @@ const UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
 /** Per-container image-update result, before it's flattened into resource details. */
 interface ContainerUpdateInfo {
   state: ImageUpdateState | 'checking';
+  imageId?: string;
+  /** Pinned version tag with a newer release in the same line (patch/minor), and the next major. */
+  newer?: { tag: string; kind: 'patch' | 'minor' };
+  nextMajor?: string;
+  /** Built on the host: the image it was built FROM, and whether that has moved since. */
+  base?: BaseInfo;
   checkedAt?: string;
   reason?: string;
   ref: string;
@@ -389,6 +396,19 @@ interface ContainerUpdateInfo {
   localSource?: string;
   remote?: RemoteImageMeta;
 }
+
+/** The registry image a local build was built FROM (found by layer prefix), and whether it moved. */
+interface BaseInfo {
+  ref: string;
+  moved: boolean;
+  /** 'registry' = the base tag points at a newer published image; 'pulled' = a newer copy is already on the host. */
+  how?: 'registry' | 'pulled';
+  /** When the base the build used was created (ISO). */
+  usedCreated?: string;
+}
+
+/** Compose stamps this on images it builds — the marker for "built on this host". */
+const COMPOSE_BUILD_LABEL = 'com.docker.compose.project';
 
 const shortDigest = (d: string | undefined): string | undefined => (d ? d.replace(/^sha256:/, '').slice(0, 12) : undefined);
 
@@ -406,6 +426,17 @@ function updateDetails(i: ContainerUpdateInfo): Record<string, string> {
   if (cur) d.update_current_digest = cur;
   if (i.localCreated) d.update_current_created = i.localCreated;
   if (i.localVersion) d.update_current_version = i.localVersion;
+  if (i.newer) {
+    d.update_newer_tag = i.newer.tag;
+    d.update_newer_kind = i.newer.kind;
+  }
+  if (i.nextMajor) d.update_next_major = i.nextMajor;
+  if (i.base) {
+    d.update_base_ref = i.base.ref;
+    d.update_base_moved = i.base.moved ? 'yes' : 'no';
+    if (i.base.how) d.update_base_how = i.base.how;
+    if (i.base.usedCreated) d.update_base_created = i.base.usedCreated;
+  }
   if (i.remote) {
     const nxt = shortDigest(i.remote.digest);
     if (nxt) d.update_available_digest = nxt;
@@ -506,7 +537,9 @@ export class DockerConnector implements Connector {
   }
 
   /** Drop cached update results for these images and re-check them now (the "Check now" button). */
-  private async recheckUpdates(api: DockerApi): Promise<{ checked: number; updates: number; local: number; unknown: number }> {
+  private async recheckUpdates(api: DockerApi, instanceId?: string): Promise<{ checked: number; updates: number; local: number; unknown: number }> {
+    if (instanceId) this.baseCache.delete(instanceId);
+    this.tagCache.clear();
     const [containers, images] = await Promise.all([api.listContainers(true), api.listImages()]);
     const digestByImageId = new Map<string, string | null>();
     for (const im of images) digestByImageId.set(im.Id, DockerConnector.localDigest(im.RepoDigests));
@@ -521,7 +554,12 @@ export class DockerConnector implements Connector {
       const imageId = c.ImageID;
       jobs.set(key, this.refreshUpdate(key, c.Image, local, () => DockerConnector.platformOf(api, imageId)));
     }
+    // Local builds: re-read which base each was built from and whether it moved.
+    const builtIds = new Set(images.filter((im) => im.Labels?.[COMPOSE_BUILD_LABEL]).map((im) => im.Id));
+    const builtRunning = [...new Set(containers.filter((c) => c.State === 'running' && c.ImageID && builtIds.has(c.ImageID)).map((c) => c.ImageID!))];
+    if (instanceId && builtRunning.length) jobs.set('bases', this.refreshBases(instanceId, api, builtRunning));
     await Promise.all(jobs.values());
+    jobs.delete('bases');
     const results = [...jobs.keys()].map((k) => this.updateCache.get(k));
     return {
       checked: results.length,
@@ -529,6 +567,116 @@ export class DockerConnector implements Connector {
       local: results.filter((r) => r?.state === 'local').length,
       unknown: results.filter((r) => !r || r.state === 'unknown').length,
     };
+  }
+
+  /** Per-host base-image analysis of local builds (imageId → base), refreshed in the background. */
+  private readonly baseCache = new Map<string, { at: number; byImage: Map<string, BaseInfo | null> }>();
+  private readonly baseInFlight = new Set<string>();
+  /** Registry tag lists by repo, for "newer version exists" on pinned tags. */
+  private readonly tagCache = new Map<string, { at: number; tags: string[] | null }>();
+  private readonly tagInFlight = new Set<string>();
+
+  /** Fill `base` on local builds from the cache, kicking a background refresh when stale. */
+  private attachBases(instanceId: string, api: DockerApi, infos: Map<string, ContainerUpdateInfo>): void {
+    const targets = [...new Set([...infos.values()].filter((i) => i.state === 'local' && i.imageId).map((i) => i.imageId!))];
+    if (!instanceId || !targets.length) return;
+    const cached = this.baseCache.get(instanceId);
+    const missing = targets.some((t) => !cached?.byImage.has(t));
+    if (!cached || missing || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshBases(instanceId, api, targets);
+    if (!cached) return;
+    for (const i of infos.values()) {
+      const b = i.imageId ? cached.byImage.get(i.imageId) : undefined;
+      if (b && i.state === 'local') i.base = b;
+    }
+  }
+
+  /**
+   * Which registry image each local build was built FROM: the local image whose layers are the
+   * longest prefix of the build's layers (compose/`docker build` pulls the base, so it's on the
+   * host). Then whether that base moved: its tag now points at a newer published image, or a
+   * newer copy of it was pulled since (the one the build used is left untagged).
+   */
+  private async refreshBases(instanceId: string, api: DockerApi, targets: string[]): Promise<void> {
+    if (this.baseInFlight.has(instanceId)) return;
+    this.baseInFlight.add(instanceId);
+    try {
+      const images = await api.listImages();
+      type Row = { id: string; layers: string[]; tags: string[]; repoDigests: string[]; created?: string; built: boolean };
+      const rows: Row[] = [];
+      for (const im of images) {
+        try {
+          const i = await api.inspectImage(im.Id);
+          rows.push({
+            id: im.Id,
+            layers: i.RootFS?.Layers ?? [],
+            tags: (im.RepoTags ?? []).filter((t) => t && t !== '<none>:<none>'),
+            repoDigests: (im.RepoDigests ?? []).filter((d) => d.includes('@')),
+            created: im.Created ? new Date(im.Created * 1000).toISOString() : undefined,
+            built: !!im.Labels?.[COMPOSE_BUILD_LABEL],
+          });
+        } catch { /* image vanished mid-scan */ }
+      }
+      const byImage = new Map<string, BaseInfo | null>(); // null = analysed, no registry base found
+      for (const t of targets) {
+        const target = rows.find((r) => r.id === t);
+        byImage.set(t, null);
+        if (!target?.layers.length) continue;
+        let best: Row | undefined;
+        for (const r of rows) {
+          if (r.id === t || r.built || !r.layers.length || r.layers.length >= target.layers.length) continue;
+          if (!r.tags.length && !r.repoDigests.length) continue; // build cache / intermediate image
+          if (!r.layers.every((l, idx) => target.layers[idx] === l)) continue;
+          if (!best || r.layers.length > best.layers.length) best = r;
+        }
+        if (!best) continue;
+        if (best.tags.length) {
+          const ref = best.tags[0];
+          const digest = DockerConnector.localDigest(best.repoDigests);
+          const state = digest ? await imageUpdateState(ref, digest).catch(() => 'unknown' as const) : 'unknown';
+          byImage.set(t, { ref, moved: state === 'update', ...(state === 'update' ? { how: 'registry' as const } : {}), usedCreated: best.created });
+        } else {
+          // Untagged: a newer pull took its tag. Only claim "moved" when exactly one tagged copy of
+          // that repo is on the host (so it's the same tag re-pulled, not a different version).
+          const repo = best.repoDigests[0].split('@')[0];
+          const tagged = rows.filter((r) => !r.built && r.tags.some((tg) => tg.startsWith(`${repo}:`)));
+          if (tagged.length === 1) byImage.set(t, { ref: tagged[0].tags.find((tg) => tg.startsWith(`${repo}:`))!, moved: true, how: 'pulled', usedCreated: best.created });
+          else byImage.set(t, { ref: repo, moved: false, usedCreated: best.created });
+        }
+      }
+      this.baseCache.set(instanceId, { at: Date.now(), byImage });
+    } catch {
+      /* best-effort; keep the last result */
+    } finally {
+      this.baseInFlight.delete(instanceId);
+    }
+  }
+
+  /** Pinned version tags ("2.33.6", "1.4"): the newest patch/minor in the same line, and the next major. */
+  private attachNewerTags(infos: Map<string, ContainerUpdateInfo>): void {
+    for (const i of infos.values()) {
+      if (i.state === 'local' || i.state === 'checking') continue;
+      const p = parseImageRef(i.ref);
+      if (!p || !parseTag(p.tag)) continue;
+      const repoKey = `${p.host}/${p.repo}`;
+      const cached = this.tagCache.get(repoKey);
+      if (!cached || Date.now() - cached.at > UPDATE_TTL_MS) void this.refreshTags(repoKey, i.ref);
+      if (!cached?.tags) continue;
+      const picks = pickCandidates(p.tag, cached.tags, false);
+      const newer = picks.find((c) => c.kind === 'patch') ?? picks.find((c) => c.kind === 'minor');
+      if (newer) i.newer = { tag: newer.tag, kind: newer.kind as 'patch' | 'minor' };
+      const major = picks.find((c) => c.kind === 'major');
+      if (major) i.nextMajor = major.tag;
+    }
+  }
+
+  private async refreshTags(repoKey: string, ref: string): Promise<void> {
+    if (this.tagInFlight.has(repoKey)) return;
+    this.tagInFlight.add(repoKey);
+    try {
+      this.tagCache.set(repoKey, { at: Date.now(), tags: await listTags(ref).catch(() => null) });
+    } finally {
+      this.tagInFlight.delete(repoKey);
+    }
   }
 
   /** OS/arch of a local image, to read the matching platform from a multi-arch registry index. */
@@ -967,7 +1115,7 @@ export class DockerConnector implements Connector {
       }
 
       if (operationId === 'check-image-updates') {
-        const r = await this.recheckUpdates(api);
+        const r = await this.recheckUpdates(api, ctx.instanceId);
         const parts = [`${r.updates} with a newer image`];
         if (r.local) parts.push(`${r.local} built on the host`);
         if (r.unknown) parts.push(`${r.unknown} couldn't be checked`);
@@ -1018,6 +1166,8 @@ export class DockerConnector implements Connector {
       const repoDigests = new Map<string, string>();
       const infos = new Map<string, ContainerUpdateInfo>();
       const updates = await this.updatesByContainerId(api, containers, repoDigests, infos).catch(() => new Map<string, boolean | null>());
+      this.attachBases(ctx.instanceId ?? '', api, infos);
+      this.attachNewerTags(infos);
       return containers
         .map((c) => {
           const r = this.containerToResource(c);
@@ -1689,7 +1839,8 @@ export class DockerConnector implements Connector {
       // get one, so "built here" is decided by the registry check in imageUpdateState instead.)
       if (!local) {
         out.set(c.Id, null);
-        infos?.set(c.Id, { state: 'unknown', reason: 'no registry digest', ref: c.Image });
+        const built = !!imageById.get(c.ImageID)?.Labels?.[COMPOSE_BUILD_LABEL];
+        infos?.set(c.Id, built ? { state: 'local', ref: c.Image, imageId: c.ImageID } : { state: 'unknown', reason: 'no registry digest', ref: c.Image, imageId: c.ImageID });
         continue;
       }
       const key = `${c.Image}@@${local}`;
@@ -1700,8 +1851,12 @@ export class DockerConnector implements Connector {
       if (infos) {
         const im = imageById.get(c.ImageID);
         const labels = im?.Labels ?? {};
+        let state: ContainerUpdateInfo['state'] = cached ? (cached.state ?? (cached.hasUpdate === true ? 'update' : cached.hasUpdate === false ? 'current' : cached.localBuild ? 'local' : 'unknown')) : 'checking';
+        // A compose build under a name no registry resolves ("poker-night-app") is "built here", not "can't check".
+        if (state === 'unknown' && labels[COMPOSE_BUILD_LABEL]) state = 'local';
         infos.set(c.Id, {
-          state: cached ? (cached.state ?? (cached.hasUpdate === true ? 'update' : cached.hasUpdate === false ? 'current' : cached.localBuild ? 'local' : 'unknown')) : 'checking',
+          state,
+          imageId: c.ImageID,
           checkedAt: cached ? new Date(cached.at).toISOString() : undefined,
           ref: c.Image,
           localDigest: local,

@@ -254,6 +254,7 @@ export class DockerApi {
   inspectImage(id: string): Promise<{
     RepoDigests?: string[]; Id?: string; Os?: string; Architecture?: string; Variant?: string;
     Config?: { Labels?: Record<string, string> | null };
+    RootFS?: { Type?: string; Layers?: string[] };
   }> {
     return this.get<{ RepoDigests?: string[]; Id?: string; Config?: { Labels?: Record<string, string> | null } }>(`/images/${encodeURIComponent(id)}/json`);
   }

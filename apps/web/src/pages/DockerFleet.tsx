@@ -276,14 +276,17 @@ export function DockerFleet() {
   };
   // App Replicator builds whose git repo moved: rebuild from the new commit (not a registry pull).
   const canReplicate = can('replicator:write');
-  const redeployFromGit = (s: FleetStack) => {
+  const redeployFromGit = (s: FleetStack, rebuild = false) => {
     const r = s.replicator;
     if (!r) return;
-    if (!confirm(`Redeploy "${r.name}" from git${r.availableCommit ? ` (${r.deployedCommit ?? '?'} → ${r.availableCommit})` : ''}?\nPulls the repo, rebuilds the image and recreates the stack.`)) return;
+    const what = rebuild
+      ? `Rebuild "${r.name}"?\nPulls the repo and the newer base image, rebuilds without cache and recreates the stack.`
+      : `Redeploy "${r.name}" from git${r.availableCommit ? ` (${r.deployedCommit ?? '?'} → ${r.availableCommit})` : ''}?\nPulls the repo, rebuilds the image and recreates the stack.`;
+    if (!confirm(what)) return;
     return withBusy(
       [`${s.instanceId}::${s.id}`],
-      () => api.post(`/api/replicator/deployments/${r.deploymentId}/redeploy`, {}),
-      `Redeploying "${r.name}" from git — follow it on App Replicator.`,
+      () => api.post(`/api/replicator/deployments/${r.deploymentId}/redeploy`, rebuild ? { forceRebuild: true } : {}),
+      `${rebuild ? 'Rebuilding' : 'Redeploying'} "${r.name}" from git — follow it on App Replicator.`,
     );
   };
   // Stack-level lifecycle (start/stop/restart the whole stack) — works on ANY stack, managed or not.
@@ -479,7 +482,7 @@ function StacksView(p: {
   openConsole: (m: FleetMember, mode: 'shell' | 'logs') => void;
   memberKey: (m: FleetMember) => string;
   refreshHost: (instanceId: string) => void; hostBusy: Set<string>;
-  canReplicate: boolean; redeployFromGit: (s: FleetStack) => void;
+  canReplicate: boolean; redeployFromGit: (s: FleetStack, rebuild?: boolean) => void;
 }) {
   const toggle = (set: Set<string>, setter: (s: Set<string>) => void, id: string) => {
     const n = new Set(set); n.has(id) ? n.delete(id) : n.add(id); setter(n);
@@ -541,6 +544,12 @@ function StacksView(p: {
                               <span className={cn('text-[11px] rounded-full px-2 py-0.5 capitalize shrink-0', statusBadgeColor(s.status))}>{s.status}</span>
                               <span className="text-xs text-muted-foreground shrink-0">{s.running}/{s.containers}</span>
                               {s.updates > 0 && <span title="Containers whose tag has a newer published image — open the stack to see what changed" className="text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0">{s.updates} to pull</span>}
+                              {(() => {
+                                const based = s.members.filter((m) => m.update?.kind === 'base');
+                                if (!based.length) return null;
+                                const refs = [...new Set(based.map((m) => m.update?.base?.ref).filter(Boolean))].join(', ');
+                                return <span title={`Built on this host from ${refs}, which has a newer image. Rebuild to pick up its fixes — pulling wouldn't.`} className="text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0">base updated</span>;
+                              })()}
                               {s.replicator?.sourceUpdate && <span title={`App Replicator: the git repo moved${s.replicator.availableCommit ? ` (${s.replicator.deployedCommit ?? '?'} → ${s.replicator.availableCommit})` : ''}. Redeploy from git to rebuild.`} className="text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0">source changed</span>}
                             </button>
                             {p.canAct && (
@@ -548,11 +557,18 @@ function StacksView(p: {
                                 {s.replicator?.sourceUpdate && p.canReplicate && (
                                   <IconBtn title={`Redeploy from git${s.replicator.availableCommit ? ` (${s.replicator.deployedCommit ?? '?'} → ${s.replicator.availableCommit})` : ''}`} onClick={() => p.redeployFromGit(s)}><GitBranch className="h-4 w-4 text-sky-400" /></IconBtn>
                                 )}
+                                {s.members.some((m) => m.update?.kind === 'base') && (
+                                  s.replicator && p.canReplicate
+                                    ? <IconBtn title="Rebuild from git with the newer base image (build --no-cache --pull)" onClick={() => p.redeployFromGit(s, true)}><Hammer className="h-4 w-4 text-sky-400" /></IconBtn>
+                                    : s.managed
+                                      ? null /* the stack's own Force rebuild button lights up below */
+                                      : <span title="Cerebro doesn't hold this stack's compose. Rebuild on the host: docker compose build --pull && docker compose up -d" className="h-7 w-7 inline-flex items-center justify-center text-sky-400/60"><Hammer className="h-4 w-4" /></span>
+                                )}
                                 {/* Compose management — only for Cerebro-managed stacks (we hold their compose). */}
                                 {s.managed && <>
-                                  <IconBtn title="Edit & redeploy" onClick={() => p.openOp('edit-stack', s.instanceId, s.id)}><Pencil className="h-4 w-4" /></IconBtn>
+                                  <IconBtn title={editTitle(s)} onClick={() => p.openOp('edit-stack', s.instanceId, s.id)}><Pencil className="h-4 w-4" /></IconBtn>
                                   <IconBtn title="Redeploy (pull / recreate options)" onClick={() => p.openOp('redeploy-stack', s.instanceId, s.id)}><Rocket className="h-4 w-4" /></IconBtn>
-                                  <IconBtn title="Force rebuild (pull + build --no-cache + recreate)" onClick={() => p.stackForceRebuild(s)}><Hammer className="h-4 w-4" /></IconBtn>
+                                  <IconBtn title={s.members.some((m) => m.update?.kind === 'base') && !s.replicator ? 'Rebuild with the newer base image (build --no-cache --pull + recreate)' : 'Force rebuild (pull + build --no-cache + recreate)'} onClick={() => p.stackForceRebuild(s)}><Hammer className={cn('h-4 w-4', s.members.some((m) => m.update?.kind === 'base') && !s.replicator && 'text-sky-400')} /></IconBtn>
                                   <IconBtn title="Roll back to previous" onClick={() => p.openOp('rollback-stack', s.instanceId, s.id)}><History className="h-4 w-4" /></IconBtn>
                                   <IconBtn title="Check drift" onClick={() => p.openOp('stack-check-drift', s.instanceId, s.id)}><GitCompare className="h-4 w-4" /></IconBtn>
                                 </>}
@@ -715,7 +731,7 @@ function statusDot(status: string): string {
 /** Pull before recreating — except images built on the host, where the tag is upstream's image. */
 function shouldPull(m: FleetMember): boolean {
   const k = m.update?.kind;
-  return k !== 'local' && k !== 'source';
+  return k !== 'local' && k !== 'source' && k !== 'base';
 }
 
 function recreateTitle(m: FleetMember): string {
@@ -763,16 +779,18 @@ function describeUpdate(u?: FleetImageUpdate): string | null {
   switch (u.kind) {
     case 'pull': {
       const from = imageLabel(u.current, u.available); const to = imageLabel(u.available, u.current);
-      return `New image published${u.registry ? ` on ${u.registry}` : ''}${from || to ? `: ${from ?? 'running'} → ${to ?? 'newer'}` : ''}.${tail}`;
+      return `New image published${u.registry ? ` on ${u.registry}` : ''}${from || to ? `: ${from ?? 'running'} → ${to ?? 'newer'}` : ''}.${newerNote(u)}${tail}`;
     }
     case 'source':
       return `Built from git by App Replicator and the repo moved${u.commits?.to ? ` (${u.commits.from ?? '?'} → ${u.commits.to})` : ''}. Redeploy from git to rebuild — pulling would replace the build with upstream's image.${tail}`;
+    case 'base':
+      return `Built on this host from ${u.base?.ref ?? 'a base image'}, which ${u.base?.how === 'pulled' ? 'has a newer copy on this host' : 'has a newer published image'}. Rebuild to pick up its fixes — pulling wouldn't.${tail}`;
     case 'local':
-      return `Built on this host (compose build). The registry tag of the same name is a different image, so there's nothing to pull — rebuild to update.${tail}`;
+      return `Built on this host${u.base ? ` from ${u.base.ref} (still current)` : ''}. Nothing to pull — rebuild to update.${tail}`;
     case 'current':
-      return `Up to date with ${u.registry ?? 'its registry'}.${tail}`;
+      return `Up to date with ${u.registry ?? 'its registry'}.${newerNote(u)}${tail}`;
     case 'unknown':
-      return `Couldn't check the registry${u.reason ? ` (${u.reason})` : ' (private, offline or rate-limited)'}.${tail}`;
+      return `Couldn't check the registry${u.reason ? ` (${u.reason})` : ' (private, offline or rate-limited)'}.${newerNote(u)}${tail}`;
     default:
       return 'Not checked yet.';
   }
@@ -783,23 +801,40 @@ function UpdateChip({ u, className }: { u: FleetImageUpdate; className?: string 
   const title = describeUpdate(u) ?? undefined;
   if (u.kind === 'pull') return <span title={title} className={cn('text-[11px] rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-400 px-1.5 py-0.5 shrink-0', className)}>new image</span>;
   if (u.kind === 'source') return <span title={title} className={cn('text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0', className)}>source changed</span>;
+  if (u.kind === 'base') return <span title={title} className={cn('text-[11px] rounded-md border border-sky-500/50 bg-sky-500/15 text-sky-400 px-1.5 py-0.5 shrink-0', className)}>base updated</span>;
   if (u.kind === 'local') return <span title={title} className={cn('text-[11px] text-muted-foreground/70 shrink-0', className)}>built here</span>;
+  if (u.newer && (u.kind === 'current' || u.kind === 'unknown' || u.kind === 'checking')) {
+    return <span title={title} className={cn('text-[11px] rounded-md border border-border bg-muted/40 text-muted-foreground px-1.5 py-0.5 shrink-0', className)}>newer version</span>;
+  }
   return null;
 }
 
 /** What the update actually is — only for states with something to do. */
 function UpdateLine({ u, className }: { u: FleetImageUpdate; className?: string }) {
-  if (u.kind !== 'pull' && u.kind !== 'source') return null;
+  const newerOnly = !!u.newer && (u.kind === 'current' || u.kind === 'unknown' || u.kind === 'checking');
+  if (u.kind !== 'pull' && u.kind !== 'source' && u.kind !== 'base' && !newerOnly) return null;
   const checked = ago(u.checkedAt);
+  const when = shortDate(u.base?.usedCreated);
   return (
     <div className={cn('flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground font-sans', className)}>
-      {u.kind === 'pull' ? <>
+      {u.kind === 'pull' && <>
         <span><span className="font-mono">{imageLabel(u.current, u.available) ?? 'running'}</span> → <span className="font-mono text-amber-400">{imageLabel(u.available, u.current) ?? 'newer image'}</span></span>
         {u.registry && <span>· {u.registry}</span>}
-      </> : <>
+      </>}
+      {u.kind === 'source' && <>
         <span>git <span className="font-mono">{u.commits?.from ?? '?'}</span> → <span className="font-mono text-sky-400">{u.commits?.to ?? 'newer'}</span></span>
         <span>· redeploy from git to rebuild</span>
       </>}
+      {u.kind === 'base' && <>
+        <span>built from <span className="font-mono">{u.base?.ref}</span>{when ? ` (${when})` : ''} → <span className="text-sky-400">{u.base?.how === 'pulled' ? 'newer copy on host' : 'newer image published'}</span></span>
+        <span>· rebuild to pick it up</span>
+      </>}
+      {u.newer && (
+        <span title="Pinned tag — never changed automatically. Edit the compose to move to it.">
+          {u.kind === 'pull' ? '· ' : ''}newer version <span className="font-mono text-foreground/80">{u.newer.tag}</span> ({u.newer.kind}){u.nextMajor ? <> · next major <span className="font-mono">{u.nextMajor}</span></> : null}
+          {newerOnly ? ' · change the tag to move' : ''}
+        </span>
+      )}
       {u.notesUrl && (
         <a href={u.notesUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 hover:text-foreground underline-offset-2 hover:underline">
           · release notes <ExternalLink className="h-3 w-3" />
@@ -808,4 +843,15 @@ function UpdateLine({ u, className }: { u: FleetImageUpdate; className?: string 
       {checked && <span className="opacity-70">· checked {checked}</span>}
     </div>
   );
+}
+
+function newerNote(u: FleetImageUpdate): string {
+  if (!u.newer) return '';
+  return ` A newer ${u.newer.kind} release is out: ${u.newer.tag}${u.nextMajor ? ` (next major: ${u.nextMajor})` : ''} — change the tag to move to it.`;
+}
+
+/** Edit button title — mentions newer pinned versions so the edit is the obvious next step. */
+function editTitle(s: FleetStack): string {
+  const newer = s.members.filter((m) => m.update?.newer).map((m) => `${m.service || m.name} → ${m.update!.newer!.tag}`);
+  return newer.length ? `Edit & redeploy — newer version${newer.length === 1 ? '' : 's'}: ${newer.join(', ')}` : 'Edit & redeploy';
 }

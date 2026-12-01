@@ -332,12 +332,26 @@ more than `/info` + `/system/df` deliver.
   |---|---|---|---|
   | `pull` | The tag points to a different **published** image | amber **new image** + `current → available` (version only when the two differ, otherwise short digest + build date), registry, release-notes link (OCI `source` label), "checked X ago" | **Pull & recreate** |
   | `source` | Built by App Replicator from git, and the repo moved (`ReplicatorDeployment.updateAvailable`) | blue **source changed** + `git abc1234 → def5678` | **Redeploy from git** (stack row) |
+  | `base` | Built on the host, and the image it was built FROM has moved | blue **base updated** + `built from node:22-alpine (Oct 17) → newer image published` | **Rebuild** (Replicator: redeploy with `forceRebuild`; managed stack: Force rebuild; otherwise a hint to run `docker compose build --pull`) |
   | `local` | Built on the host, nothing to pull | quiet grey "built here" | Recreate **without pulling** |
   | `current` / `unknown` / `checking` | Up to date, can't read the registry, or not checked yet | nothing (the reason is in the tooltip) | — |
   For a real update, `remoteImageMeta()` also reads the new image's config (index → platform manifest
   → config blob, matched to the running image's OS/arch), and the result is cached with the 6h check.
   Base images leak version labels (ollama says "24.04"), so a version that's the same on both sides is
-  ignored. The **Check for updates** button runs the `check-image-updates` operation on every online
+  ignored.
+  - **Finding a local build's base** (`refreshBases`): an image counts as built on the host when compose
+    stamped `com.docker.compose.project` on it (so `poker-night-app` reads "built here", not "can't
+    check"). Its base is the local registry image whose `RootFS.Layers` are the longest prefix of the
+    build's layers (compose/`docker build` pulled it to build). The base has **moved** when its tag
+    now points at a newer published image, or when a newer copy was pulled since. In that case the
+    copy the build used is untagged, and exactly one tagged copy of that repo is on the host. This
+    is computed per host in the background, cached 6h, and redone by Check for updates.
+  - **Newer version** (pinned tags such as `2.33.6`, `1.4`): `pickCandidates` (topology/fix-candidates.ts)
+    looks through the registry's tag list. A newer **patch/minor** in the same line shows a grey
+    "newer version" chip and the line `newer version 2.33.8 (patch) · next major 3.1.0`. A major-only
+    jump (`16-alpine` → `17-alpine`) is mentioned but never chipped. Moving tags is never automatic:
+    the managed stack's Edit button names the newer versions.
+  The **Check for updates** button runs the `check-image-updates` operation on every online
   host, which clears that host's cache and re-checks it. Fleet-wide **Pull updates** and per-stack
   Update never pull over a `local`/`source` image.
 

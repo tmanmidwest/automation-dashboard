@@ -23,12 +23,13 @@ export interface FleetMember {
  * One container's image-update state. Exactly one applies:
  * - `pull`    — the tag now points at a different published image (Pull & recreate)
  * - `source`  — built on the host by App Replicator and the git repo has new commits (Redeploy from git)
+ * - `base`    — built on the host and the image it was built FROM has moved (Rebuild picks up base fixes)
  * - `local`   — built on the host; the registry tag isn't its source, nothing to pull
  * - `current` — running the image the tag points at
  * - `unknown` — registry couldn't be read (private, offline, rate-limited)
  * - `checking`— not checked yet (first look after a restart)
  */
-export type FleetUpdateKind = 'pull' | 'source' | 'local' | 'current' | 'unknown' | 'checking';
+export type FleetUpdateKind = 'pull' | 'source' | 'base' | 'local' | 'current' | 'unknown' | 'checking';
 
 export interface FleetImageUpdate {
   kind: FleetUpdateKind;
@@ -46,6 +47,15 @@ export interface FleetImageUpdate {
   commits?: { from?: string; to?: string };
   /** Why it couldn't be checked (kind `unknown`). */
   reason?: string;
+  /** Built on the host: the registry image it was built FROM, and whether that moved since. */
+  base?: { ref: string; moved: boolean; how?: 'registry' | 'pulled'; usedCreated?: string };
+  /**
+   * Pinned version tag with a newer release in the same line ("2.33.6" → "2.33.9" patch,
+   * "2.45.0" minor). Never applied automatically: changing the tag is a compose edit.
+   */
+  newer?: { tag: string; kind: 'patch' | 'minor' };
+  /** Newest release of the next major line ("17-alpine"), for information only. */
+  nextMajor?: string;
 }
 
 /** A compose project (or the synthetic "ungrouped" bucket) on one host. */

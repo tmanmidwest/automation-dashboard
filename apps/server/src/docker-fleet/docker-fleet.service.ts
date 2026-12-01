@@ -251,8 +251,23 @@ export function imageUpdateFrom(c: ConnectorResource, rep?: ReplicatorRef): Flee
   if (current.digest || current.created || current.version) u.current = current;
   const available = { digest: str(d.update_available_digest) || undefined, created: str(d.update_available_created) || undefined, version: str(d.update_available_version) || undefined };
   if (kind === 'pull' && (available.digest || available.created || available.version)) u.available = available;
+  const baseRef = str(d.update_base_ref);
+  if (baseRef) {
+    u.base = {
+      ref: baseRef,
+      moved: d.update_base_moved === 'yes',
+      ...(str(d.update_base_how) === 'registry' || str(d.update_base_how) === 'pulled' ? { how: str(d.update_base_how) as 'registry' | 'pulled' } : {}),
+      ...(str(d.update_base_created) ? { usedCreated: str(d.update_base_created) } : {}),
+    };
+    if (kind === 'local' && u.base.moved) { kind = 'base'; u.kind = kind; }
+  }
+  const newerTag = str(d.update_newer_tag);
+  const newerKind = str(d.update_newer_kind);
+  if (newerTag && (newerKind === 'patch' || newerKind === 'minor')) u.newer = { tag: newerTag, kind: newerKind };
+  if (str(d.update_next_major)) u.nextMajor = str(d.update_next_major);
   // A Replicator build whose git repo moved: the fix is a redeploy from git, not a pull.
   if (rep?.updateAvailable && kind !== 'pull') {
+    // (A moved base is also picked up by the git redeploy's rebuild.)
     kind = 'source';
     u.kind = kind;
     u.commits = { from: rep.deployedCommit?.slice(0, 7) || undefined, to: rep.availableCommit?.slice(0, 7) || undefined };
