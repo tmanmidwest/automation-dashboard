@@ -1570,3 +1570,33 @@ model ActNowState {
   /// What the fix card's check had found when snoozed (act-now.logic.ts releaseMark).
   releaseMark  String?
 }
+
+/// One check or guarded update of a Docker host's socket proxy (Cerebro's own
+/// plumbing). A row left 'running' at boot was interrupted by a restart and is
+/// cleaned up then. See docs/cerebro-plumbing.md.
+model PlumbingUpdate {
+  id            String    @id @default(uuid())
+  instanceId    String
+  hostName      String
+  containerName String
+  imageRef      String
+  /// 'check' | 'update'
+  kind          String
+  /// running | current | checked | needs-confirm | blocked | updated | rolled-back | failed | interrupted
+  status        String
+  /// safe | review | blocked
+  verdict       String?
+  reasons       Json?
+  fromImageId   String?
+  toImageId     String?
+  oldVersion    String?
+  newVersion    String?
+  message       String?
+  log           Json?
+  jobId         String?
+  actor         String?
+  startedAt     DateTime  @default(now())
+  finishedAt    DateTime?
+
+  @@index([instanceId, startedAt])
+}

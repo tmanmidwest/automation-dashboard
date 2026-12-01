@@ -25,6 +25,7 @@ import { SecretsModule } from './secrets/secrets.module';
 import { SecretsRevealModule } from './secrets/secrets-reveal.module';
 import { AutomationsModule } from './automations/automations.module';
 import { DockerFleetModule } from './docker-fleet/docker-fleet.module';
+import { PlumbingModule } from './cerebro-plumbing/plumbing.module';
 import { SystemBackupModule } from './system-backup/system-backup.module';
 import { StackBackupModule } from './stack-backup/stack-backup.module';
 import { StackMigrateModule } from './stack-migrate/stack-migrate.module';
@@ -71,6 +72,7 @@ import { PermissionsGuard } from './auth/permissions.guard';
     SecretsRevealModule,
     AutomationsModule,
     DockerFleetModule,
+    PlumbingModule,
     SystemBackupModule,
     StackBackupModule,
     StackMigrateModule,

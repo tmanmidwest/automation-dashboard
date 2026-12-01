@@ -64,8 +64,9 @@ connector's `recreate-container` operation, which is built not to leave anything
 - Containers that share the updated container's network namespace (e.g. apps behind a VPN
   container) are recreated against the new one.
 - Recreates run one at a time per Docker host, and the page reports each update's real result.
-- Recreating the socket proxy Cerebro uses, or Cerebro's own container, is refused with a note to
-  do it on the host.
+- Recreating the socket proxy Cerebro uses, or Cerebro's own container, is refused. The proxy is
+  updated from the **Cerebro plumbing** panel instead, with a test proxy and automatic rollback
+  ([`cerebro-plumbing.md`](cerebro-plumbing.md)). Update outdated, Update stack and Stop skip it.
 
 Act Now's fix cards use the same path for their **Update** button (after backing up each stack).
 Details: [`docs/connectors/docker.md`](connectors/docker.md) → *Container recreate / Update*.

@@ -18,7 +18,7 @@ import type {
   RawConsoleUpstream,
   TestConnectionResult,
 } from '@cerebro/shared';
-import { lifelineKind } from './cerebro-lifeline';
+import { CANARY_LABEL, findConnectorProxy, isCerebroSelf, lifelineKind } from './cerebro-lifeline';
 import {
   DockerApi,
   DockerApiError,
@@ -318,6 +318,8 @@ services:
       SYSTEM: 1        # /system/df — the host "Disk used" overview metric
       EXEC: 1          # interactive Shell console + terminal resize
       POST: 1          # 1 = allow actions (start/stop/restart, pull, prune, recreate); 0 = read-only
+    labels:
+      io.cerebro.role: socket-proxy   # marks it as Cerebro's plumbing (guarded updates, never stopped by backups)
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     ports:
@@ -402,9 +404,10 @@ export class DockerConnector implements Connector {
       image: String(info.Config?.Image ?? ''),
       mounts: (raw.Mounts ?? []).map((m) => ({ source: m.Source, destination: m.Destination })),
       ports: Object.values(raw.NetworkSettings?.Ports ?? {}).flatMap((b) => (b ?? []).map((x) => ({ hostPort: x.HostPort }))),
+      labels: (info.Config?.Labels ?? {}) as Record<string, string>,
     }, String(ctx.config.endpoint ?? ''));
     if (kind === 'socket-proxy') {
-      return `"${name}" looks like the Docker socket proxy Cerebro uses to reach this host. Updating it from Cerebro would cut Cerebro off halfway through, so update it on the host instead: docker compose pull && docker compose up -d in its folder.`;
+      return `"${name}" looks like the Docker socket proxy Cerebro uses to reach this host. A plain recreate would cut Cerebro off halfway through. Use Docker Fleet → Cerebro plumbing → Update instead: it tests the new image as a second proxy first and rolls back on failure.`;
     }
     if (kind === 'cerebro') {
       return `"${name}" is Cerebro itself. Update it on the host (docker compose pull && docker compose up -d) — it can't replace its own container while running in it.`;
@@ -906,9 +909,29 @@ export class DockerConnector implements Connector {
       const containers = await api.listContainers(true);
       const repoDigests = new Map<string, string>();
       const updates = await this.updatesByContainerId(api, containers, repoDigests).catch(() => new Map<string, boolean | null>());
+      // Cerebro's own plumbing (docs/cerebro-plumbing.md): the proxy this connector talks
+      // through, Cerebro's own stack, and a guarded update's test proxy.
+      const endpoint = String(ctx.config.endpoint ?? '');
+      const proxy = findConnectorProxy(containers.map((c) => ({
+        id: c.Id,
+        name: cleanContainerName(c.Names),
+        image: c.Image,
+        mounts: (c.Mounts ?? []).map((m) => ({ source: m.Source, destination: m.Destination })),
+        ports: (c.Ports ?? []).filter((p) => p.PublicPort != null).map((p) => ({ hostPort: String(p.PublicPort) })),
+        labels: c.Labels ?? {},
+      })), endpoint);
+      const selfProject = containers.find((c) => isCerebroSelf(c.Id))?.Labels?.[COMPOSE_PROJECT];
+      const plumbingOf = (c: DockerContainer): string | null => {
+        if (c.Labels?.[CANARY_LABEL]) return 'canary';
+        if (proxy && c.Id === proxy.id) return 'socket-proxy';
+        if (isCerebroSelf(c.Id) || (selfProject && c.Labels?.[COMPOSE_PROJECT] === selfProject)) return 'cerebro-core';
+        return null;
+      };
       return containers
         .map((c) => {
           const r = this.containerToResource(c);
+          const plumbing = plumbingOf(c);
+          if (plumbing) r.details = { ...r.details, plumbing };
           // "repo@sha256:…" of the image actually running (absent for locally built images): what a CVE scan pulls.
           const rd = c.ImageID ? repoDigests.get(c.ImageID) : undefined;
           if (rd) r.details = { ...r.details, repo_digest: rd };
