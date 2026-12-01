@@ -196,6 +196,7 @@ export function DockerFleet() {
   const selectedMembers = allMembers.filter((x) => selected.has(memberKey(x.m)));
   // Stopping the socket proxy would cut Cerebro off from that host with no way to start it again.
   const stoppable = selectedMembers.filter((x) => x.m.plumbing !== 'socket-proxy');
+  const selectedOutdated = selectedMembers.filter((x) => x.m.hasUpdate && !x.m.plumbing);
 
   // ── actions ──────────────────────────────────────────────────────
   const withBusy = async (keys: string[], fn: () => Promise<void>, okMsg?: string) => {
@@ -442,13 +443,18 @@ export function DockerFleet() {
             <RotateCw className="h-4 w-4" /> Restart unhealthy ({unhealthy.length})
           </Button>
           <Button variant="outline" size="sm" disabled={!outdated.length}
-            title="Pull & recreate every container whose tag has a newer published image. Images built on a host are never included."
+            title="Pull & recreate every container whose tag has a newer published image. Images built on a host are never included. To try one first, use Update on its row, or tick some and use Pull updates in the selection bar."
             onClick={() => { if (confirm(`Pull the new image and recreate ${outdated.length} container${outdated.length === 1 ? '' : 's'} across the fleet?`)) void runUpdates(outdated.map((x) => x.m), 'Pull updates'); }}>
             <ArrowUpCircle className="h-4 w-4 text-amber-400" /> Pull updates ({outdated.length})
           </Button>
           {selected.size > 0 && (
             <div className="flex items-center gap-1 ml-auto rounded-md border border-primary/40 bg-primary/5 px-2 py-1">
               <span className="text-xs text-muted-foreground mr-1">{selected.size} selected</span>
+              <Button variant="ghost" size="sm" disabled={!selectedOutdated.length}
+                title={selectedOutdated.length ? 'Pull the new image and recreate only the selected containers that have one' : 'None of the selected containers has a newer image'}
+                onClick={() => { if (confirm(`Pull the new image and recreate ${selectedOutdated.map((x) => x.m.name).join(', ')}?`)) void runUpdates(selectedOutdated.map((x) => x.m), 'Pull updates (selected)'); }}>
+                <ArrowUpCircle className="h-4 w-4 text-amber-400" /> Pull updates ({selectedOutdated.length})
+              </Button>
               <Button variant="ghost" size="sm" onClick={() => bulk(selectedMembers, (m) => containerAction(m, 'start'), 'Start')}><Play className="h-4 w-4" /></Button>
               <Button variant="ghost" size="sm" onClick={() => bulk(stoppable, (m) => containerAction(m, 'stop'), 'Stop')}><Square className="h-4 w-4" /></Button>
               <Button variant="ghost" size="sm" onClick={() => bulk(selectedMembers, (m) => containerAction(m, 'restart'), 'Restart')}><RotateCw className="h-4 w-4" /></Button>
@@ -719,11 +725,18 @@ function MemberActions(p: {
         ? !isProxy && <IconBtn title="Stop" onClick={() => p.containerAction(m, 'stop')}><Square className="h-4 w-4" /></IconBtn>
         : <IconBtn title="Start" onClick={() => p.containerAction(m, 'start')}><Play className="h-4 w-4" /></IconBtn>}
       <IconBtn title="Restart" onClick={() => p.containerAction(m, 'restart')}><RotateCw className="h-4 w-4" /></IconBtn>
-      {!m.plumbing && (
-        <IconBtn title={recreateTitle(m)} onClick={() => p.containerRecreate(m)}>
-          <ArrowUpCircle className={cn('h-4 w-4', m.hasUpdate && 'text-amber-400')} />
-        </IconBtn>
-      )}
+      {!m.plumbing && (m.hasUpdate
+        ? (
+          <button title={recreateTitle(m)} onClick={() => p.containerRecreate(m)}
+            className="mr-1 inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-400 hover:bg-amber-500/20">
+            <ArrowUpCircle className="h-3.5 w-3.5" /> Update
+          </button>
+        )
+        : (
+          <IconBtn title={recreateTitle(m)} onClick={() => p.containerRecreate(m)}>
+            <ArrowUpCircle className="h-4 w-4" />
+          </IconBtn>
+        ))}
       <IconBtn title="Shell" onClick={() => p.openConsole(m, 'shell')}><Terminal className="h-4 w-4" /></IconBtn>
       <IconBtn title="Logs" onClick={() => p.openConsole(m, 'logs')}><ScrollText className="h-4 w-4" /></IconBtn>
     </>
