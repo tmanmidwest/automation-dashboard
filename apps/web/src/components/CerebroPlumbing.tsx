@@ -311,6 +311,7 @@ function HostRow(p: {
               <LifeBuoy className="h-4 w-4 text-amber-400" /> Rescue
             </Button>
           )}
+          {!running && h.proxy && h.unsupported && <span className="mr-1 text-[11px] text-muted-foreground" title={h.unsupported}>can't update here</span>}
           <Button variant="ghost" size="sm" title="History" onClick={() => p.onHistory(h.instanceId)}><History className="h-4 w-4" /></Button>
         </td>
       </tr>
