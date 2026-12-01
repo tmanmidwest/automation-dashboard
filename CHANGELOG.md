@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- **Docker Fleet: update one container at a time.** Containers with a newer image now show a labelled
+  amber **Update** button on their row (it was an easy-to-miss icon), and the selection bar has
+  **Pull updates (n)** for just the ticked containers, so you can test one before the fleet-wide button.
 - **Stack Backups → Repositories: clearer buttons.** "Check" is now **Test connection** (opens the
   repository, updates the *connection* status) and "Check data" is **Verify data** (reads back part
   of the backups, updates the *data check* status), each with a tooltip. Testing the connection
