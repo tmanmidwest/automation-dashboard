@@ -15,18 +15,21 @@ import type {
 } from '@cerebro/shared';
 import type { SshConfig } from '../docker/docker-ssh';
 import { NextcloudApi, NcGroup, NcServerInfo, NcUser } from './nextcloud-api';
-import { OCC_DEFAULTS, occSettings, parseSetupChecks, runOcc, sudoersSnippet, type OccCommand, type SetupCheck } from './nextcloud-occ';
+import { LOG_TAIL_LINES, OCC_DEFAULTS, occSettings, parseNextcloudLog, parseSetupChecks, runOcc, sudoersSnippet, type LogGroup, type OccCommand, type SetupCheck } from './nextcloud-occ';
 
 const SERVER_KIND = 'server';
 const USER_KIND = 'user';
 const GROUP_KIND = 'group';
 const APP_KIND = 'app';
 const WARNING_KIND = 'setup_check';
+const LOG_KIND = 'log';
 
 /** Server info is reused by the overview, the Server and Apps tabs; keep it briefly. */
 const INFO_TTL_MS = 5 * 60_000;
 /** Setup checks run Nextcloud's own self-tests (some make HTTP calls), so run them hourly at most. */
 const CHECKS_TTL_MS = 60 * 60_000;
+/** The log is re-read at most this often (one SSH `tail`). */
+const LOG_TTL_MS = 5 * 60_000;
 /** Apps a disable would break Nextcloud or lock admins out of; Cerebro refuses to disable these. */
 const PROTECTED_APPS = new Set(['serverinfo', 'provisioning_api', 'settings', 'files', 'dav', 'cloud_federation_api', 'lookup_server_connector', 'oauth2', 'twofactor_backupcodes', 'workflowengine', 'theming', 'viewer']);
 
@@ -37,7 +40,7 @@ const KINDS: ConnectorResourceKind[] = [
       { id: 'run-cron', label: 'Run background jobs now', mutating: true },
       { id: 'maintenance-on', label: 'Maintenance mode on', mutating: true, intent: 'destructive', confirm: 'Put Nextcloud in maintenance mode? Every user and sync client is locked out until you turn it off again.', showWhenStatus: ['online', 'update available'] },
       { id: 'maintenance-off', label: 'Maintenance mode off', mutating: true, showWhenStatus: ['maintenance'] },
-      { id: 'recheck', label: 'Re-run setup checks', mutating: false },
+      { id: 'recheck', label: 'Re-run setup checks + re-read log', mutating: false },
     ],
   },
   {
@@ -59,6 +62,7 @@ const KINDS: ConnectorResourceKind[] = [
     ],
   },
   { id: WARNING_KIND, label: 'Security & setup warnings', deletable: false, actions: [] },
+  { id: LOG_KIND, label: 'Log (warnings & errors)', deletable: false, actions: [] },
 ];
 
 const OPERATIONS: ConnectorOperation[] = [
@@ -135,6 +139,7 @@ export type SshPinner = (ssh: SshConfig) => SshConfig;
 export class NextcloudConnector implements Connector {
   private infoCache = new Map<string, Cached<NcServerInfo>>();
   private checksCache = new Map<string, Cached<SetupCheck[]>>();
+  private logCache = new Map<string, Cached<ReturnType<typeof parseNextcloudLog>>>();
 
   constructor(private readonly pin: SshPinner = (s) => s) {}
 
@@ -159,6 +164,7 @@ export class NextcloudConnector implements Connector {
       { key: 'sshPrivateKey', label: 'SSH private key (PEM)', type: 'textarea', secret: true, required: false },
       { key: 'occPath', label: 'Path to occ', type: 'text', required: false, placeholder: OCC_DEFAULTS.occPath },
       { key: 'phpPath', label: 'Path to php', type: 'text', required: false, placeholder: OCC_DEFAULTS.phpPath },
+      { key: 'logPath', label: 'Path to nextcloud.log', type: 'text', required: false, placeholder: OCC_DEFAULTS.logPath, help: 'For the Log tab. It\'s "logfile" in config.php, or nextcloud.log in the data directory if that isn\'t set.' },
       { key: 'webUser', label: 'Web-server user', type: 'text', required: false, placeholder: OCC_DEFAULTS.webUser, help: 'The user that owns the Nextcloud files (www-data on Debian/Ubuntu, apache or nginx on others).' },
     ],
     resourceKinds: KINDS,
@@ -166,17 +172,17 @@ export class NextcloudConnector implements Connector {
     help: {
       overview:
         'Health, version and update status from Nextcloud\'s serverinfo app; users, groups and apps through the Provisioning API. ' +
-        'With SSH set up, Cerebro also reads the admin Overview\'s security & setup warnings (occ setupchecks), and can toggle maintenance mode and run cron.',
+        'With SSH set up, Cerebro also reads the admin Overview\'s security & setup warnings (occ setupchecks) and the recent warnings and errors in nextcloud.log, and can toggle maintenance mode and run cron.',
       setupSteps: [
         'In Nextcloud, create a user named "cerebro" and add it to the "admin" group.',
         'Sign in as that user, open Personal settings → Security → Devices & sessions, and create an app password named "Cerebro".',
         'Enter your Nextcloud address, "cerebro" and the app password here, then Test connection.',
-        'Optional, for setup warnings, maintenance mode and cron: on the Nextcloud machine create an ordinary user (sudo adduser --disabled-password cerebro), add Cerebro\'s SSH key or a password, and install the sudoers rule below with: sudo visudo -f /etc/sudoers.d/cerebro-nextcloud',
-        'Fill in the SSH fields here. Adjust the occ path, php path or web-server user if yours differ from the defaults, and use the matching paths in the sudoers rule.',
+        'Optional, for setup warnings, the log, maintenance mode and cron: on the Nextcloud machine create an ordinary user (sudo adduser --disabled-password cerebro), add Cerebro\'s SSH key or a password, and install the sudoers rule below with: sudo visudo -f /etc/sudoers.d/cerebro-nextcloud',
+        'Fill in the SSH fields here. Adjust the occ path, php path, log path or web-server user if yours differ from the defaults, and use the matching paths in the sudoers rule. Find the log path with: sudo -u www-data php occ config:system:get logfile (blank means <datadirectory>/nextcloud.log).',
       ],
       requiredPermissions: [
         'Nextcloud: an account in the "admin" group (Nextcloud has no read-only admin role). Revoke the app password at any time to cut Cerebro off.',
-        'SSH (optional): an ordinary login whose only sudo right is the five commands in the rule below, run as the web-server user.',
+        'SSH (optional): an ordinary login whose only sudo right is the six commands in the rule below (five occ/cron commands and one read of the log file), run as the web-server user.',
       ],
       notes:
         'Nextcloud can\'t be updated from Cerebro yet. Cerebro never disables core apps (serverinfo, provisioning_api, files, dav, settings and a few others) because that would break Nextcloud or this connector.',
@@ -250,6 +256,22 @@ export class NextcloudConnector implements Connector {
     }
     this.checksCache.set(k, { at: Date.now(), value: checks });
     return checks;
+  }
+
+  /** Recent log warnings/errors (cached a few minutes). null = SSH not configured. */
+  private async logs(ctx: ConnectorContext, fresh = false): Promise<ReturnType<typeof parseNextcloudLog> | null> {
+    if (!this.ssh(ctx)) return null;
+    const k = this.key(ctx);
+    const hit = this.logCache.get(k);
+    if (!fresh && hit && Date.now() - hit.at < LOG_TTL_MS) return hit.value;
+    const r = await this.occ(ctx, 'logTail', 60_000);
+    if (!r.ok) {
+      if (/No such file/i.test(r.message)) throw new Error(`Log file not found at ${occSettings(ctx.config).logPath}. Set "Path to nextcloud.log" on the connector (and in the sudoers rule).`);
+      throw new Error(r.message);
+    }
+    const value = parseNextcloudLog(r.stdout);
+    this.logCache.set(k, { at: Date.now(), value });
+    return value;
   }
 
   // ── connector interface ─────────────────────────────────────────
@@ -326,6 +348,16 @@ export class NextcloudConnector implements Connector {
         .map(checkToResource)
         .sort((a, b) => SEV_RANK[a.status as string] - SEV_RANK[b.status as string] || a.name.localeCompare(b.name));
     }
+    if (kind === LOG_KIND) {
+      const log = await this.logs(ctx);
+      if (!log) {
+        return [{ id: 'ssh-not-set-up', kind, name: 'Set up SSH to see the log', status: 'info', details: { detail: 'Cerebro reads the end of nextcloud.log over SSH. See this connector\'s setup notes.' }, tags: {} }];
+      }
+      if (!log.groups.length) {
+        return [{ id: 'log-clean', kind, name: 'No warnings or errors', status: 'ok', details: { covers: coverText(log) }, tags: {} }];
+      }
+      return log.groups.map((g) => logToResource(g, log));
+    }
     return [];
   }
 
@@ -339,6 +371,19 @@ export class NextcloudConnector implements Connector {
       const m = await this.api(ctx).groupMembers(resourceId);
       return { id: resourceId, kind, name: resourceId, status: 'group', groups: [{ title: 'Members', items: (m?.users ?? []).map((u) => ({ label: u, value: '' })) }] };
     }
+    if (kind === LOG_KIND) {
+      const log = await this.logs(ctx);
+      const g = log?.groups.find((x) => x.id === resourceId);
+      if (!g || !log) return { id: resourceId, kind, name: 'No longer in the log', status: 'info', groups: [] };
+      const sample: ConnectorDetailItem[] = Object.entries(g.sample).filter(([, v]) => v).map(([k, v]) => ({ label: k === 'remoteAddr' ? 'From' : k === 'reqId' ? 'Request id' : k[0].toUpperCase() + k.slice(1), value: String(v) }));
+      return {
+        id: resourceId, kind, name: g.message, status: g.level,
+        groups: [
+          { title: 'Summary', items: items(logToResource(g, log)) },
+          ...(sample.length ? [{ title: 'Newest occurrence', items: sample }] : []),
+        ],
+      };
+    }
     const r = (await this.listResources(ctx, kind)).find((x) => x.id === resourceId);
     return { id: resourceId, kind, name: r?.name ?? resourceId, status: r?.status, groups: [{ title: 'Details', items: r ? items(r) : [] }] };
   }
@@ -348,6 +393,7 @@ export class NextcloudConnector implements Connector {
     try {
       if (kind === SERVER_KIND) {
         if (actionId === 'recheck') {
+          this.logCache.delete(this.key(ctx));
           const checks = await this.setupChecks(ctx, true);
           if (!checks) return { ok: false, message: 'Setup checks need SSH; see the setup notes.' };
           const bad = checks.filter((c) => c.severity === 'error' || c.severity === 'warning').length;
@@ -515,6 +561,7 @@ export class NextcloudConnector implements Connector {
     const memTotal = num(sys.mem_total);
     const memFree = num(sys.mem_free);
     const checks = await this.setupChecks(ctx).catch(() => null);
+    const log = await this.logs(ctx).catch(() => null);
 
     const metrics: OverviewMetric[] = [
       { key: 'activeUsers1h', label: 'Active (1h)', value: num(info.activeUsers?.last1hour) },
@@ -531,6 +578,7 @@ export class NextcloudConnector implements Connector {
         { key: 'setupErrors', label: 'Setup errors', value: checks.filter((c) => c.severity === 'error').length },
         { key: 'setupWarnings', label: 'Setup warnings', value: checks.filter((c) => c.severity === 'warning').length },
       ] : []),
+      ...(log ? [{ key: 'logErrors24h', label: 'Log errors (24h)', value: log.groups.filter((g) => g.level !== 'warning').reduce((n, g) => n + g.count24h, 0) }] : []),
     ];
     const version = str(sys.version) || '?';
     const guests = [{ name: `Nextcloud ${version}`, kind: SERVER_KIND, status: upd.available ? 'update available' : 'online', node: hostOf(str(ctx.config.baseUrl)) || 'nextcloud' }];
@@ -541,6 +589,7 @@ export class NextcloudConnector implements Connector {
     const k = this.key(ctx);
     this.infoCache.delete(k);
     this.checksCache.delete(k);
+    this.logCache.delete(k);
   }
 }
 
@@ -638,6 +687,35 @@ function checkToResource(c: SetupCheck): ConnectorResource {
     details: { severity: c.severity, category: c.category, detail: c.description || '—', ...(c.link ? { docs: c.link } : {}) },
     tags: { severity: c.severity, category: c.category },
   };
+}
+
+function logToResource(g: LogGroup, log: { lines: number; from?: string; to?: string }): ConnectorResource {
+  return {
+    id: g.id,
+    kind: LOG_KIND,
+    name: g.message || '(no message)',
+    status: g.level,
+    details: {
+      level: g.level,
+      app: g.app,
+      count: g.count,
+      last_24h: g.count24h,
+      last_seen: g.lastSeen ? relMs(Date.parse(g.lastSeen)) : '—',
+      first_seen: g.firstSeen ? relMs(Date.parse(g.firstSeen)) : '—',
+      ...(g.sample.exception ? { exception: g.sample.exception } : {}),
+      ...(g.sample.file ? { where: g.sample.file } : {}),
+      ...(g.sample.url ? { request: `${g.sample.method ?? ''} ${g.sample.url}`.trim() } : {}),
+      ...(g.sample.user ? { user: g.sample.user } : {}),
+      covers: coverText(log),
+    },
+    tags: { level: g.level, app: g.app },
+  };
+}
+
+/** "last 5000 lines, Nov 25 → now" — how far back the tab looks. */
+function coverText(log: { lines: number; from?: string; to?: string }): string {
+  const d = (iso?: string) => (iso && Number.isFinite(Date.parse(iso)) ? new Date(iso).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '?');
+  return `last ${log.lines} log lines (max ${LOG_TAIL_LINES}), ${d(log.from)} to ${d(log.to)}`;
 }
 
 // ── helpers (exported ones are used by Posture and the tests) ──────

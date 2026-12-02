@@ -649,6 +649,16 @@ export const ALERT_TYPES: AlertTypeDef[] = [
     connectorScoped: true,
   },
   {
+    key: 'nextcloud.log_errors',
+    label: 'Nextcloud log errors over threshold',
+    description: 'Errors (and fatals) written to nextcloud.log in the last 24 hours crossed the limit set on its page (needs SSH).',
+    category: 'Nextcloud',
+    defaultSeverity: 'warning',
+    defaultEnabled: false,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+  {
     key: 'nextcloud.memory',
     label: 'Nextcloud host memory over threshold',
     description: 'Memory used on the Nextcloud server (from serverinfo) crossed the limit set on its page.',

@@ -18,12 +18,14 @@ All calls are `/ocs/v2.php/...` with `OCS-APIRequest: true`, `format=json` and H
 | Users | `cloud/users/details` (paged 200 at a time) |
 | Groups | `cloud/groups/details` |
 | Apps | `cloud/apps?filter=enabled|disabled`, plus serverinfo's `app_updates` |
+| Log (warnings & errors) | `tail -n 5000 nextcloud.log` over SSH (cached 5 min), parsed as JSON lines. Warnings, errors and fatals grouped by app + message (numbers blanked, so "Lock wait 98 ms" and "Lock wait 1234 ms" are one row), with count, last 24 h, first/last seen, and the newest occurrence's exception, file:line, request and user. Each row says which time span the 5000 lines cover. |
 | Security & setup warnings | `occ setupchecks --output=json` over SSH (cached 1 hour; "Re-run setup checks" on the server row refreshes it). Without SSH the tab shows one row explaining how to set it up. |
 
 Overview metric keys (threshold alerts in brackets): `activeUsers1h`, `activeUsers24h`, `users`, `files`,
 `freeSpaceGb`, `dbSizeGb`, `memUsedPct` [nextcloud.memory], `shares`, `appUpdates` [nextcloud.app_updates],
 `coreUpdate` 0/1 [nextcloud.core_update, set the limit to 1], and with SSH `setupErrors`
-[nextcloud.setup_errors] and `setupWarnings` [nextcloud.setup_warnings].
+[nextcloud.setup_errors], `setupWarnings` [nextcloud.setup_warnings] and `logErrors24h`
+[nextcloud.log_errors].
 
 ## What it can change
 
@@ -32,7 +34,7 @@ Overview metric keys (threshold alerts in brackets): `activeUsers1h`, `activeUse
 | Users | New user, Edit user (display name, email, quota, groups), Set password, Enable/Disable, Make/Revoke admin (the `admin` group), Resend welcome email, Delete (deletes their files) | Provisioning API |
 | Groups | New group, Delete (not `admin`) | Provisioning API |
 | Apps | Enable/Disable. Core apps Cerebro needs or Nextcloud breaks without (serverinfo, provisioning_api, files, dav, settings, …) are refused. | Provisioning API |
-| Server | Run background jobs now (`cron.php`), Maintenance mode on/off, Re-run setup checks | `occ` over SSH |
+| Server | Run background jobs now (`cron.php`), Maintenance mode on/off, Re-run setup checks + re-read log | `occ` over SSH |
 
 Guards: Cerebro won't disable, de-admin or delete the account it signs in with.
 
@@ -43,7 +45,7 @@ Guards: Cerebro won't disable, de-admin or delete the account it signs in with.
 2. Signed in as `cerebro`: Personal settings → Security → Devices & sessions → create an app password.
 3. Add the connector: Base URL (with any sub-path), `cerebro`, the app password. Test connection.
 
-Optional SSH (setup warnings, maintenance mode, cron):
+Optional SSH (setup warnings, log, maintenance mode, cron):
 
 1. On the Nextcloud machine: `sudo adduser --disabled-password cerebro`, then add Cerebro's SSH key
    (or set a password).
@@ -56,15 +58,21 @@ Optional SSH (setup warnings, maintenance mode, cron):
    cerebro ALL=(www-data) NOPASSWD: /usr/bin/php /var/www/nextcloud/occ maintenance\:mode --on
    cerebro ALL=(www-data) NOPASSWD: /usr/bin/php /var/www/nextcloud/occ maintenance\:mode --off
    cerebro ALL=(www-data) NOPASSWD: /usr/bin/php -f /var/www/nextcloud/cron.php
+   cerebro ALL=(www-data) NOPASSWD: /usr/bin/tail -n 5000 /var/www/nextcloud/data/nextcloud.log
    ```
 
-   That is the user's only extra right: no shell as `www-data`, no other occ command.
-3. Fill in the SSH fields (host defaults to the Base URL's host). Change the occ path, php path or
-   web-server user if yours differ, and use the same paths in the sudoers rule. The host key is pinned
+   That is the user's only extra right: no shell as `www-data`, no other occ command, and it can
+   read only the last 5000 lines of the one log file. Find your log path with
+   `sudo -u www-data php occ config:system:get logfile`; blank means `<datadirectory>/nextcloud.log`
+   (`occ config:system:get datadirectory`).
+3. Fill in the SSH fields (host defaults to the Base URL's host; use the LAN address if the Base
+   URL goes through a reverse proxy). Change the occ path, php path, log path or web-server user if
+   yours differ, and use the same paths in the sudoers rule. The host key is pinned
    on first connect, like the Docker hosts.
 
-Cerebro sends exactly `sudo -n -u <web user> <php> <occ> <command>`, each argument shell-quoted, and
-only the five commands above. The paths are validated (absolute, no `..`, occ path ends in `/occ`).
+Cerebro sends exactly `sudo -n -u <web user> <php> <occ> <command>` (or `/usr/bin/tail -n 5000 <log>`),
+each argument shell-quoted, and only the six commands above. The paths are validated (absolute, no
+`..`, occ path ends in `/occ`, log path ends in `.log`).
 
 ## Posture and Act Now
 
