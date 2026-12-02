@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the backups, updates the *data check* status), each with a tooltip. Testing the connection
   never changed the data check, which made a FAILED data check look like Check was failing.
 ### Added
+- **Nextcloud connector.** Watch and manage a Nextcloud server, baremetal or Docker: version and
+  pending updates, PHP and database, free disk, memory, active users, apps with updates, plus users,
+  groups and apps tabs. Create and edit users (quota, groups, password, admin), create and delete groups,
+  enable or disable users and apps. With an optional locked-down SSH login (a sudoers rule for five
+  exact `occ` commands) it also shows the admin page's security & setup warnings, toggles maintenance
+  mode and runs background jobs. Its version feeds Posture: NVD CVEs (and so Act Now for exploited
+  ones), Nextcloud and PHP end of life, update waiting, and setup errors. Threshold alerts for core
+  update, app updates, setup errors/warnings and memory. See docs/connectors/nextcloud.md.
 - **Cerebro plumbing: proxy rescue through the health agent.** When Cerebro can't reach a Docker
   host because neither its socket proxy nor the test proxy answers (after a failed guarded update,
   at boot after an interrupted one, or by hand with **Rescue** on the host row), it asks the Cerebro

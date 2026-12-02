@@ -127,10 +127,11 @@ internet can see, from free public sources with no keys:
 | Containers running a release past end of life (postgres, mariadb, redis, node, python, nginx, php…) | Medium, High if internet-facing | endoflife.date + Docker |
 | Containers whose release loses support within 90 days | Low | endoflife.date + Docker |
 | Shodan tags on the WAN address (compromised / malware → High, end-of-life → Medium, self-signed → Low) | varies | Shodan InternetDB |
+| Nextcloud: update waiting (Low, Medium if internet-facing), Nextcloud or PHP release past end of life (High if internet-facing, else Medium; Low within 90 days), setup-check errors (Medium) and warnings (Low) | varies | Nextcloud + endoflife.date ([connector](connectors/nextcloud.md)) |
 
-| Known CVEs for the Proxmox VE, Nginx Proxy Manager, UniFi Network, UniFi OS (console firmware) and UniFi switch firmware versions you run | High if any is critical or on CISA's Known Exploited list, Medium if high, else Low | NVD + CISA KEV |
+| Known CVEs for the Proxmox VE, Nginx Proxy Manager, Nextcloud Server, UniFi Network, UniFi OS (console firmware) and UniFi switch firmware versions you run | High if any is critical or on CISA's Known Exploited list, Medium if high, else Low | NVD + CISA KEV |
 
-Versions come from each connector's connection test (Proxmox, NPM, UniFi Network) and
+Versions come from each connector's connection test (Proxmox, NPM, Nextcloud, UniFi Network) and
 from UniFi device firmware (the console's firmware is its UniFi OS version; the build
 number after the third part is dropped). NVD is queried once a day per product, in the
 background, by CPE (`proxmox:virtual_environment`, `jc21:nginx_proxy_manager`,

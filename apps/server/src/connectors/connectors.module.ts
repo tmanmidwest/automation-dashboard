@@ -22,6 +22,7 @@ import { NginxProxyManagerConnector } from './nginx-proxy-manager/nginx-proxy-ma
 import { TechnitiumConnector } from './technitium/technitium.connector';
 import { UniFiConnector } from './unifi/unifi.connector';
 import { PortainerConnector } from './portainer/portainer.connector';
+import { NextcloudConnector } from './nextcloud/nextcloud.connector';
 import { NpmAuditPollService } from './nginx-proxy-manager/npm-audit-poll.service';
 import { BackblazeConnector } from './backblaze/backblaze.connector';
 import { AzureConnector } from './azure/azure.connector';
@@ -61,6 +62,8 @@ export class ConnectorsModule implements OnModuleInit {
     this.registry.register(new NginxProxyManagerConnector());
     this.registry.register(new TechnitiumConnector());
     this.registry.register(new UniFiConnector());
+    // Optional SSH (occ allow-list) shares the Docker hosts' TOFU host-key pins.
+    this.registry.register(new NextcloudConnector((ssh) => this.dockerStacks.withHostPin({ ssh, stacksDir: '' }).ssh));
     // Read-only: feeds App Replicator's Import from Portainer (docs/portainer-import.md).
     this.registry.register(new PortainerConnector());
     // Azure + O365 share one Microsoft Entra auth foundation (client-credentials token).

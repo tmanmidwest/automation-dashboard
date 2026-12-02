@@ -607,6 +607,58 @@ export const ALERT_TYPES: AlertTypeDef[] = [
     connectorScoped: true,
   },
 
+  // ── Nextcloud ──────────────────────────────────────────────
+  {
+    key: 'nextcloud.core_update',
+    label: 'Nextcloud update available',
+    description: 'A newer Nextcloud release is available for this server. Set the limit on its page to 1 to be told about every release.',
+    category: 'Nextcloud',
+    defaultSeverity: 'info',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+  {
+    key: 'nextcloud.app_updates',
+    label: 'Nextcloud app updates over threshold',
+    description: 'The number of installed Nextcloud apps with an update waiting crossed the limit set on its page.',
+    category: 'Nextcloud',
+    defaultSeverity: 'info',
+    defaultEnabled: false,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+  {
+    key: 'nextcloud.setup_errors',
+    label: 'Nextcloud setup errors',
+    description: 'Nextcloud\'s own security & setup checks report errors (needs SSH on the connector).',
+    category: 'Nextcloud',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+  {
+    key: 'nextcloud.setup_warnings',
+    label: 'Nextcloud setup warnings over threshold',
+    description: 'The number of warnings from Nextcloud\'s security & setup checks crossed the limit set on its page (needs SSH).',
+    category: 'Nextcloud',
+    defaultSeverity: 'info',
+    defaultEnabled: false,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+  {
+    key: 'nextcloud.memory',
+    label: 'Nextcloud host memory over threshold',
+    description: 'Memory used on the Nextcloud server (from serverinfo) crossed the limit set on its page.',
+    category: 'Nextcloud',
+    defaultSeverity: 'warning',
+    defaultEnabled: false,
+    defaultChannels: ['email'],
+    connectorScoped: true,
+  },
+
   // ── Nginx Proxy Manager ──────────────────────────────────
   {
     key: 'npm.certs_expiring',

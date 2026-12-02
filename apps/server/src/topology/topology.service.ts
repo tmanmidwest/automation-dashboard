@@ -32,7 +32,7 @@ const RESOURCE_MAX_MS = 5 * 60_000;
 const AGENT_ONLINE_MS = 3 * 60_000;
 
 /** Connectors the map reads, and what to call them while it does. */
-const MAP_CONNECTORS = new Set(['unifi', 'proxmox', 'docker', 'nginx-proxy-manager', 'backblaze', 'technitium', 'cloudflare']);
+const MAP_CONNECTORS = new Set(['unifi', 'proxmox', 'docker', 'nginx-proxy-manager', 'backblaze', 'technitium', 'cloudflare', 'nextcloud']);
 /** Cerebro's own steps after the connectors, in the order they run. */
 const CHECK_STEPS: [string, string][] = [
   ['local', 'App Replicator and Fabric agents'],
@@ -272,7 +272,7 @@ export class TopologyService {
           this.step('nvd', 'running');
           try {
             const tested: Record<string, Record<string, unknown> | null> = {};
-            for (const x of [...input.proxmox, ...input.npm, ...input.unifi]) tested[x.inst.id] = this.instances.lastTestDetails(x.inst.id);
+            for (const x of [...input.proxmox, ...input.npm, ...input.unifi, ...(input.nextcloud ?? [])]) tested[x.inst.id] = this.instances.lastTestDetails(x.inst.id);
             const products = productVersions(input, graph, tested);
             const store = await this.versionCve.cached();
             versionCves = { products, cves: store };
@@ -483,6 +483,16 @@ export class TopologyService {
             ).flat();
             input.technitium.push({ inst, baseHost: hostOf(cfg.baseUrl), records, leases });
             counts.set(i.id, `${n(records, 'DNS record')} · ${n(leases, 'lease')}`);
+            break;
+          }
+          case 'nextcloud': {
+            // Warnings come from occ over SSH (cached an hour by the connector); without SSH
+            // the list holds one "set up SSH" row, which the findings ignore. Never a feed error.
+            const checks = await list(i.id, 'setup_check', []);
+            const details = this.instances.lastTestDetails(i.id);
+            input.nextcloud ??= [];
+            input.nextcloud.push({ inst, baseHost: hostOf(cfg.baseUrl), details, checks });
+            counts.set(i.id, details?.version ? `Nextcloud ${String(details.version)}` : 'Nextcloud');
             break;
           }
           case 'cloudflare': {

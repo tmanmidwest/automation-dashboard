@@ -166,7 +166,7 @@ docs/        Feature deep-dives (see the index below)
   forwards; read-only firewall rules, groups and zones; events, high-severity alarms,
   IPS threats and firewall blocks; new-device alerts.
 - **Cloudflare** — Tunnels, DNS, certificates, Zero Trust, WAF, and more.
-- **Home Assistant**, **Jellyfin**, **Nginx Proxy Manager**, **Technitium DNS**.
+- **Home Assistant**, **Jellyfin**, **Nextcloud**, **Nginx Proxy Manager**, **Technitium DNS**.
 - **Microsoft 365** and **Azure** — read-only, sharing one Entra ID app registration.
 - **Backblaze B2** — off-sites Proxmox `vzdump` backups to a B2 restic repo on a schedule,
   with retention, live snapshot browsing, and restore.
@@ -227,7 +227,7 @@ docs/        Feature deep-dives (see the index below)
 
 | Area | Docs |
 | --- | --- |
-| Connectors | [Proxmox](docs/connectors/proxmox.md) · [Docker](docs/connectors/docker.md) · [AWS](docs/connectors/aws.md) · [UniFi](docs/connectors/unifi.md) · [Cloudflare](docs/connectors/cloudflare.md) · [Home Assistant](docs/connectors/home-assistant.md) · [Jellyfin](docs/connectors/jellyfin.md) · [Nginx Proxy Manager](docs/connectors/nginx-proxy-manager.md) · [Technitium](docs/connectors/technitium.md) · [Azure + Microsoft 365](docs/azure-o365-connectors.md) · [Backblaze](docs/connectors/backblaze-backup.md) · [Portainer](docs/connectors/portainer.md) · [Pi-hole (planned, not built)](docs/connectors/pihole.md) |
+| Connectors | [Proxmox](docs/connectors/proxmox.md) · [Docker](docs/connectors/docker.md) · [AWS](docs/connectors/aws.md) · [UniFi](docs/connectors/unifi.md) · [Cloudflare](docs/connectors/cloudflare.md) · [Home Assistant](docs/connectors/home-assistant.md) · [Jellyfin](docs/connectors/jellyfin.md) · [Nextcloud](docs/connectors/nextcloud.md) · [Nginx Proxy Manager](docs/connectors/nginx-proxy-manager.md) · [Technitium](docs/connectors/technitium.md) · [Azure + Microsoft 365](docs/azure-o365-connectors.md) · [Backblaze](docs/connectors/backblaze-backup.md) · [Portainer](docs/connectors/portainer.md) · [Pi-hole (planned, not built)](docs/connectors/pihole.md) |
 | Act Now | [Act Now worklist, fix cards, verifying a fix, patching the base image](docs/act-now.md) |
 | Map & posture | [Architecture Map, posture findings, new devices](docs/architecture-map.md) · [Posture page](docs/posture.md) |
 | Health & OS updates | [Machine health from the Cerebro agent](docs/health-monitoring.md) · [OS updates: severity, installs, restarts, schedules, Repair](docs/os-updates.md) · [Agent](agent/README.md) |
