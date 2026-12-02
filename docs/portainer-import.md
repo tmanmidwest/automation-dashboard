@@ -34,6 +34,22 @@ environment's URL host (`tcp://10.0.0.5:9001` → `10.0.0.5`) is compared with t
 host; a local-socket environment uses the Portainer URL's host. No match → the stack is listed
 as **Needs input** and can still be registered, just not deployed until the host is added.
 
+Portainer's stacks API returns every stack that Portainer server created, on all of its
+environments, while Portainer's own Stacks page shows one environment at a time. So the Import
+list groups stacks by Portainer server, then by environment: the server's own host (local socket)
+first, then remote agent/TCP environments with their address, Edge environments, and environments
+Portainer didn't return. An **Environment** filter narrows the list to one. Each environment shows
+the Cerebro host it maps to, and warns when:
+
+- two environments (from the same or another Portainer connector) map to the same Cerebro host,
+  which usually means one host added to Portainer twice, or a wrong match by address;
+- it was matched by address only (no engine id);
+- Portainer reports it down, or didn't return it at all (deleted, or the token can't see it).
+
+Two listed stacks that would run as the same project on the same Cerebro host are flagged on both.
+Adopt checks follow the list: a missing or down environment and a same-name stack on the host fail
+the check; a shared host or an address-only match is a warning.
+
 ## Stack states
 
 | State | Meaning |

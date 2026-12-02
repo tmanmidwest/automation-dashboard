@@ -54,6 +54,13 @@ export interface PortainerStackSummary {
   status: 'active' | 'inactive' | 'unknown';
   endpointId: number;
   endpointName: string;
+  /**
+   * The Portainer environment the stack runs on: `local` is the Portainer
+   * server's own host (socket), `remote` an agent or TCP host Portainer reaches
+   * over the network, `edge` an Edge agent, `missing` an environment Portainer
+   * didn't return (deleted, or the API token can't see it).
+   */
+  environment: PortainerEnvironmentInfo;
   /** Deployed from a Git repo in Portainer (vs. the web editor / upload). */
   git: { url: string; ref: string; path: string } | null;
   envCount: number;
@@ -71,6 +78,22 @@ export interface PortainerStackSummary {
    * harmless for an adopt, which reads the env live.
    */
   changedSinceImport?: 'compose' | 'env' | null;
+  /**
+   * Other Portainer environments (from any Portainer connector) that map to the
+   * same Cerebro host, as "Portainer02 · docker02-prod". Usually one host added
+   * to Portainer twice, or a match by IP that is wrong.
+   */
+  sharedHostWith?: string[];
+  /** Another listed stack that would run as the same project on the same Cerebro host. */
+  nameClashWith?: string;
+}
+
+export interface PortainerEnvironmentInfo {
+  kind: 'local' | 'remote' | 'edge' | 'missing';
+  /** host[:port] Portainer reaches the environment at; null for local/edge/missing. */
+  address: string | null;
+  /** Portainer's own up/down for the environment; null when unknown. */
+  up: boolean | null;
 }
 
 /** Errors from individual Portainer instances don't hide the stacks of the others. */

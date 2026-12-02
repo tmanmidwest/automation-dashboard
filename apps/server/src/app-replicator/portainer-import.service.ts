@@ -3,7 +3,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import type {
   IntrospectResult, PortainerDraftInput, PortainerEnvEntry, PortainerImportDraft,
   PortainerRegisterInput, PortainerStackList, PortainerStackSummary, ReplicatorApp, ReplicatorImportSource,
-  ReplicatorVariable, PortainerComposeChange,
+  ReplicatorVariable, PortainerComposeChange, PortainerEnvironmentInfo,
 } from '@cerebro/shared';
 import type { ConnectorInstance } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -60,6 +60,53 @@ function hostOfUrl(u?: string): string | null {
   return m ? m[1].toLowerCase() : null;
 }
 
+/** Where a Portainer environment lives, for telling the server's own host from remote ones. */
+export function environmentInfo(ep: PortainerEndpoint | undefined): PortainerEnvironmentInfo {
+  if (!ep) return { kind: 'missing', address: null, up: null };
+  const up = ep.Status === 1 ? true : ep.Status === 2 ? false : null;
+  if (ep.Type === 4 || ep.Type === 7) return { kind: 'edge', address: null, up };
+  const url = String(ep.URL ?? '').trim();
+  if (!url || url.startsWith('unix:') || url.startsWith('npipe:')) return { kind: 'local', address: null, up };
+  return { kind: 'remote', address: url.replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, ''), up };
+}
+
+/** Compose's project name for a stack name (same rule App Replicator deploys under). */
+function composeProject(name: string): string {
+  return name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+/**
+ * Cross-checks over every listed stack: environments (from any Portainer
+ * connector) that land on the same Cerebro host, and stacks that would run as
+ * the same project on that host. Mutates the summaries.
+ */
+export function markSharedHosts(stacks: PortainerStackSummary[]): void {
+  const envLabel = (s: PortainerStackSummary) => `${s.instanceName} · ${s.endpointName}`;
+  const envsByHost = new Map<string, Map<string, string>>();
+  for (const s of stacks) {
+    if (!s.target) continue;
+    const m = envsByHost.get(s.target.instanceId) ?? new Map<string, string>();
+    m.set(`${s.instanceId}:${s.endpointId}`, envLabel(s));
+    envsByHost.set(s.target.instanceId, m);
+  }
+  const byProject = new Map<string, PortainerStackSummary[]>();
+  for (const s of stacks) {
+    if (!s.target) continue;
+    const envs = envsByHost.get(s.target.instanceId)!;
+    const others = [...envs.entries()].filter(([k]) => k !== `${s.instanceId}:${s.endpointId}`).map(([, v]) => v);
+    if (others.length) s.sharedHostWith = others;
+    const key = `${s.target.instanceId}:${composeProject(s.name)}`;
+    byProject.set(key, [...(byProject.get(key) ?? []), s]);
+  }
+  for (const group of byProject.values()) {
+    if (group.length < 2) continue;
+    for (const s of group) {
+      const other = group.find((x) => x !== s)!;
+      s.nameClashWith = `${other.name} (${envLabel(other)})`;
+    }
+  }
+}
+
 /**
  * Import Portainer stacks into App Replicator (docs/portainer-import.md), phase 1:
  * list every stack across the Portainer connectors, draft an App Replicator app
@@ -106,6 +153,7 @@ export class PortainerImportService {
         errors.push({ instanceId: inst.id, instanceName: inst.name, message: err instanceof Error ? err.message : 'Could not read Portainer.' });
       }
     }));
+    markSharedHosts(stacks);
     stacks.sort((a, b) => a.instanceName.localeCompare(b.instanceName) || a.name.localeCompare(b.name, undefined, { numeric: true }));
     return { stacks, errors, noConnectors: false };
   }
@@ -295,6 +343,10 @@ export class PortainerImportService {
     const summary = this.summarize(inst, stack, eps, engineIds, hosts, imported);
     const prior = imported.get(`${inst.id}:${stack.Id}`);
     if (prior?.source.composeHash && compose) summary.changedSinceImport = driftOf(prior.source, compose, stack.Env);
+    // Other environments on the same host and same-name stacks only show across the whole list.
+    const all = await this.list().catch(() => null);
+    const listed = all?.stacks.find((x) => x.instanceId === inst.id && x.stackId === stack.Id);
+    if (listed) { summary.sharedHostWith = listed.sharedHostWith; summary.nameClashWith = listed.nameClashWith; }
     return { api, stack, summary, compose };
   }
 
@@ -320,6 +372,7 @@ export class PortainerImportService {
     let reason: string | undefined;
     if (type !== 'compose') { state = 'unsupported'; reason = `${type === 'unknown' ? 'Unknown' : type[0].toUpperCase() + type.slice(1)} stacks can't be deployed by App Replicator.`; }
     else if (prior) { state = 'imported'; reason = `Registered as "${prior.name}".`; }
+    else if (!ep) { state = 'needs_input'; reason = `Portainer didn't return environment ${s.EndpointId}: it was deleted, or the API token can't see it.`; }
     else if (!target) { state = 'needs_input'; reason = 'Its host isn\'t one of Cerebro\'s Docker connectors yet.'; }
     else if (!target.deployable) { state = 'needs_input'; reason = `${target.name} has no SSH set up in Cerebro.`; }
     else if (git?.url && s.GitConfig?.Authentication) { state = 'needs_input'; reason = 'Private Git repo: pick a Git credential.'; }
@@ -332,6 +385,7 @@ export class PortainerImportService {
       status: stackStatusName(s.Status),
       endpointId: s.EndpointId,
       endpointName: ep?.Name ?? `Environment ${s.EndpointId}`,
+      environment: environmentInfo(ep),
       git,
       envCount: s.Env?.length ?? 0,
       target,

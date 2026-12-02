@@ -15,7 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imported stacks and **Adopt selected…** to run them in a queue that stops at the first failure.
   The Import list now says when a stack changed in Portainer since you imported it, and **Update
   app** re-imports into the same app; an adopt is blocked while the compose is out of date.
-  Migration `0067_replicator_adopt_move_queue`.
+  Migration `0067_replicator_adopt_move_queue`. The Import list is now grouped by Portainer
+  environment (the Portainer server's own host first, remote ones with their address) with an
+  environment filter, and warns when two environments map to one Cerebro host, when an environment
+  is down or no longer visible, and when two stacks would share a name on one host.
 - **Adopt a Portainer stack in place** (App Replicator, step 2 of 3, docs/portainer-import.md).
   **Adopt…** on an imported stack hands it from Portainer to App Replicator on the same host,
   keeping its project name (so its volumes) and its ports. Checks run first; then, after you type

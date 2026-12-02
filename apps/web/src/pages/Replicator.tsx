@@ -6,7 +6,7 @@ import type {
   IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, TargetKind,
   DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount, ReplicatorDeleteResult,
   RemovedReplicatorDeployment, RestoreRemovedResult,
-  PortainerStackList, PortainerStackSummary, PortainerImportDraft, PortainerEnvEntry,
+  PortainerStackList, PortainerStackSummary, PortainerEnvironmentInfo, PortainerImportDraft, PortainerEnvEntry,
   PortainerAdoptPlan, PortainerAdoptRun, PortainerAdoptStep,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
@@ -2791,6 +2791,19 @@ const ENV_USE: Record<PortainerEnvEntry['use'], string> = {
  * Never touches the running stack; "Deploy a copy" opens the normal Deploy dialog
  * with the stack's values carried over.
  */
+type EnvGroup = {
+  key: string; instanceName: string; name: string; env?: PortainerEnvironmentInfo;
+  target: PortainerStackSummary['target']; sharedHostWith?: string[]; stacks: PortainerStackSummary[];
+};
+const PORTAINER_ENV_ORDER: Record<PortainerEnvironmentInfo['kind'], number> = { local: 0, remote: 1, edge: 2, missing: 3 };
+function envKindLabel(env?: PortainerEnvironmentInfo): string {
+  if (!env) return 'environment';
+  if (env.kind === 'local') return "Portainer's own host";
+  if (env.kind === 'edge') return 'Edge agent';
+  if (env.kind === 'missing') return 'not visible to Cerebro';
+  return env.address ? `remote, ${env.address}` : 'remote';
+}
+
 function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, onAdopt, onAdoptMany, setErr }: {
   gitSecrets: SecretSummary[];
   onClose: () => void;
@@ -2887,11 +2900,27 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
     return { instanceId: pick?.target?.instanceId, name: `${pick?.name ?? app.name}-cerebro`, values, secrets, extras };
   }
 
-  const groups = useMemo(() => {
-    const m = new Map<string, PortainerStackSummary[]>();
-    for (const s of list?.stacks ?? []) { const a = m.get(s.instanceName) ?? []; a.push(s); m.set(s.instanceName, a); }
-    return [...m.entries()];
+  // Portainer server → environment → stacks, the server's own host first.
+  const [envFilter, setEnvFilter] = useState('');
+  const envGroups = useMemo(() => {
+    const m = new Map<string, EnvGroup>();
+    for (const s of list?.stacks ?? []) {
+      const key = `${s.instanceId}:${s.endpointId}`;
+      const g = m.get(key) ?? { key, instanceName: s.instanceName, name: s.endpointName, env: s.environment, target: s.target, sharedHostWith: s.sharedHostWith, stacks: [] };
+      g.stacks.push(s);
+      m.set(key, g);
+    }
+    const rank = (g: EnvGroup) => PORTAINER_ENV_ORDER[g.env?.kind ?? 'remote'];
+    return [...m.values()].sort((a, b) => a.instanceName.localeCompare(b.instanceName) || rank(a) - rank(b) || a.name.localeCompare(b.name));
   }, [list]);
+  const groups = useMemo(() => {
+    const m = new Map<string, EnvGroup[]>();
+    for (const g of envGroups) {
+      if (envFilter && g.key !== envFilter) continue;
+      m.set(g.instanceName, [...(m.get(g.instanceName) ?? []), g]);
+    }
+    return [...m.entries()];
+  }, [envGroups, envFilter]);
 
   const blocked = !draft || draft.blockers.length > 0 || composeDirty || !name.trim();
   // Host folders a copy would share with the running stack (two writers on one data dir can corrupt it).
@@ -2978,10 +3007,31 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                 ))}
               </div>
             )}
-            {groups.map(([inst, stacks]) => (
-              <div key={inst} className="space-y-1.5">
+            {envGroups.length > 1 && (
+              <div className="flex items-center gap-2 text-sm">
+                <Label className="shrink-0">Environment</Label>
+                <select className={selectCls} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
+                  <option value="">All environments ({list.stacks.length} stacks)</option>
+                  {envGroups.map((g) => <option key={g.key} value={g.key}>{g.instanceName} · {g.name}{g.env?.kind === 'local' ? ' (Portainer host)' : ''} ({g.stacks.length})</option>)}
+                </select>
+              </div>
+            )}
+            {groups.map(([inst, envs]) => (
+              <div key={inst} className="space-y-3">
                 <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{inst}</p>
-                {stacks.map((s) => {
+                {envs.map((g) => (
+                <div key={g.key} className="space-y-1.5">
+                <div className="text-sm">
+                  <span className="font-medium">{g.name}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {' '}· {envKindLabel(g.env)}{g.target ? ` → ${g.target.name}` : ''} · {g.stacks.length} stack{g.stacks.length === 1 ? '' : 's'}
+                  </span>
+                  {g.env?.kind === 'missing' && <span className="block text-xs text-amber-400">⚠ Portainer didn't return this environment (deleted, or the API token can't see it). Its stacks can't be adopted.</span>}
+                  {g.env?.up === false && <span className="block text-xs text-amber-400">⚠ Portainer reports this environment as down.</span>}
+                  {!!g.sharedHostWith?.length && <span className="block text-xs text-amber-400">⚠ {g.sharedHostWith.join(', ')} also map{g.sharedHostWith.length === 1 ? 's' : ''} to {g.target?.name}. One host added to Portainer twice, or a wrong match: check before adopting.</span>}
+                  {g.target?.matchedBy === 'host' && !g.sharedHostWith?.length && <span className="block text-xs text-muted-foreground">Matched to {g.target.name} by address only.</span>}
+                </div>
+                {g.stacks.map((s) => {
                   const st = IMPORT_STATE[s.state];
                   const disabled = busy || s.state === 'unsupported';
                   const adoptable = s.state === 'imported' && !!s.importedAppId;
@@ -2997,11 +3047,12 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                       <span className="min-w-0">
                         <span className="font-medium">{s.name}</span>
                         <span className="text-xs text-muted-foreground">
-                          {' '}· {s.endpointName}{s.target ? ` → ${s.target.name}` : ''} · {s.status === 'active' ? 'running' : s.status === 'inactive' ? 'stopped' : 'unknown'}
+                          {' '}· {s.status === 'active' ? 'running' : s.status === 'inactive' ? 'stopped' : 'unknown'}
                           {s.git ? <> · <GitBranch className="inline h-3 w-3" /> {s.git.ref}</> : ' · web editor'}
                           {s.envCount ? ` · ${s.envCount} env` : ''}
                         </span>
                         {s.reason && <span className="block text-xs text-muted-foreground">{s.reason}</span>}
+                        {s.nameClashWith && <span className="block text-xs text-amber-400">⚠ Same name as {s.nameClashWith} on {s.target?.name}. Rename one in Portainer before adopting.</span>}
                         {s.changedSinceImport === 'compose' && <span className="block text-xs text-amber-400">⚠ Its compose changed in Portainer since the import. Open it and choose Update app before adopting.</span>}
                         {s.changedSinceImport === 'env' && <span className="block text-xs text-muted-foreground">Env values changed in Portainer since the import (an adopt uses the current ones).</span>}
                       </span>
@@ -3019,6 +3070,8 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                     </div>
                   );
                 })}
+                </div>
+                ))}
               </div>
             ))}
           </div>

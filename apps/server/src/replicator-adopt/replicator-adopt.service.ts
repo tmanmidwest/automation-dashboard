@@ -155,6 +155,16 @@ export class ReplicatorAdoptService implements OnModuleInit {
       ok('drift', 'Unchanged since import', 'Only env values changed in Portainer; the adopt uses the current ones.');
     }
 
+    // The Portainer environment: Portainer must reach it to delete or put back
+    // the stack, and Cerebro must be sure which of its hosts it is.
+    const env = summary.environment;
+    if (env.kind === 'missing') fail('environment', 'Portainer environment', `Portainer didn't return environment ${summary.endpointId} (deleted, or the API token can't see it), so it couldn't remove or put back the stack.`);
+    else if (env.up === false) fail('environment', 'Portainer environment', `Portainer reports "${summary.endpointName}" as down. Bring it back up in Portainer first.`);
+    else if (summary.sharedHostWith?.length) warn('environment', 'Portainer environment', `"${summary.endpointName}" maps to ${summary.target?.name ?? 'the same host'}, as ${summary.sharedHostWith.length > 1 ? 'do' : 'does'} ${summary.sharedHostWith.join(', ')}. Make sure that's really the host this stack runs on.`);
+    else if (summary.target?.matchedBy === 'host') warn('environment', 'Portainer environment', `"${summary.endpointName}" was matched to ${summary.target.name} by address only (Portainer couldn't confirm the Docker engine).`);
+    else ok('environment', 'Portainer environment', `${summary.endpointName}${env.kind === 'local' ? " (Portainer's own host)" : env.address ? ` (${env.address})` : ''}`);
+    if (summary.nameClashWith) fail('clash', 'Only stack with this name on the host', `${summary.nameClashWith} would run as the same project on ${summary.target?.name ?? 'this host'}. Rename one in Portainer first.`);
+
     // The hosts: where it runs now, and where it will run.
     const project = projectName(stack.Name);
     const hostList = await this.deployableHosts();
