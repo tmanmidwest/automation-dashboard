@@ -25,18 +25,19 @@ function asBool(v: unknown): boolean {
 }
 
 /**
- * Portainer, read-only. It exists so App Replicator can import the stacks still
- * deployed through Portainer (docs/portainer-import.md): it lists environments
- * and stacks, and the importer reads each stack's compose + env through it.
- * It never starts, stops or deletes anything in Portainer.
+ * Portainer. It exists so App Replicator can import the stacks still deployed
+ * through Portainer (docs/portainer-import.md): it lists environments and
+ * stacks, and the importer reads each stack's compose + env through it. The only
+ * writes are an adopt in place you confirm (delete that one stack in Portainer)
+ * and its rollback (create it again).
  */
 export class PortainerConnector implements Connector {
   manifest: ConnectorManifest = {
     id: 'portainer',
     name: 'Portainer',
     description:
-      'Read the stacks and environments of a Portainer instance, so App Replicator can import them (compose from the web editor, env values and Git settings). Read-only: Cerebro never changes anything in Portainer.',
-    version: '0.1.0',
+      'Read the stacks and environments of a Portainer instance, so App Replicator can import them (compose from the web editor, env values and Git settings). Cerebro changes nothing in Portainer, except when you adopt a stack in place: then it deletes that one stack there (and puts it back if the adopt fails).',
+    version: '0.2.0',
     icon: 'portainer',
     configFields: [
       {
@@ -77,7 +78,7 @@ export class PortainerConnector implements Connector {
       ],
       requiredPermissions: [
         'The token acts as its user. An admin user sees every stack; a non-admin only sees the stacks it has access to.',
-        'Cerebro only reads (GET) — it never deploys, stops or deletes in Portainer.',
+        'Cerebro only reads, except during an adopt in place you confirm by typing the stack name: it deletes that stack in Portainer, and creates it again if the adopt rolls back.',
       ],
       referenceLinks: [
         { label: 'Portainer API access tokens', url: 'https://docs.portainer.io/api/access' },

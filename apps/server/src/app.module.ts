@@ -29,6 +29,7 @@ import { PlumbingModule } from './cerebro-plumbing/plumbing.module';
 import { SystemBackupModule } from './system-backup/system-backup.module';
 import { StackBackupModule } from './stack-backup/stack-backup.module';
 import { StackMigrateModule } from './stack-migrate/stack-migrate.module';
+import { ReplicatorAdoptModule } from './replicator-adopt/replicator-adopt.module';
 import { SearchModule } from './search/search.module';
 import { AppReplicatorModule } from './app-replicator/app-replicator.module';
 import { FabricModule } from './fabric/fabric.module';
@@ -76,6 +77,7 @@ import { PermissionsGuard } from './auth/permissions.guard';
     SystemBackupModule,
     StackBackupModule,
     StackMigrateModule,
+    ReplicatorAdoptModule,
     SearchModule,
     AppReplicatorModule,
     FabricModule,

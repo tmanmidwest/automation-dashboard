@@ -355,8 +355,10 @@ remote's default branch with a warning, and the register form switches its ref t
 ## Importing from Portainer (2026-11-30)
 
 Stacks still deployed by Portainer can be imported as apps (compose, env and Git settings read
-through a read-only Portainer connector, relative binds resolved to real host paths). See
-[portainer-import.md](portainer-import.md).
+through a Portainer connector, relative binds resolved to real host paths). A running stack can
+then be **adopted in place**: safety backup, data copied out of Portainer's folder, deleted in
+Portainer, deployed here under the same name (same volumes and ports), with automatic rollback into
+Portainer. See [portainer-import.md](portainer-import.md).
 
 ## Repos without a compose file (2026-10-30)
 

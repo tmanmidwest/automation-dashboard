@@ -19,6 +19,10 @@ export interface ReplicatorImportSource {
   /** Portainer environment (endpoint) id the stack ran on. */
   endpointId: number;
   importedAt: string;
+  /** Set once the stack was adopted in place: Cerebro now runs it, Portainer no longer has it. */
+  adoptedAt?: string | null;
+  /** The App Replicator deployment the adopt created. */
+  adoptedDeploymentId?: string | null;
 }
 
 /**
@@ -133,4 +137,88 @@ export interface PortainerRegisterInput {
   gitCredKey?: string | null;
   variables: ReplicatorVariable[];
   fixedPorts?: ReplicatorFixedPort[];
+}
+
+// ── Step 2: adopt in place ───────────────────────────────────────────
+
+/**
+ * Where an adopt run is:
+ * checking → backing-up → copying → removing (the stack is deleted in Portainer)
+ * → checking-volumes (→ restoring-volumes) → deploying → verifying → done.
+ * On a failure after the delete: rolling-back → rolled-back (the stack is back in
+ * Portainer), or failed when even that didn't work.
+ */
+export type PortainerAdoptStep =
+  | 'checking' | 'backing-up' | 'copying' | 'removing' | 'checking-volumes' | 'restoring-volumes'
+  | 'deploying' | 'verifying' | 'done' | 'rolling-back' | 'rolled-back' | 'failed';
+
+export interface PortainerAdoptCheck {
+  id: string;
+  label: string;
+  status: 'ok' | 'warn' | 'fail';
+  detail?: string;
+}
+
+/** What an adopt would do, for the confirm screen. Nothing changes to produce it. */
+export interface PortainerAdoptPlan {
+  instanceId: string;
+  stackId: number;
+  stackName: string;
+  /** The compose project, which the App Replicator deployment keeps. */
+  project: string;
+  appId: string;
+  appName: string;
+  target: { instanceId: string; name: string } | null;
+  /** Backup repositories the safety backup can go to; `repoTargetId` is the suggestion. */
+  repoTargets: { id: string; name: string }[];
+  repoTargetId: string | null;
+  /** True when this stack already has a backup policy (its repository is used). */
+  hasBackupPolicy: boolean;
+  containers: number;
+  volumes: string[];
+  /** Portainer's own folder for the stack on the host, when containers bind into it. */
+  portainerFolder: string | null;
+  /** Where that folder is copied before Portainer deletes it. */
+  copyTo: string | null;
+  /** Host ports the deployment will publish (the same ones the stack uses now). */
+  ports: number[];
+  checks: PortainerAdoptCheck[];
+  /** False while any check fails. */
+  canStart: boolean;
+}
+
+export interface PortainerAdoptInput {
+  /** The app registered from this stack (defaults to the one recorded on import). */
+  appId?: string;
+  /** Backup repository for the safety backup (ignored when a policy already exists). */
+  repoTargetId?: string;
+  /** Must equal the Portainer stack name. */
+  confirm: string;
+}
+
+export interface PortainerAdoptRun {
+  id: string;
+  appId: string;
+  appName?: string;
+  deploymentId: string | null;
+  portainerInstanceId: string;
+  stackId: number;
+  stackName: string;
+  targetInstanceId: string;
+  targetName?: string;
+  project: string;
+  step: PortainerAdoptStep;
+  status: 'running' | 'success' | 'error';
+  message: string | null;
+  snapshotId: string | null;
+  copiedFrom: string | null;
+  copiedTo: string | null;
+  /** The stack was deleted in Portainer and is not back there (yet). */
+  portainerRemoved: boolean;
+  /** Set when a failed run can still put the stack back in Portainer by hand. */
+  canPutBack: boolean;
+  durationMs: number | null;
+  startedAt: string;
+  finishedAt: string | null;
+  log?: string | null;
 }

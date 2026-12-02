@@ -66,9 +66,10 @@ export interface PortainerDockerInfo {
 }
 
 /**
- * Minimal read-only Portainer API client. Phase 1 of the importer only reads:
- * environments, stacks, a stack's compose file, and each environment's Docker
- * engine id (to match it to one of Cerebro's own Docker connectors).
+ * Minimal Portainer API client. The importer reads environments, stacks, a
+ * stack's compose file, and each environment's Docker engine id (to match it to
+ * one of Cerebro's own Docker connectors). The only writes are the two an adopt
+ * in place needs: delete the stack, and put it back if the adopt rolls back.
  */
 export class PortainerApi {
   constructor(private readonly auth: PortainerAuth) {}
@@ -107,9 +108,40 @@ export class PortainerApi {
     return this.get<PortainerDockerInfo>(`/api/endpoints/${encodeURIComponent(String(endpointId))}/docker/info`);
   }
 
+  // ── writes (adopt in place only: docs/portainer-import.md) ─────────
+
+  /**
+   * Delete a stack. Portainer runs `docker compose down` on its project (volumes
+   * are left alone) and removes the stack's folder under /data/compose/<id>.
+   */
+  async deleteStack(id: number, endpointId: number): Promise<void> {
+    await this.request('DELETE', `/api/stacks/${encodeURIComponent(String(id))}?endpointId=${encodeURIComponent(String(endpointId))}`, undefined, 180_000);
+  }
+
+  /**
+   * Create a standalone (Compose) stack from compose text — how Cerebro puts a
+   * stack back in Portainer when an adopt is rolled back. Portainer 2.19+ has
+   * /api/stacks/create/standalone/string; older versions take POST /api/stacks.
+   */
+  async createStandaloneStack(endpointId: number, name: string, compose: string, env: { name: string; value: string }[]): Promise<PortainerStack> {
+    const ep = encodeURIComponent(String(endpointId));
+    try {
+      return await this.request<PortainerStack>('POST', `/api/stacks/create/standalone/string?endpointId=${ep}`,
+        { name, stackFileContent: compose, env, fromAppTemplate: false }, 600_000);
+    } catch (err) {
+      if (!(err instanceof PortainerApiError) || (err.status !== 404 && err.status !== 405)) throw err;
+      return this.request<PortainerStack>('POST', `/api/stacks?type=2&method=string&endpointId=${ep}`,
+        { Name: name, StackFileContent: compose, Env: env }, 600_000);
+    }
+  }
+
   // ── transport ─────────────────────────────────────────────────────
 
-  private async get<T>(path: string): Promise<T> {
+  private get<T>(path: string): Promise<T> {
+    return this.request<T>('GET', path);
+  }
+
+  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown, timeoutMs = 20000): Promise<T> {
     let url: URL;
     try {
       url = new URL(path, this.baseUrl());
@@ -118,13 +150,18 @@ export class PortainerApi {
     }
     const isHttps = url.protocol === 'https:';
     const transport = isHttps ? https : http;
+    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), 'utf8');
     const options: https.RequestOptions = {
-      method: 'GET',
+      method,
       hostname: url.hostname,
       port: url.port || (isHttps ? 443 : 80),
       path: url.pathname + url.search,
-      headers: { Accept: 'application/json', 'X-API-Key': this.auth.apiToken },
-      timeout: 20000,
+      headers: {
+        Accept: 'application/json',
+        'X-API-Key': this.auth.apiToken,
+        ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.length) } : {}),
+      },
+      timeout: timeoutMs,
       ...(isHttps && this.auth.insecureSkipVerify ? { rejectUnauthorized: false } : {}),
     };
 
@@ -144,7 +181,7 @@ export class PortainerApi {
         if (err instanceof PortainerApiError) return reject(err);
         reject(new PortainerApiError(friendly(err)));
       });
-      req.end();
+      req.end(payload);
     });
 
     if (status === 401 || status === 403) {

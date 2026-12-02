@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff } from 'lucide-react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
@@ -7,6 +7,7 @@ import type {
   DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount, ReplicatorDeleteResult,
   RemovedReplicatorDeployment, RestoreRemovedResult,
   PortainerStackList, PortainerStackSummary, PortainerImportDraft, PortainerEnvEntry,
+  PortainerAdoptPlan, PortainerAdoptRun, PortainerAdoptStep,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
@@ -103,6 +104,7 @@ export function Replicator() {
   const [deployFor, setDeployFor] = useState<ReplicatorApp | null>(null);
   const [deployPrefill, setDeployPrefill] = useState<DeployPrefill | undefined>(undefined);
   const [importing, setImporting] = useState(false);
+  const [adoptFor, setAdoptFor] = useState<AdoptTarget | null>(null);
   const [refreshFor, setRefreshFor] = useState<ReplicatorApp | null>(null);
   const [composeFor, setComposeFor] = useState<ReplicatorApp | null>(null);
   const [editFor, setEditFor] = useState<{ app: ReplicatorApp; d: ReplicatorDeployment } | null>(null);
@@ -282,7 +284,15 @@ export function Replicator() {
           onClose={() => setImporting(false)}
           onRegistered={() => { void refresh(); }}
           onDeployCopy={(app, prefill) => { setImporting(false); setDeployPrefill(prefill); setDeployFor(app); void refresh(); }}
+          onAdopt={(t) => { setImporting(false); setAdoptFor(t); void refresh(); }}
           setErr={setErr}
+        />
+      )}
+      {adoptFor && (
+        <PortainerAdoptDialog
+          target={adoptFor}
+          onClose={() => { setAdoptFor(null); void refresh(); }}
+          onChanged={() => { void refresh(); }}
         />
       )}
       {deployFor && (
@@ -2356,6 +2366,193 @@ function VarField({ v, value, usedPorts, onChange, placeholder, hideRequired }: 
 
 // ── Import from Portainer (docs/portainer-import.md) ────────────────
 
+/** Which Portainer stack to adopt, and the app registered from it. */
+interface AdoptTarget { instanceId: string; stackId: number; stackName: string; appId?: string }
+
+const ADOPT_STATUS: Record<'running' | 'done' | 'rolled-back' | 'failed', { label: string; cls: string }> = {
+  running: { label: 'Running', cls: 'bg-amber-500/15 text-amber-400' },
+  done: { label: 'Adopted', cls: 'bg-emerald-500/15 text-emerald-400' },
+  'rolled-back': { label: 'Rolled back', cls: 'bg-sky-500/15 text-sky-400' },
+  failed: { label: 'Failed', cls: 'bg-destructive/15 text-destructive' },
+};
+
+/** The steps of a run, in order, as the progress list shows them. */
+const ADOPT_STEPS: { id: PortainerAdoptStep; label: string }[] = [
+  { id: 'backing-up', label: 'Safety backup' },
+  { id: 'copying', label: "Copy data out of Portainer's folder" },
+  { id: 'removing', label: 'Delete the stack in Portainer' },
+  { id: 'checking-volumes', label: 'Check the named volumes are still there' },
+  { id: 'deploying', label: 'Deploy with App Replicator' },
+  { id: 'verifying', label: 'Health check' },
+];
+
+/**
+ * Adopt in place: show the checks and what will happen, take the typed stack name,
+ * then follow the run (safety backup → copy → delete in Portainer → deploy →
+ * health check, rolling back into Portainer if anything after the delete fails).
+ */
+function PortainerAdoptDialog({ target, onClose, onChanged }: {
+  target: AdoptTarget;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [plan, setPlan] = useState<PortainerAdoptPlan | null>(null);
+  const [repoTargetId, setRepoTargetId] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [run, setRun] = useState<PortainerAdoptRun | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function loadPlan(repo = repoTargetId) {
+    setErr(null);
+    try {
+      const p = await api.post<PortainerAdoptPlan>('/api/replicator/adopt/plan', {
+        instanceId: target.instanceId, stackId: target.stackId, appId: target.appId, repoTargetId: repo || undefined,
+      });
+      setPlan(p); setRepoTargetId(p.repoTargetId ?? '');
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not check the stack.'); }
+  }
+  useEffect(() => { void loadPlan(''); }, []);
+
+  // Follow a running adopt.
+  useEffect(() => {
+    if (!run || run.status !== 'running') return;
+    const t = setInterval(() => {
+      void api.get<PortainerAdoptRun>(`/api/replicator/adopt/runs/${run.id}`).then((r) => {
+        setRun(r);
+        if (r.status !== 'running') onChanged();
+      }).catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(t);
+  }, [run?.id, run?.status]);
+
+  async function start() {
+    if (!plan) return;
+    setBusy(true); setErr(null);
+    try {
+      setRun(await api.post<PortainerAdoptRun>('/api/replicator/adopt/start', {
+        instanceId: target.instanceId, stackId: target.stackId, appId: plan.appId, repoTargetId: repoTargetId || undefined, confirm,
+      }));
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not start.'); }
+    finally { setBusy(false); }
+  }
+
+  async function putBack() {
+    if (!run) return;
+    setBusy(true); setErr(null);
+    try { setRun(await api.post<PortainerAdoptRun>(`/api/replicator/adopt/runs/${run.id}/put-back`, {})); onChanged(); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'Put back failed.'); }
+    finally { setBusy(false); }
+  }
+
+  const running = run?.status === 'running';
+  const status = run ? (running ? 'running' : run.step === 'done' ? 'done' : run.step === 'rolled-back' ? 'rolled-back' : 'failed') : null;
+  const steps = ADOPT_STEPS.filter((st) => st.id !== 'copying' || plan?.portainerFolder || run?.copiedFrom);
+  const at = run ? ADOPT_STEPS.findIndex((st) => st.id === (run.step === 'restoring-volumes' ? 'checking-volumes' : run.step)) : -1;
+
+  return (
+    <Dialog open onClose={running ? () => undefined : onClose} size="lg"
+      title={`Adopt ${target.stackName} in place`}
+      description="Cerebro takes over this running stack from Portainer: same host, same project name, so the same volumes and ports. Portainer no longer manages it afterwards."
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose} disabled={running}>{run && !running ? 'Close' : 'Cancel'}</Button>
+          {run?.canPutBack && <Button variant="outline" onClick={putBack} disabled={busy}><Undo2 className="h-4 w-4" /> Put back in Portainer</Button>}
+          {!run && (
+            <Button variant="destructive" onClick={start} disabled={busy || !plan?.canStart || confirm.trim() !== target.stackName}>
+              {busy ? 'Starting…' : 'Adopt now'}
+            </Button>
+          )}
+        </>
+      }>
+      <div className="space-y-4 text-sm">
+        {err && <p className="text-destructive">{err}</p>}
+        {!plan && !err && <p className="text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Checking the stack…</p>}
+
+        {plan && !run && (
+          <>
+            <ul className="space-y-1">
+              {plan.checks.map((c) => (
+                <li key={c.id} className="flex items-start gap-2">
+                  {c.status === 'ok' ? <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0 text-emerald-400" />
+                    : c.status === 'warn' ? <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
+                      : <XCircle className="h-4 w-4 mt-0.5 shrink-0 text-destructive" />}
+                  <span><span className="font-medium">{c.label}</span>{c.detail ? <span className="text-muted-foreground"> · {c.detail}</span> : null}</span>
+                </li>
+              ))}
+            </ul>
+
+            {!plan.hasBackupPolicy && plan.repoTargets.length > 1 && (
+              <div className="max-w-sm">
+                <Label>Safety backup goes to</Label>
+                <select className={selectCls} value={repoTargetId} onChange={(e) => { setRepoTargetId(e.target.value); void loadPlan(e.target.value); }}>
+                  {plan.repoTargets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              </div>
+            )}
+
+            <div className="rounded-md border border-border/60 p-3 space-y-1.5">
+              <p className="font-medium">What happens</p>
+              <ol className="list-decimal pl-5 space-y-1 text-muted-foreground">
+                <li>Back up the stack{plan.volumes.length ? ` (${plan.volumes.length} volume${plan.volumes.length > 1 ? 's' : ''}${plan.portainerFolder ? ' and its folder in Portainer' : ''})` : ''}. If this fails, nothing changes.</li>
+                {plan.portainerFolder && <li>Copy <code>{plan.portainerFolder}</code> to <code>{plan.copyTo}</code>, because Portainer deletes its folder with the stack.</li>}
+                <li>Delete <span className="font-medium text-foreground">{plan.stackName}</span> in Portainer. <span className="text-amber-400">The app is down from here until the new deployment is up.</span> Named volumes are kept.</li>
+                <li>Deploy it as <code>{plan.project}</code> on {plan.target?.name ?? 'the same host'} with Portainer's values{plan.ports.length ? `, on port${plan.ports.length > 1 ? 's' : ''} ${plan.ports.join(', ')}` : ''}.</li>
+                <li>Wait until every container is up and healthy. If the deploy or health check fails, Cerebro removes it and creates the stack in Portainer again.</li>
+              </ol>
+            </div>
+
+            <div className="max-w-sm">
+              <Label>Type <span className="font-mono">{target.stackName}</span> to confirm</Label>
+              <Input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={target.stackName} disabled={!plan.canStart} />
+            </div>
+          </>
+        )}
+
+        {run && (
+          <>
+            <ul className="space-y-1">
+              {steps.map((st) => {
+                const i = ADOPT_STEPS.findIndex((x) => x.id === st.id);
+                const done = status === 'done' || (at > i);
+                const current = running && at === i;
+                const failedHere = !running && status !== 'done' && at === i;
+                return (
+                  <li key={st.id} className="flex items-center gap-2">
+                    {done ? <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                      : current ? <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                        : failedHere ? <XCircle className="h-4 w-4 text-destructive" />
+                          : <Circle className="h-4 w-4 text-muted-foreground" />}
+                    <span className={done || current ? '' : 'text-muted-foreground'}>
+                      {st.label}{st.id === 'checking-volumes' && run.step === 'restoring-volumes' ? ' (restoring from the backup)' : ''}
+                    </span>
+                  </li>
+                );
+              })}
+              {(run.step === 'rolling-back' || run.step === 'rolled-back') && (
+                <li className="flex items-center gap-2">
+                  {run.step === 'rolling-back' ? <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> : <Undo2 className="h-4 w-4 text-sky-400" />}
+                  <span>Put the stack back in Portainer</span>
+                </li>
+              )}
+            </ul>
+            {status && (
+              <p className={`rounded px-2 py-1 ${ADOPT_STATUS[status].cls}`}>
+                {run.message ?? (running ? 'Working… you can leave this open; it carries on if you close the page.' : '')}
+              </p>
+            )}
+            {run.log && (
+              <pre className="max-h-64 overflow-auto rounded-md bg-muted/40 p-2 text-xs whitespace-pre-wrap">
+                {run.log.split('\n').map((l) => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, '')).join('\n')}
+              </pre>
+            )}
+          </>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
 const IMPORT_STATE: Record<PortainerStackSummary['state'], { label: string; cls: string }> = {
   ready: { label: 'Ready', cls: 'bg-emerald-500/15 text-emerald-400' },
   needs_input: { label: 'Needs input', cls: 'bg-amber-500/15 text-amber-400' },
@@ -2389,11 +2586,12 @@ const ENV_USE: Record<PortainerEnvEntry['use'], string> = {
  * Never touches the running stack; "Deploy a copy" opens the normal Deploy dialog
  * with the stack's values carried over.
  */
-function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, setErr }: {
+function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, onAdopt, setErr }: {
   gitSecrets: SecretSummary[];
   onClose: () => void;
   onRegistered: () => void;
   onDeployCopy: (app: ReplicatorApp, prefill: DeployPrefill) => void;
+  onAdopt: (t: AdoptTarget) => void;
   setErr: (s: string | null) => void;
 }) {
   const [list, setList] = useState<PortainerStackList | null>(null);
@@ -2411,12 +2609,21 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
   const [busy, setBusy] = useState(false);
   const [localErr, setLocalErr] = useState<string | null>(null);
 
+  const [runs, setRuns] = useState<PortainerAdoptRun[]>([]);
   async function load() {
     setLocalErr(null);
+    void api.get<PortainerAdoptRun[]>('/api/replicator/adopt/runs?limit=5').then(setRuns).catch(() => undefined);
     try { setList(await api.get<PortainerStackList>('/api/replicator/import/portainer/stacks')); }
     catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Could not read Portainer.'); setList({ stacks: [], errors: [], noConnectors: false }); }
   }
   useEffect(() => { void load(); }, []);
+
+  async function putBack(r: PortainerAdoptRun) {
+    setBusy(true); setLocalErr(null);
+    try { await api.post(`/api/replicator/adopt/runs/${r.id}/put-back`, {}); await load(); }
+    catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Put back failed.'); }
+    finally { setBusy(false); }
+  }
 
   async function open(s: PortainerStackSummary, credKey = gitCredKey) {
     setPick(s); setBusy(true); setLocalErr(null); setErr(null);
@@ -2485,7 +2692,7 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
     <Dialog open onClose={onClose} size="lg"
       title={step === 'list' ? 'Import from Portainer' : step === 'review' ? `Import ${draft!.stack.name}` : 'Imported'}
       description={step === 'list'
-        ? 'Pick a stack Portainer deploys. Cerebro reads its compose, env and Git settings and drafts an App Replicator app for you to review. Nothing in Portainer or on the host changes.'
+        ? 'Pick a stack Portainer deploys. Cerebro reads its compose, env and Git settings and drafts an App Replicator app for you to review. Nothing in Portainer or on the host changes unless you choose Adopt and confirm it.'
         : step === 'review'
           ? `From ${draft!.stack.instanceName} · ${draft!.stack.endpointName}${draft!.stack.target ? ` → ${draft!.stack.target.name}` : ''}. Registering only adds the app to the catalog; the Portainer stack keeps running.`
           : undefined}
@@ -2496,6 +2703,11 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
           {step === 'review' && (composeDirty
             ? <Button onClick={reread} disabled={busy}>{busy ? 'Reading…' : 'Re-read compose'}</Button>
             : <Button onClick={register} disabled={busy || blocked}>{busy ? 'Registering…' : 'Register app'}</Button>)}
+          {step === 'done' && registered && pick && draft?.stack.target && (
+            <Button variant="outline" onClick={() => onAdopt({ instanceId: pick.instanceId, stackId: pick.stackId, stackName: pick.name, appId: registered.id })}>
+              <Truck className="h-4 w-4" /> Adopt in place…
+            </Button>
+          )}
           {step === 'done' && registered && (
             <Button onClick={() => onDeployCopy(registered, prefillFor(registered))}><Rocket className="h-4 w-4" /> Deploy a copy…</Button>
           )}
@@ -2515,6 +2727,26 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
           <div className="space-y-4">
             {list.errors.map((e) => <p key={e.instanceId} className="text-xs text-destructive">⚠ {e.instanceName}: {e.message}</p>)}
             {!list.stacks.length && !list.errors.length && <p className="text-sm text-muted-foreground">No stacks found in Portainer.</p>}
+            {runs.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Recent adoptions</p>
+                {runs.map((r) => (
+                  <div key={r.id} className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm">
+                    <span className="min-w-0">
+                      <span className="font-medium">{r.stackName}</span>
+                      <span className="text-xs text-muted-foreground"> · {r.targetName ?? 'host'} · {new Date(r.startedAt).toLocaleString()}</span>
+                      {r.message && <span className="block text-xs text-muted-foreground">{r.message}</span>}
+                    </span>
+                    <span className="shrink-0 flex items-center gap-2">
+                      {r.canPutBack && <Button size="sm" variant="outline" disabled={busy} onClick={() => void putBack(r)}><Undo2 className="h-4 w-4" /> Put back in Portainer</Button>}
+                      <span className={`rounded px-2 py-0.5 text-xs ${ADOPT_STATUS[r.status === 'running' ? 'running' : r.step === 'done' ? 'done' : r.step === 'rolled-back' ? 'rolled-back' : 'failed'].cls}`}>
+                        {ADOPT_STATUS[r.status === 'running' ? 'running' : r.step === 'done' ? 'done' : r.step === 'rolled-back' ? 'rolled-back' : 'failed'].label}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             {groups.map(([inst, stacks]) => (
               <div key={inst} className="space-y-1.5">
                 <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{inst}</p>
@@ -2522,9 +2754,10 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                   const st = IMPORT_STATE[s.state];
                   const disabled = busy || s.state === 'unsupported';
                   return (
-                    <button key={`${s.instanceId}:${s.stackId}`} type="button" disabled={disabled}
+                    <div key={`${s.instanceId}:${s.stackId}`} className="flex items-stretch gap-2">
+                    <button type="button" disabled={disabled}
                       onClick={() => { setGitCredKey(''); void open(s, ''); }}
-                      className="w-full text-left flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm hover:bg-muted/40 disabled:opacity-60 disabled:hover:bg-transparent">
+                      className="flex-1 min-w-0 text-left flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm hover:bg-muted/40 disabled:opacity-60 disabled:hover:bg-transparent">
                       <span className="min-w-0">
                         <span className="font-medium">{s.name}</span>
                         <span className="text-xs text-muted-foreground">
@@ -2538,6 +2771,14 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                         {busy && pick?.stackId === s.stackId && pick.instanceId === s.instanceId ? <Loader2 className="h-3 w-3 animate-spin" /> : st.label}
                       </span>
                     </button>
+                    {s.state === 'imported' && s.importedAppId && (
+                      <Button variant="outline" size="sm" className="h-auto shrink-0" disabled={busy}
+                        title="Let Cerebro run this stack instead of Portainer, on the same host with the same data"
+                        onClick={() => onAdopt({ instanceId: s.instanceId, stackId: s.stackId, stackName: s.name, appId: s.importedAppId })}>
+                        <Truck className="h-4 w-4" /> Adopt…
+                      </Button>
+                    )}
+                    </div>
                   );
                 })}
               </div>
@@ -2644,7 +2885,8 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
             <p className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-400" /> Registered <span className="font-medium">{registered.name}</span> in App Replicator.</p>
             <p className="text-muted-foreground">
               The Portainer stack is untouched and still running. "Deploy a copy" starts a second instance under a new name with the
-              values from Portainer, so you can try it side by side. Taking over the running stack itself (adopt in place) comes in the next step of this feature.
+              values from Portainer, so you can try it side by side. "Adopt in place" moves the running stack itself over to App Replicator
+              instead: same host, same data and ports, after a safety backup.
             </p>
             {sharedBinds.length > 0 && (
               <p className="text-amber-400 text-xs">
