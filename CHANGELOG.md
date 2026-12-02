@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Adopt a Portainer stack in place** (App Replicator, step 2 of 3, docs/portainer-import.md).
+  **Adopt…** on an imported stack hands it from Portainer to App Replicator on the same host,
+  keeping its project name (so its volumes) and its ports. Checks run first; then, after you type
+  the stack name: a safety backup, data in Portainer's own stack folder copied to
+  `<stacks dir>/<project>-data`, the stack deleted in Portainer, missing volumes restored from the
+  backup, a deploy with Portainer's values, and a health check. If the deploy or health check
+  fails, Cerebro removes the deployment and creates the stack in Portainer again. One at a time;
+  **Put back in Portainer** for an interrupted run. The Portainer connector now writes only for
+  this. Migration `0066_replicator_adopt_run`.
+
 - **Known-CVE checks for PHP, Home Assistant, Jellyfin, Technitium and cloudflared.** Posture now
   looks up the versions these report in NVD, like it already did for Proxmox, NPM, Nextcloud and
   UniFi. PHP is the version Nextcloud runs on, which closes a gap: PHP from a PPA (such as

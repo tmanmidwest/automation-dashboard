@@ -1600,3 +1600,48 @@ model PlumbingUpdate {
 
   @@index([instanceId, startedAt])
 }
+
+/// One "adopt in place" of a Portainer stack (docs/portainer-import.md, step 2):
+/// Cerebro backs the stack up, moves its data out of Portainer's folder, deletes the
+/// stack in Portainer and deploys it again as an App Replicator deployment under the
+/// same project name, so its named volumes are reused. On failure it puts the stack
+/// back in Portainer from `savedCompose` + `savedEnv`.
+model ReplicatorAdoptRun {
+  id                  String  @id @default(cuid())
+  appId               String
+  /// The App Replicator deployment created for the stack (null until the deploy starts).
+  deploymentId        String?
+  portainerInstanceId String
+  /// Portainer's stack id/name and environment at the start.
+  stackId             Int
+  stackName           String
+  endpointId          Int
+  /// The Cerebro Docker connector the stack runs on, and its compose project name.
+  targetInstanceId    String
+  project             String
+  repoTargetId        String?
+  /// checking | backing-up | copying | removing | checking-volumes | restoring-volumes
+  /// | deploying | verifying | done | rolling-back | rolled-back | failed.
+  step                String  @default("checking")
+  /// running | success | error.
+  status              String
+  message             String?
+  log                 String?
+  snapshotId          String?
+  /// The compose + env to recreate the stack in Portainer with (relative binds
+  /// already pointed at the copied data), kept until the run is settled.
+  savedCompose        String?
+  savedEnv            Json?
+  /// Portainer's stack folder on the host and where its contents were copied.
+  copiedFrom          String?
+  copiedTo            String?
+  /// True once the stack was deleted in Portainer; newStackId once it was put back.
+  portainerRemoved    Boolean @default(false)
+  newStackId          Int?
+  actor               String?
+  durationMs          Int?
+  startedAt           DateTime  @default(now())
+  finishedAt          DateTime?
+
+  @@index([startedAt])
+}

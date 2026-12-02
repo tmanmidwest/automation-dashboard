@@ -3,8 +3,8 @@
 Move stacks that Portainer still deploys over to App Replicator. Design doc:
 <https://claude.ai/artifact/9Wq5ZunAQo56yNYv2wrR8F>.
 
-Built in three steps. **Step 1 (this) only reads and registers**: nothing in Portainer, and
-nothing on a Docker host, is changed.
+Built in three steps. Step 1 only reads and registers. **Step 2 (adopt in place)** is the first
+that changes a running stack, one stack at a time, after a typed confirm.
 
 | Step | Delivers | Changes running stacks? |
 | --- | --- | --- |
@@ -79,6 +79,59 @@ As a safety net for everyone, a first deploy now refuses a deployment name whose
 already exists on the host and wasn't deployed by Cerebro, because `up` under the same name would
 take over the other stack's containers.
 
+## Adopt in place (step 2)
+
+**Adopt…** (on an imported stack in the Import dialog, or **Adopt in place…** right after
+registering) hands a running Portainer stack over to App Replicator on the same host. It keeps the
+Compose project name, so the named volumes carry over, and the same host ports, so routes and
+bookmarks keep working. Portainer no longer has the stack afterwards.
+
+The dialog runs these checks first (nothing changes while it does):
+
+| Check | Fails when |
+| --- | --- |
+| App registered | No app was imported from this stack (or the app given wasn't). |
+| Host in Cerebro | The Portainer environment doesn't match a Docker connector, or that connector has no SSH. |
+| Stack running | No containers of the project are found (stopped in Portainer, or a project name App Replicator can't use, e.g. upper case). Non-running containers are a warning. |
+| Name free | A deployment with that project name already exists on the host. |
+| Values | The app requires a variable Portainer has no value for. |
+| Ports | Something other than this stack holds one of its host ports. |
+| Data in Portainer's folder | Containers bind into `…/compose/<id>/` and the app deploys from Git (Cerebro can't repoint a repo's compose), the app's compose doesn't point there, or the copy destination already has files. |
+| Safety backup | No backup repository exists. |
+
+Then, after you type the stack name:
+
+1. **Safety backup.** The stack's own backup policy if it has one, else a one-off disabled policy
+   (secret mode raw, including the binds under Portainer's folder; deleted afterwards). The
+   compose sent with it is Portainer's. A failed or incomplete backup stops here; nothing changed.
+2. **Copy Portainer's folder** (when containers bind into it) to `<stacksDir>/<project>-data`
+   with a throwaway container of the repository's helper image (`cp -a`, then file counts are
+   compared). The app's compose is repointed at the copy.
+3. **Delete the stack in Portainer** (`DELETE /api/stacks/{id}`; Portainer runs `compose down`,
+   which keeps volumes, and removes its folder). The app is down from here. If Portainer refuses
+   and still has the stack, the run stops and any stopped containers are started again.
+   Containers Portainer left behind are removed (volumes kept).
+4. **Check the named volumes** still exist. Any that don't are restored from the safety snapshot
+   (data-only restore) before the deploy.
+5. **Deploy** with App Replicator under the stack's name, with Portainer's env split into values,
+   secrets (vault), host ports and extra env, exactly as Deploy a copy does.
+6. **Health check**: every container running (and healthy where it has a check), twice in a row,
+   within 5 minutes. All running but some checks not yet green is kept, with a warning.
+
+If step 5 or 6 fails, Cerebro **rolls back**: it removes the new deployment (`compose down`, no
+`-v`) and creates the stack in Portainer again (`POST /api/stacks/create/standalone/string`, or
+`POST /api/stacks?type=2&method=string` on older Portainer) from Portainer's own compose, with
+relative binds pointed at the copy and the original env. The app's import record then points at
+the new Portainer stack id, so you can adopt again after fixing the cause. A Git-linked stack comes
+back as a web-editor stack with the same compose.
+
+If a run is interrupted (Cerebro restarted) or the rollback itself fails, the run is marked
+failed and **Put back in Portainer** appears in Recent adoptions. One adopt runs at a time.
+
+The first adopt is the test of the one assumption that couldn't be checked offline: that
+Portainer's delete keeps named volumes. Step 4 covers it either way, but try it first on a stack
+you don't mind being down for a few minutes.
+
 ## Surface
 
 - `GET /api/replicator/import/portainer/stacks` (replicator:read)
@@ -86,6 +139,13 @@ take over the other stack's containers.
 - `POST /api/replicator/import/portainer/:instanceId/stacks/:stackId/register` (replicator:write, session only)
 - MCP/assistant tool `list_portainer_stacks` (replicator:read)
 - Migration `0061_replicator_imported_from` adds `ReplicatorApp.importedFrom` (JSON).
+- `POST /api/replicator/adopt/plan` `{ instanceId, stackId, appId?, repoTargetId? }` (replicator:write, session only; reads only)
+- `POST /api/replicator/adopt/start` `{ instanceId, stackId, appId?, repoTargetId?, confirm }` (replicator:write, session only)
+- `GET /api/replicator/adopt/runs`, `GET /api/replicator/adopt/runs/:id` (replicator:read)
+- `POST /api/replicator/adopt/runs/:id/put-back` (replicator:write, session only)
+- Migration `0066_replicator_adopt_run` adds `ReplicatorAdoptRun`. Audit actions
+  `replicator.adopt_started`, `replicator.adopt`, `replicator.adopt_failed`, `replicator.adopt_put_back`.
 
 Code: `apps/server/src/connectors/portainer/`, `apps/server/src/app-replicator/portainer-import.service.ts`,
-`apps/server/src/app-replicator/portainer-compose.ts`, `PortainerImportDialog` in `apps/web/src/pages/Replicator.tsx`.
+`apps/server/src/app-replicator/portainer-compose.ts`, `apps/server/src/replicator-adopt/`,
+`PortainerImportDialog` and `PortainerAdoptDialog` in `apps/web/src/pages/Replicator.tsx`.

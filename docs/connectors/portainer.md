@@ -1,6 +1,6 @@
 # Portainer connector
 
-Read-only. Lists a Portainer instance's **Stacks** and **Environments**, and feeds App Replicator →
+Lists a Portainer instance's **Stacks** and **Environments**, and feeds App Replicator →
 **Import from Portainer** ([portainer-import.md](../portainer-import.md)).
 
 | Field | Notes |
@@ -9,4 +9,7 @@ Read-only. Lists a Portainer instance's **Stacks** and **Environments**, and fee
 | Access token | My account → Access tokens. Sent as `X-API-Key`. Admin user recommended. |
 | Accept self-signed certificate | Off by default. Turn on only for Portainer's built-in self-signed certificate on :9443. |
 
-Only `GET` requests are sent; Cerebro never deploys, stops or deletes anything in Portainer.
+Cerebro only reads, with one exception: **adopt in place** (App Replicator, after you type the
+stack name) deletes that one stack in Portainer, and creates it again if the adopt rolls back. The
+token's user therefore needs rights to delete and create stacks on that environment (an admin has
+them).

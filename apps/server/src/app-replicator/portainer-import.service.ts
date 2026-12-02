@@ -220,6 +220,31 @@ export class PortainerImportService {
     return app;
   }
 
+  /**
+   * One stack with its client and summary (host match included) — what the adopt
+   * in place flow (replicator-adopt/) starts from. Reads only.
+   */
+  async locate(instanceId: string, stackId: number): Promise<{ api: PortainerApi; stack: PortainerStack; summary: PortainerStackSummary; compose: string }> {
+    const inst = await this.portainerOrThrow(instanceId);
+    const api = await this.apiFor(inst);
+    const stack = await api.stack(stackId).catch((e) => {
+      throw new NotFoundException(e instanceof Error ? `That stack is no longer in Portainer: ${e.message}` : 'That stack is no longer in Portainer.');
+    });
+    const [eps, hosts, imported, compose] = await Promise.all([
+      api.endpoints().catch(() => [] as PortainerEndpoint[]),
+      this.dockerHosts(),
+      this.importedIndex(),
+      api.stackFile(stackId).catch(() => ''),
+    ]);
+    const engineIds = await this.engineIds(api, [stack.EndpointId]);
+    return { api, stack, summary: this.summarize(inst, stack, eps, engineIds, hosts, imported), compose };
+  }
+
+  /** A Portainer client for an instance (used to put a stack back after an adopt). */
+  async clientFor(instanceId: string): Promise<PortainerApi> {
+    return this.apiFor(await this.portainerOrThrow(instanceId));
+  }
+
   // ── Helpers ────────────────────────────────────────────────────────
 
   private summarize(
