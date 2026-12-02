@@ -12,9 +12,10 @@ export class ReplicatorAdoptController {
   @Post('plan')
   @RequirePermissions('replicator:write')
   @SessionOnly()
-  plan(@Body() body: { instanceId: string; stackId: number; appId?: string; repoTargetId?: string; destInstanceId?: string | null; copyBinds?: boolean }) {
+  plan(@Body() body: { instanceId: string; stackId: number; appId?: string; repoTargetId?: string; destInstanceId?: string | null; copyBinds?: boolean; unmanagedRoutes?: string[] }) {
     return this.adopt.plan(String(body?.instanceId ?? ''), Number(body?.stackId), {
       appId: body?.appId, repoTargetId: body?.repoTargetId, destInstanceId: body?.destInstanceId, copyBinds: !!body?.copyBinds,
+      unmanagedRoutes: Array.isArray(body?.unmanagedRoutes) ? body.unmanagedRoutes.map(String) : undefined,
     });
   }
 

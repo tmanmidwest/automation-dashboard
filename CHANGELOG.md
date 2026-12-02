@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Adopts carry existing Cloudflare tunnel and NPM routes along** (App Replicator, Import from
+  Portainer → Adopt). Cerebro finds routes that already point at the stack's host and ports, points
+  them at the new host on a move (and back if it rolls back), and makes the ones you keep ticked the
+  deployment's own routes. **Ingress → Find existing routes** does the same for any deployment.
+  Routes by container name and path rules are flagged and left alone. See docs/portainer-import.md.
 - **Moving a stack to a different kind of host is checked first** (App Replicator, Import from
   Portainer → Adopt → Run it on). Before a move, Cerebro checks that every image has a build for the
   new host's CPU (an x86 VM to a Raspberry Pi, say), that images built on the old host can be

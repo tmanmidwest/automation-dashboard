@@ -6,7 +6,7 @@
  * connector, drafts an App Replicator app from it for review, and registers it.
  * Nothing here stops, deletes or changes a running stack.
  */
-import type { IntrospectResult, ReplicatorFixedPort, ReplicatorVariable } from './replicator';
+import type { IntrospectResult, ReplicatorFixedPort, ReplicatorFoundRoute, ReplicatorVariable } from './replicator';
 
 /** Where an imported app came from. Stored on the app (`ReplicatorApp.importedFrom`). */
 export interface ReplicatorImportSource {
@@ -240,6 +240,13 @@ export interface PortainerAdoptPlan {
   copyTo: string | null;
   /** Host ports the deployment will publish (the same ones the stack uses now). */
   ports: number[];
+  /**
+   * Existing Cloudflare tunnel routes / NPM proxy hosts pointing at the stack. A move
+   * re-points them to the new host once it's healthy; after the adopt, the ones not in
+   * `unmanagedRoutes` become the deployment's own routes.
+   */
+  routes: ReplicatorFoundRoute[];
+  unmanagedRoutes: string[];
   checks: PortainerAdoptCheck[];
   /** False while any check fails. */
   canStart: boolean;
@@ -256,6 +263,8 @@ export interface PortainerAdoptInput {
   destInstanceId?: string | null;
   /** move: also copy the stack's other bind folders to the new host (same paths). */
   copyBinds?: boolean;
+  /** Keys of found routes to leave out of App Replicator (a move still re-points them). */
+  unmanagedRoutes?: string[];
 }
 
 /** One stack in an adopt queue. */
@@ -265,6 +274,7 @@ export interface PortainerAdoptQueueItem {
   appId?: string;
   destInstanceId?: string | null;
   copyBinds?: boolean;
+  unmanagedRoutes?: string[];
 }
 
 /** Adopt several stacks one after another; stops at the first failure. */

@@ -1,4 +1,5 @@
 import { BadGatewayException, BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { lookup, reverse } from 'dns/promises';
 import { heldMessage } from './deletion-hold';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../logging/audit.service';
@@ -7,6 +8,7 @@ import { IngressOps } from './ingress-ops.service';
 import { dockerTargetFrom } from './docker-target';
 import type {
   AddIngressInput, IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, ReplicatorPort, ReplicatorIngressKind,
+  ReplicatorFoundRoute,
   TargetKind, EcsDeploymentRefs,
 } from '@cerebro/shared';
 import type { ReplicatorDeployment as DeploymentRow } from '@prisma/client';
@@ -212,7 +214,7 @@ export class IngressService {
     const rows = await this.prisma.replicatorIngress.findMany({ where: { deploymentId } });
     const problems: string[] = [];
     for (const row of rows) {
-      const meta = (row.meta as unknown as { ruleArn?: string } | null) ?? null;
+      const meta = (row.meta as unknown as { ruleArn?: string; scheme?: string } | null) ?? null;
       if (meta?.ruleArn) continue; // ECS/ALB route — not a host-IP upstream
       const newPort = portMap?.[row.hostPort] ?? row.hostPort;
       try {
@@ -222,6 +224,7 @@ export class IngressService {
           upstreamHost,
           port: newPort,
           tunnelId: row.kind === 'cloudflare' ? row.ref : undefined, // CF ref is the tunnel id
+          scheme: meta?.scheme, // a linked route that talks https to the app keeps it
         });
         if (newPort !== row.hostPort) {
           await this.prisma.replicatorIngress.update({ where: { id: row.id }, data: { hostPort: newPort } }).catch(() => undefined);
@@ -259,7 +262,179 @@ export class IngressService {
     }
   }
 
+  // ── Existing routes (made outside App Replicator) ─────────────────
+
+  /**
+   * Every Cloudflare tunnel route and NPM proxy host that points at a stack: its
+   * upstream is one of `hosts` (the Docker host's IP/name) on one of `ports`, or a
+   * container/service name of the stack (`names`, any port — cloudflared or NPM on
+   * the same Docker network). A connector that can't be read is skipped.
+   */
+  async findRoutes(spec: { hosts: string[]; ports: number[]; names?: string[]; deploymentId?: string }): Promise<ReplicatorFoundRoute[]> {
+    const hosts = new Set(spec.hosts.map((h) => h.trim().toLowerCase()).filter(Boolean));
+    // A route may name the host by IP where Cerebro has its name (or the other way round).
+    await Promise.all([...hosts].map(async (h) => {
+      if (/^[\d.]+$/.test(h) || h.includes(':')) {
+        const names = await withTimeout(reverse(h), 3000).catch(() => [] as string[]);
+        for (const n of names) { hosts.add(n.toLowerCase()); hosts.add(n.toLowerCase().split('.')[0]); }
+      } else {
+        const addrs = await withTimeout(lookup(h, { all: true }), 3000).catch(() => [] as { address: string }[]);
+        for (const a of addrs) hosts.add(a.address.toLowerCase());
+      }
+    }));
+    const ports = new Set(spec.ports);
+    const names = new Set((spec.names ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean));
+    if (!hosts.size && !names.size) return [];
+    const parse = (svc: string): { scheme: string; host: string; port: number } | null => {
+      const m = /^([a-z][a-z0-9+.-]*):\/\/\[?([^\]:/]+)\]?(?::(\d+))?/i.exec(svc.trim());
+      if (!m) return null;
+      const scheme = m[1].toLowerCase();
+      return { scheme, host: m[2].toLowerCase(), port: m[3] ? Number(m[3]) : scheme === 'https' ? 443 : 80 };
+    };
+    const match = (u: { host: string; port: number } | null): 'host' | 'name' | null => {
+      if (!u) return null;
+      if (hosts.has(u.host) && ports.has(u.port)) return 'host';
+      if (names.has(u.host)) return 'name';
+      return null;
+    };
+    const linked = await this.prisma.replicatorIngress.findMany({ select: { id: true, deploymentId: true, instanceId: true, hostname: true } });
+    const depIds = [...new Set(linked.map((l) => l.deploymentId))];
+    const projects = new Map((await this.prisma.replicatorDeployment.findMany({ where: { id: { in: depIds } }, select: { id: true, project: true } })).map((d) => [d.id, d.project]));
+    const link = (instanceId: string, hostname: string) => {
+      const row = linked.find((l) => l.instanceId === instanceId && l.hostname.toLowerCase() === hostname.toLowerCase());
+      if (!row) return {};
+      return row.deploymentId === spec.deploymentId ? { linkedIngressId: row.id } : { linkedElsewhere: projects.get(row.deploymentId) ?? 'another deployment' };
+    };
+
+    const out: ReplicatorFoundRoute[] = [];
+    const seen = new Set<string>();
+    const push = (r: Omit<ReplicatorFoundRoute, 'key'>) => {
+      const key = `${r.kind}|${r.instanceId}|${r.hostname.toLowerCase()}|${r.path ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ key, ...r, ...link(r.instanceId, r.hostname) });
+    };
+    for (const t of await this.listTargets().catch(() => [])) {
+      try {
+        if (t.kind === 'npm') {
+          for (const r of await this.instances.listResources(t.instanceId, 'proxy_host')) {
+            const u = parse(String(r.details?.forward ?? ''));
+            const how = match(u);
+            if (!how || !u) continue;
+            for (const hostname of String(r.name ?? '').split(/[\s,]+/).filter(Boolean)) {
+              push({ kind: 'npm', instanceId: t.instanceId, instanceName: t.name, hostname, proxyHostId: r.id, scheme: u.scheme, upstreamHost: u.host, port: u.port, byName: how === 'name' });
+            }
+          }
+        } else {
+          for (const tun of await this.instances.listResources(t.instanceId, 'tunnel')) {
+            const routes = await this.instances.listSubResources(t.instanceId, 'tunnel', tun.id, 'route').catch(() => []);
+            for (const r of routes) {
+              const u = parse(String(r.details?.service ?? ''));
+              const how = match(u);
+              if (!how || !u) continue;
+              const path = r.details?.path != null && String(r.details.path) ? String(r.details.path) : undefined;
+              push({
+                kind: 'cloudflare', instanceId: t.instanceId, instanceName: t.name, hostname: String(r.details?.hostname ?? r.id),
+                path, tunnelId: tun.id, tunnelName: tun.name, scheme: u.scheme, upstreamHost: u.host, port: u.port, byName: how === 'name',
+              });
+            }
+          }
+        }
+      } catch { /* a connector that can't be read doesn't block the rest */ }
+    }
+    return out.sort((a, b) => a.hostname.localeCompare(b.hostname, undefined, { sensitivity: 'base' }));
+  }
+
+  /** Existing routes pointing at a deployment's host and published ports (or its container names). */
+  async findForDeployment(deploymentId: string): Promise<ReplicatorFoundRoute[]> {
+    const dep = await this.prisma.replicatorDeployment.findUnique({ where: { id: deploymentId } });
+    if (!dep) throw new NotFoundException('Deployment not found.');
+    if (((dep.targetKind as TargetKind) ?? 'docker') === 'ecs') return [];
+    const ports = ((dep.ports as unknown as ReplicatorPort[]) ?? []).filter((p) => p.mode !== 'host_network').map((p) => p.hostPort);
+    const hostIp = await this.hostIpFor(dep.dockerInstanceId);
+    const services = ((dep.ports as unknown as ReplicatorPort[]) ?? []).map((p) => p.service);
+    return this.findRoutes({ hosts: [hostIp], ports, names: [...services, ...services.map((s) => `${dep.project}-${s}-1`)], deploymentId });
+  }
+
+  /**
+   * Take found routes over as this deployment's routes: rows only, the routes
+   * themselves are left as they are (point them first with `repointFound`). Path
+   * rules, routes by container name and routes another deployment owns are skipped.
+   * Once linked, removing the deployment removes the route, like any other.
+   */
+  async linkRoutes(deploymentId: string, routes: ReplicatorFoundRoute[], actor: ActorCtx | null): Promise<{ linked: string[]; skipped: string[] }> {
+    const dep = await this.prisma.replicatorDeployment.findUnique({ where: { id: deploymentId } });
+    if (!dep) throw new NotFoundException('Deployment not found.');
+    const ports = (dep.ports as unknown as ReplicatorPort[]) ?? [];
+    const linked: string[] = [];
+    const skipped: string[] = [];
+    const refs = new Set<string>();
+    for (const r of routes) {
+      const label = `${r.hostname}${r.path ?? ''}`;
+      if (r.linkedIngressId) continue;
+      // One NPM proxy host can serve several domains: it's one route (one row), not several.
+      if (r.kind === 'npm' && r.proxyHostId) {
+        if (refs.has(`npm:${r.instanceId}:${r.proxyHostId}`)) continue;
+        refs.add(`npm:${r.instanceId}:${r.proxyHostId}`);
+      }
+      if (r.linkedElsewhere) { skipped.push(`${label} (already a route of ${r.linkedElsewhere})`); continue; }
+      if (r.byName) { skipped.push(`${label} (points at a container name)`); continue; }
+      if (r.path) { skipped.push(`${label} (path rule: left unmanaged so removing the deployment can't drop the whole hostname)`); continue; }
+      await this.prisma.replicatorIngress.create({
+        data: {
+          deploymentId, kind: r.kind, instanceId: r.instanceId, service: portService(ports, r.port), hostPort: r.port,
+          hostname: r.hostname, ref: r.kind === 'cloudflare' ? r.tunnelId! : r.proxyHostId!,
+          meta: { linked: true, scheme: r.scheme } as object,
+        },
+      });
+      linked.push(label);
+    }
+    if (linked.length && actor) {
+      await this.audit.record({ ...actor, action: 'replicator.ingress_link', target: `${dep.project} → ${linked.join(', ')}` }).catch(() => undefined);
+    }
+    return { linked, skipped };
+  }
+
+  /** Link the found routes picked by key (recomputed server-side, never trusted from the client). */
+  async linkByKeys(deploymentId: string, keys: string[], actor: ActorCtx): Promise<{ linked: string[]; skipped: string[] }> {
+    const want = new Set(keys);
+    const found = (await this.findForDeployment(deploymentId)).filter((r) => want.has(r.key));
+    return this.linkRoutes(deploymentId, found, actor);
+  }
+
+  /**
+   * Point found routes at another host (same port and scheme), e.g. after a move.
+   * Routes by container name are left alone. Returns the ones done and the problems.
+   */
+  async repointFound(routes: ReplicatorFoundRoute[], upstreamHost: string): Promise<{ done: ReplicatorFoundRoute[]; problems: string[] }> {
+    const done: ReplicatorFoundRoute[] = [];
+    const problems: string[] = [];
+    const seen = new Set<string>();
+    for (const r of routes) {
+      if (r.byName) continue;
+      const once = r.kind === 'npm' ? `npm:${r.instanceId}:${r.proxyHostId}` : `cf:${r.instanceId}:${r.tunnelId}:${r.hostname}:${r.path ?? ''}`;
+      if (seen.has(once)) { done.push(r); continue; }
+      seen.add(once);
+      try {
+        if (r.kind === 'cloudflare') {
+          const ok = await this.ops.cfEditRoute(r.instanceId, r.tunnelId!, r.hostname, upstreamHost, r.port, r.path, r.scheme);
+          if (!ok) throw new Error('Cloudflare refused the edit');
+        } else {
+          await this.ops.npmEditHost(r.instanceId, r.proxyHostId!, upstreamHost, r.port, r.scheme);
+        }
+        done.push(r);
+      } catch (e) {
+        problems.push(`${r.hostname}${r.path ?? ''}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { done, problems };
+  }
+
   // ── Helpers ────────────────────────────────────────────────────────
+
+  async hostIpOf(dockerInstanceId: string): Promise<string> {
+    return this.hostIpFor(dockerInstanceId);
+  }
 
   private async hostIpFor(dockerInstanceId: string): Promise<string> {
     const instance = await this.instances.get(dockerInstanceId).catch(() => null);
@@ -292,4 +467,11 @@ export class IngressService {
 
 function portService(ports: ReplicatorPort[], hostPort: number): string {
   return ports.find((p) => p.hostPort === hostPort)?.service ?? 'app';
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timed out')), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
 }

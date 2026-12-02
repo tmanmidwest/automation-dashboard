@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck } from 'lucide-react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck, Search } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
-  IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, TargetKind,
+  IngressTarget, CfTunnelOption, NpmCertOption, ReplicatorIngress, ReplicatorFoundRoute, TargetKind,
   DeploymentEnvView, DeploymentEnvDrift, DeploymentEnvOrigin, ReplicatorFixedPort, ReplicatorMount, ReplicatorDeleteResult,
   RemovedReplicatorDeployment, RestoreRemovedResult,
   PortainerStackList, PortainerStackSummary, PortainerEnvironmentInfo, PortainerImportDraft, PortainerEnvEntry,
@@ -1395,10 +1395,84 @@ function IngressDialog({ deployment, targets, onClose, onChanged, setErr }: {
                 setErr={setErr}
               />
             ))}
+            <FoundRoutes deploymentId={deployment.id} onChanged={refetch} setErr={setErr} />
           </>
         )}
       </div>
     </Dialog>
+  );
+}
+
+/**
+ * Routes made outside App Replicator (by hand in Cloudflare or NPM, or before an
+ * adopt) that already point at this deployment: find them and take them over.
+ */
+function FoundRoutes({ deploymentId, onChanged, setErr }: {
+  deploymentId: string; onChanged: () => Promise<void>; setErr: (s: string | null) => void;
+}) {
+  const [found, setFound] = useState<ReplicatorFoundRoute[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const linkable = (r: ReplicatorFoundRoute) => !r.byName && !r.path && !r.linkedElsewhere && !r.linkedIngressId;
+
+  async function find() {
+    setBusy(true); setErr(null); setNote(null);
+    try {
+      const f = await api.get<ReplicatorFoundRoute[]>(`/api/replicator/deployments/${deploymentId}/ingress/found`);
+      setFound(f);
+      setPicked(new Set(f.filter(linkable).map((r) => r.key)));
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not search the routes.'); }
+    finally { setBusy(false); }
+  }
+
+  async function link() {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api.post<{ linked: string[]; skipped: string[] }>(`/api/replicator/deployments/${deploymentId}/ingress/link`, { keys: [...picked] });
+      setNote([r.linked.length ? `Now managed: ${r.linked.join(', ')}.` : '', r.skipped.length ? `Left alone: ${r.skipped.join('; ')}.` : ''].filter(Boolean).join(' ') || 'Nothing to link.');
+      await onChanged();
+      await find();
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not link the routes.'); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div className="rounded-md border border-border/60 p-3 space-y-2 text-sm">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="font-medium">Existing routes</p>
+          <p className="text-xs text-muted-foreground">Cloudflare tunnel routes or NPM proxy hosts made elsewhere that already point at this deployment.</p>
+        </div>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void find()}>
+          {busy && !found ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />} Find existing routes
+        </Button>
+      </div>
+      {found && !found.length && <p className="text-xs text-muted-foreground">None found.</p>}
+      {found && found.length > 0 && (
+        <>
+          {found.map((r) => (
+            <label key={r.key} className="flex items-start gap-2">
+              <input type="checkbox" className="mt-1" disabled={busy || !linkable(r)} checked={picked.has(r.key)}
+                onChange={(e) => setPicked((p) => { const n = new Set(p); if (e.target.checked) n.add(r.key); else n.delete(r.key); return n; })} />
+              <span>
+                <span className="font-medium">{r.hostname}{r.path ?? ''}</span>
+                <span className="text-xs text-muted-foreground"> · {r.kind === 'cloudflare' ? `tunnel ${r.tunnelName ?? ''} (${r.instanceName})` : `NPM (${r.instanceName})`} → {r.scheme}://{r.upstreamHost}:{r.port}</span>
+                {r.linkedIngressId && <span className="block text-xs text-emerald-400">Already managed here.</span>}
+                {r.linkedElsewhere && <span className="block text-xs text-amber-400">A route of {r.linkedElsewhere}.</span>}
+                {r.byName && <span className="block text-xs text-amber-400">Points at a container name; App Replicator can only manage routes to the host's address.</span>}
+                {r.path && !r.byName && <span className="block text-xs text-muted-foreground">Path rule: left unmanaged.</span>}
+              </span>
+            </label>
+          ))}
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs text-muted-foreground">Managed routes move with the deployment and are removed with it.</p>
+            <Button size="sm" disabled={busy || picked.size === 0} onClick={() => void link()}>Manage {picked.size || ''} selected</Button>
+          </div>
+        </>
+      )}
+      {note && <p className="text-xs text-muted-foreground">{note}</p>}
+    </div>
   );
 }
 
@@ -2444,12 +2518,13 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
   const [repoTargetId, setRepoTargetId] = useState('');
   const [dest, setDest] = useState('');
   const [copyBinds, setCopyBinds] = useState(false);
+  const [unmanaged, setUnmanaged] = useState<string[]>([]);
   const [confirm, setConfirm] = useState('');
   const [run, setRun] = useState<PortainerAdoptRun | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  async function loadPlan(o: { repo?: string; dest?: string; copyBinds?: boolean } = {}) {
+  async function loadPlan(o: { repo?: string; dest?: string; copyBinds?: boolean; unmanaged?: string[] } = {}) {
     setErr(null); setBusy(true);
     try {
       const p = await api.post<PortainerAdoptPlan>('/api/replicator/adopt/plan', {
@@ -2457,6 +2532,7 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
         repoTargetId: (o.repo ?? repoTargetId) || undefined,
         destInstanceId: (o.dest ?? dest) || undefined,
         copyBinds: o.copyBinds ?? copyBinds,
+        unmanagedRoutes: o.unmanaged ?? unmanaged,
       });
       setPlan(p); setRepoTargetId(p.repoTargetId ?? '');
     } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not check the stack.'); }
@@ -2482,7 +2558,7 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
     try {
       setRun(await api.post<PortainerAdoptRun>('/api/replicator/adopt/start', {
         instanceId: target.instanceId, stackId: target.stackId, appId: plan.appId, repoTargetId: repoTargetId || undefined, confirm,
-        destInstanceId: dest || undefined, copyBinds,
+        destInstanceId: dest || undefined, copyBinds, unmanagedRoutes: unmanaged,
       }));
     } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not start.'); }
     finally { setBusy(false); }
@@ -2551,6 +2627,38 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
 
             <CheckList checks={plan.checks} />
 
+            {plan.routes.length > 0 && (
+              <div className="rounded-md border border-border/60 p-3 space-y-1.5">
+                <p className="font-medium">Routes to this stack</p>
+                <p className="text-xs text-muted-foreground">
+                  Found in your Cloudflare tunnels and Nginx Proxy Manager.{move ? ' Each is pointed at the new host once it\'s healthy.' : ''} Ticked ones become
+                  the deployment's own routes, so removing the deployment later removes them too.
+                </p>
+                {plan.routes.map((r) => {
+                  const fixed = r.byName || !!r.path || !!r.linkedElsewhere;
+                  const managed = !fixed && !unmanaged.includes(r.key);
+                  return (
+                    <label key={r.key} className="flex items-start gap-2">
+                      <input type="checkbox" className="mt-1" checked={managed} disabled={busy || fixed}
+                        onChange={(e) => {
+                          const next = e.target.checked ? unmanaged.filter((k) => k !== r.key) : [...unmanaged, r.key];
+                          setUnmanaged(next); void loadPlan({ unmanaged: next });
+                        }} />
+                      <span>
+                        <span className="font-medium">{r.hostname}{r.path ?? ''}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {' '}· {r.kind === 'cloudflare' ? `tunnel ${r.tunnelName ?? ''} (${r.instanceName})` : `NPM (${r.instanceName})`} → {r.scheme}://{r.upstreamHost}:{r.port}
+                        </span>
+                        {r.byName && <span className="block text-xs text-amber-400">Points at a container name{move ? ", so it won't follow the move. Change it to the new host's address afterwards." : '.'}</span>}
+                        {r.path && !r.byName && <span className="block text-xs text-muted-foreground">Path rule: {move ? 're-pointed, but ' : ''}left unmanaged.</span>}
+                        {r.linkedElsewhere && <span className="block text-xs text-amber-400">Already a route of {r.linkedElsewhere}; left alone.</span>}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="rounded-md border border-border/60 p-3 space-y-1.5">
               <p className="font-medium">What happens</p>
               {move ? (
@@ -2558,6 +2666,7 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
                   <li>Stop it on {plan.source?.name ?? 'the old host'} so its data holds still. <span className="text-amber-400">The app is down from here until it's up on {plan.target?.name}.</span></li>
                   <li>Back it up{plan.volumes.length ? ` (${plan.volumes.length} volume${plan.volumes.length > 1 ? 's' : ''}${plan.portainerFolder ? ', its folder in Portainer' : ''}${plan.copyBinds ? ', its bind folders' : ''})` : ''} and restore that on {plan.target?.name}{plan.copyTo ? <>, Portainer's folder to <code>{plan.copyTo}</code></> : null}.</li>
                   <li>Deploy it there as <code>{plan.project}</code> with Portainer's values{plan.ports.length ? `, on port${plan.ports.length > 1 ? 's' : ''} ${plan.ports.join(', ')}` : ''}, and wait until it's healthy.</li>
+                  {plan.routes.some((r) => !r.byName && !r.linkedElsewhere) && <li>Point {plan.routes.filter((r) => !r.byName && !r.linkedElsewhere).map((r) => r.hostname).join(', ')} at {plan.target?.name} (same port).</li>}
                   <li>Only then delete <span className="font-medium text-foreground">{plan.stackName}</span> in Portainer. If anything before this fails, Cerebro removes the new deployment and starts the old stack again.</li>
                 </ol>
               ) : (

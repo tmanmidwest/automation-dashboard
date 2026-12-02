@@ -44,9 +44,9 @@ export class IngressOps {
   /** In-place repoint of an existing hostname route on the SAME tunnel. `path` targets the
    *  exact rule when a hostname has several path-based rules (order preserved). Returns false
    *  when there is no such route to edit (caller can then add). */
-  async cfEditRoute(instanceId: string, tunnelId: string, hostname: string, upstreamHost: string, port: number, path?: string): Promise<boolean> {
+  async cfEditRoute(instanceId: string, tunnelId: string, hostname: string, upstreamHost: string, port: number, path?: string, scheme = 'http'): Promise<boolean> {
     const res = await this.instances.runResourceOperationAwait(instanceId, 'tunnel-edit-route', tunnelId, {
-      hostname, service: `http://${upstreamHost}:${port}`, ...(path ? { path } : {}),
+      hostname, service: `${scheme}://${upstreamHost}:${port}`, ...(path ? { path } : {}),
     });
     return res.ok;
   }
@@ -86,9 +86,9 @@ export class IngressOps {
   }
 
   /** In-place repoint: change an existing proxy host's upstream (SSL/cert preserved). */
-  async npmEditHost(instanceId: string, proxyHostId: string, upstreamHost: string, port: number): Promise<void> {
+  async npmEditHost(instanceId: string, proxyHostId: string, upstreamHost: string, port: number, scheme = 'http'): Promise<void> {
     const res = await this.instances.runResourceOperationAwait(instanceId, 'edit-proxy-host', proxyHostId, {
-      forward_scheme: 'http', forward_host: upstreamHost, forward_port: port,
+      forward_scheme: scheme === 'https' ? 'https' : 'http', forward_host: upstreamHost, forward_port: port,
     });
     if (!res.ok) throw new BadGatewayException(res.message || 'NPM rejected the proxy host edit.');
   }
@@ -118,6 +118,8 @@ export class IngressOps {
     certificateId?: number;
     sslForced?: boolean;
     kind?: IngressKind;
+    /** Upstream scheme to keep on an edit (a route that already speaks https to the app). */
+    scheme?: string;
   }): Promise<IngressRef> {
     const kind = spec.kind ?? (await this.kindOf(spec.instanceId));
     const hostname = spec.hostname.trim();
@@ -125,14 +127,14 @@ export class IngressOps {
 
     if (kind === 'cloudflare') {
       if (!spec.tunnelId) throw new BadRequestException('Pick a Cloudflare tunnel for the route.');
-      const edited = await this.cfEditRoute(spec.instanceId, spec.tunnelId, hostname, spec.upstreamHost, spec.port, spec.path);
+      const edited = await this.cfEditRoute(spec.instanceId, spec.tunnelId, hostname, spec.upstreamHost, spec.port, spec.path, spec.scheme);
       if (!edited) await this.cfAddRoute(spec.instanceId, spec.tunnelId, hostname, spec.upstreamHost, spec.port, true, spec.path);
       return { kind, ref: spec.tunnelId };
     }
 
     const existing = await this.npmFindHostId(spec.instanceId, hostname);
     if (existing) {
-      await this.npmEditHost(spec.instanceId, existing, spec.upstreamHost, spec.port);
+      await this.npmEditHost(spec.instanceId, existing, spec.upstreamHost, spec.port, spec.scheme);
       return { kind, ref: existing };
     }
     const ref = await this.npmCreateHost(spec.instanceId, hostname, spec.upstreamHost, spec.port, spec.certificateId ?? 0, spec.sslForced);

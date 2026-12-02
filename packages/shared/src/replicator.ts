@@ -579,6 +579,35 @@ export interface ReplicatorIngress {
   createdAt: string;
 }
 
+/**
+ * An existing Cloudflare tunnel route or NPM proxy host that points at a stack —
+ * found by scanning those connectors (not created by App Replicator), so an adopt
+ * or a deployment can take it over and keep it pointed at the right host.
+ */
+export interface ReplicatorFoundRoute {
+  /** Stable id for picking it: `kind|instanceId|hostname|path`. */
+  key: string;
+  kind: ReplicatorIngressKind;
+  instanceId: string;
+  instanceName: string;
+  hostname: string;
+  /** Cloudflare path rule (`/api`); such rules are re-pointed but not managed. */
+  path?: string;
+  tunnelId?: string;
+  tunnelName?: string;
+  proxyHostId?: string;
+  /** Upstream as configured: scheme, host, port. */
+  scheme: string;
+  upstreamHost: string;
+  port: number;
+  /** Points at a container/service name, not the host: it can't follow a move by IP. */
+  byName: boolean;
+  /** Already an App Replicator route of this deployment (id), if so. */
+  linkedIngressId?: string;
+  /** Already an App Replicator route of ANOTHER deployment (its project), if so. */
+  linkedElsewhere?: string;
+}
+
 /** A Cloudflare or NPM connector instance that can front a deployment. */
 export interface IngressTarget {
   instanceId: string;
