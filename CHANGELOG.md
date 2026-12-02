@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the backups, updates the *data check* status), each with a tooltip. Testing the connection
   never changed the data check, which made a FAILED data check look like Check was failing.
 ### Added
+- **Nextcloud: Log tab.** The connector reads the last 5000 lines of nextcloud.log over its SSH login
+  (one more sudoers line) and groups warnings, errors and fatals by app and message, with counts,
+  last 24 h, first/last seen and the newest occurrence's exception, file and request. New
+  "Log errors (24h)" tile and threshold alert. No more SSHing in to see why Nextcloud says
+  "errors in the log".
 - **Nextcloud connector.** Watch and manage a Nextcloud server, baremetal or Docker: version and
   pending updates, PHP and database, free disk, memory, active users, apps with updates, plus users,
   groups and apps tabs. Create and edit users (quota, groups, password, admin), create and delete groups,

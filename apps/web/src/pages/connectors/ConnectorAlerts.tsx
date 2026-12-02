@@ -50,6 +50,7 @@ const THRESHOLD_DEFS = [
   { id: 'ncAppUpdates', metricKey: 'appUpdates', alertKey: 'nextcloud.app_updates', label: 'App updates' },
   { id: 'ncSetupErrors', metricKey: 'setupErrors', alertKey: 'nextcloud.setup_errors', label: 'Setup errors' },
   { id: 'ncSetupWarnings', metricKey: 'setupWarnings', alertKey: 'nextcloud.setup_warnings', label: 'Setup warnings' },
+  { id: 'ncLogErrors', metricKey: 'logErrors24h', alertKey: 'nextcloud.log_errors', label: 'Log errors (24h)' },
   { id: 'ncMemory', metricKey: 'memUsedPct', alertKey: 'nextcloud.memory', label: 'Memory used (%)' },
   { id: 'npmCertsExpiring', metricKey: 'certsExpiring', alertKey: 'npm.certs_expiring', label: 'Certificates expiring' },
   { id: 'npmHostsErrored', metricKey: 'erroredHosts', alertKey: 'npm.hosts_errored', label: 'Hosts offline' },
