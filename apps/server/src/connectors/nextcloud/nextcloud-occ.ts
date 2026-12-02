@@ -144,7 +144,8 @@ function str(v: unknown): string {
   return typeof v === 'string' ? v : '';
 }
 
-/** Descriptions can carry {placeholders} or a little HTML; keep the text readable. */
+/** Descriptions can carry {placeholders} or a little HTML; keep the text readable. Tags are
+ *  dropped, then any leftover angle bracket too, so no markup survives (e.g. "<scr<b>ipt"). */
 function stripTags(v: string): string {
-  return v.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  return v.replace(/<[^>]*>/g, '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
 }
