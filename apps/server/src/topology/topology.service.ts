@@ -266,13 +266,13 @@ export class TopologyService {
           void this.logging.warn('topology', `Outside-in checks failed: ${err instanceof Error ? err.message : String(err)}`);
           this.step('outside', 'failed', err instanceof Error ? err.message : String(err));
         }
-        // Known CVEs for Proxmox / NPM / UniFi versions (NVD); part of the outside-in checks.
+        // Known CVEs for Proxmox / NPM / UniFi / Nextcloud + PHP / Technitium / Home Assistant / Jellyfin / cloudflared versions (NVD); part of the outside-in checks.
         let versionCves: VersionCveInput | null = null;
         if (graph.outsideIn?.enabled) {
           this.step('nvd', 'running');
           try {
             const tested: Record<string, Record<string, unknown> | null> = {};
-            for (const x of [...input.proxmox, ...input.npm, ...input.unifi, ...(input.nextcloud ?? [])]) tested[x.inst.id] = this.instances.lastTestDetails(x.inst.id);
+            for (const x of [...input.proxmox, ...input.npm, ...input.unifi, ...input.technitium, ...(input.nextcloud ?? []), ...(input.apps ?? [])]) tested[x.inst.id] = this.instances.lastTestDetails(x.inst.id);
             const products = productVersions(input, graph, tested);
             const store = await this.versionCve.cached();
             versionCves = { products, cves: store };
@@ -502,6 +502,11 @@ export class TopologyService {
             counts.set(i.id, n(tunnels, 'tunnel'));
             break;
           }
+          case 'home-assistant':
+          case 'jellyfin':
+            // Not drawn; only their versions feed the version CVE check (from the last connection test).
+            (input.apps ??= []).push({ inst, connectorId: i.connectorId as 'home-assistant' | 'jellyfin', baseHost: hostOf(cfg.baseUrl) });
+            return;
           default:
             return; // not on the map (yet)
         }

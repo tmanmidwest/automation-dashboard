@@ -4,7 +4,8 @@ import { LoggingService } from '../logging/logging.service';
 
 /**
  * Known CVEs for the versions of the infrastructure software Cerebro talks to (Proxmox VE,
- * Nginx Proxy Manager, UniFi OS / Network / switch firmware), from the NVD CVE API.
+ * Nginx Proxy Manager, UniFi OS / Network / switch firmware, Nextcloud and the PHP it runs on,
+ * Technitium DNS, Home Assistant, Jellyfin, cloudflared), from the NVD CVE API.
  * One query per product (by CPE vendor:product, not by version), cached a day in settings;
  * the version-range check happens here, so a version change needs no new query.
  * Queries run in the background and the map uses whatever is cached, so NVD being slow or

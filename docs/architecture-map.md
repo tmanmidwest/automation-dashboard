@@ -129,18 +129,28 @@ internet can see, from free public sources with no keys:
 | Shodan tags on the WAN address (compromised / malware → High, end-of-life → Medium, self-signed → Low) | varies | Shodan InternetDB |
 | Nextcloud: update waiting (Low, Medium if internet-facing), Nextcloud or PHP release past end of life (High if internet-facing, else Medium; Low within 90 days), setup-check errors (Medium) and warnings (Low) | varies | Nextcloud + endoflife.date ([connector](connectors/nextcloud.md)) |
 
-| Known CVEs for the Proxmox VE, Nginx Proxy Manager, Nextcloud Server, UniFi Network, UniFi OS (console firmware) and UniFi switch firmware versions you run | High if any is critical or on CISA's Known Exploited list, Medium if high, else Low | NVD + CISA KEV |
+| Known CVEs for the Proxmox VE, Nginx Proxy Manager, Nextcloud Server (and the PHP it runs on), Technitium DNS, Home Assistant, Jellyfin, cloudflared (tunnel client), UniFi Network, UniFi OS (console firmware) and UniFi switch firmware versions you run | High if any is critical or on CISA's Known Exploited list, Medium if high, else Low | NVD + CISA KEV |
 
-Versions come from each connector's connection test (Proxmox, NPM, Nextcloud, UniFi Network) and
-from UniFi device firmware (the console's firmware is its UniFi OS version; the build
+Versions come from each connector's connection test (Proxmox, NPM, Nextcloud and its PHP,
+Technitium, Home Assistant, Jellyfin, UniFi Network), from the cloudflared release each Cloudflare
+tunnel reports, and from UniFi device firmware (the console's firmware is its UniFi OS version; the build
 number after the third part is dropped). NVD is queried once a day per product, in the
 background, by CPE (`proxmox:virtual_environment`, `jc21:nginx_proxy_manager`,
-`ui:unifi_network_application`, `ui:unifi_os`, `ui:unifi_switch_firmware`) and the
+`nextcloud:nextcloud_server`, `php:php`, `technitium:dns_server`, `home-assistant:home-assistant`,
+`jellyfin:jellyfin`, `cloudflare:cloudflared`, `ui:unifi_network_application`, `ui:unifi_os`,
+`ui:unifi_switch_firmware`) and the
 version check happens in Cerebro, so only product names leave. Only CVEs where NVD gives a
 version range or an exact version count. NVD has no CPE for current UniFi access point
 firmware (U6/U7), and lists few UniFi OS CVEs, so a clean result there means "nothing in
 NVD", not "no advisories"; the firmware-update finding still covers them. Without a key NVD
 allows 5 requests per 30 s, which is plenty here; set `NVD_API_KEY` to go faster.
+
+PHP is read from the version Nextcloud reports, so it is the upstream number. PHP from a PPA
+(such as ondrej/php) or php.net matches NVD exactly. PHP from Ubuntu's or Debian's own packages
+gets fixes backported without a version change, so the finding may list CVEs that are already
+patched there; it says so in its explanation. This check exists because the health agent can't
+help here: it only marks updates from the distro's `-security` pocket as security fixes, and
+asks OSV about the distro's own packages, so PHP from a PPA shows as a regular update with no CVEs.
 
 | Certificates issued in the last 14 days for a name nothing in Cerebro serves, or from a CA that domain hasn't used before | Medium | crt.sh (Certificate Transparency) |
 | Hostnames with a valid public certificate that nothing in Cerebro serves (possible leftover DNS / subdomain takeover) | Low | crt.sh |
