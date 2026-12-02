@@ -43,6 +43,12 @@ export const METRIC_THRESHOLDS: MetricThresholdDef[] = [
   { id: 'jellyfinTranscodes', metricKey: 'transcodes', alertKey: 'jellyfin.transcodes_high', label: 'Transcoding sessions' },
   { id: 'jellyfinStreams', metricKey: 'activeStreams', alertKey: 'jellyfin.active_streams', label: 'Active streams' },
   { id: 'jellyfinTasksFailed', metricKey: 'tasksFailed', alertKey: 'jellyfin.tasks_failed', label: 'Failed tasks' },
+  // Nextcloud health (counts from the connector's serverinfo overview; setup counts need SSH).
+  { id: 'ncCoreUpdate', metricKey: 'coreUpdate', alertKey: 'nextcloud.core_update', label: 'Nextcloud update available' },
+  { id: 'ncAppUpdates', metricKey: 'appUpdates', alertKey: 'nextcloud.app_updates', label: 'App updates' },
+  { id: 'ncSetupErrors', metricKey: 'setupErrors', alertKey: 'nextcloud.setup_errors', label: 'Setup errors' },
+  { id: 'ncSetupWarnings', metricKey: 'setupWarnings', alertKey: 'nextcloud.setup_warnings', label: 'Setup warnings' },
+  { id: 'ncMemory', metricKey: 'memUsedPct', alertKey: 'nextcloud.memory', label: 'Memory used (%)' },
   // Nginx Proxy Manager health (counts from the connector's overview).
   { id: 'npmCertsExpiring', metricKey: 'certsExpiring', alertKey: 'npm.certs_expiring', label: 'Certificates expiring' },
   { id: 'npmHostsErrored', metricKey: 'erroredHosts', alertKey: 'npm.hosts_errored', label: 'Hosts offline' },

@@ -44,6 +44,10 @@ export interface BuildInput {
   npm: { inst: InstRef; baseHost: string | null; basePort?: string | null; proxyHosts: ConnectorResource[]; certificates?: ConnectorResource[]; accessLists?: ConnectorResource[] }[];
   technitium: { inst: InstRef; baseHost: string | null; records: { zone: string; record: ConnectorResource }[]; leases: ConnectorResource[] }[];
   cloudflare: { inst: InstRef; tunnels: { tunnel: ConnectorResource; routes: ConnectorResource[] }[] }[];
+  /** Nextcloud servers: where they live, the last connection test's details (version, php,
+   *  updateAvailable) and their security & setup warnings (empty without SSH). Optional so
+   *  older callers keep compiling. */
+  nextcloud?: { inst: InstRef; baseHost: string | null; details: Record<string, unknown> | null; checks: ConnectorResource[] }[];
   replicator: { name: string; appName: string; project: string; dockerInstanceId: string; status: string }[];
   fabric: { id: string; name: string; hostname: string | null; localIp: string | null; online: boolean; mode: string }[];
   /** Public DNS (Cloudflare zones and record names); only used for posture findings and exposure paths. */
@@ -442,6 +446,7 @@ export function buildTopology(input: BuildInput): TopologyGraph {
   };
   for (const n of input.npm) serviceObs(`npmsvc:${n.inst.id}`, n.baseHost, 'Reverse proxy (NPM)', n.inst, 'nginx-proxy-manager');
   for (const t of input.technitium) serviceObs(`dnssvc:${t.inst.id}`, t.baseHost, 'DNS server (Technitium)', t.inst, 'technitium');
+  for (const c of input.nextcloud ?? []) serviceObs(`ncsvc:${c.inst.id}`, c.baseHost, 'Nextcloud', c.inst, 'nextcloud');
 
   // DHCP leases: only enrich machines we already know (names + MAC↔IP pairs).
   for (const t of input.technitium) {

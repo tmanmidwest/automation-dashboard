@@ -372,6 +372,7 @@ export function buildFindings(input: BuildInput, graph: TopologyGraph, now: Date
   if (versionCves) out.push(...versionCveFindings(versionCves, intel ?? null));
   if (ct) out.push(...ctLogFindings(input, graph, ct, now));
   if (hibp) out.push(...hibpFindings(hibp.domains, hibp.breaches, now));
+  if (input.nextcloud?.length) out.push(...nextcloudFindings(input, graph, intel ?? null, now));
 
   return sortFindings(out);
 }
@@ -444,6 +445,8 @@ export function eolProducts(input: BuildInput): string[] {
     const r = imageRelease(String(c.details?.image ?? ''));
     if (r) out.add(r.product);
   }
+  // A Nextcloud server: its own release, and the PHP it runs on.
+  if (input.nextcloud?.length) { out.add('nextcloud'); out.add('php'); }
   return [...out].sort();
 }
 
@@ -742,6 +745,11 @@ export function productVersions(input: BuildInput, graph: TopologyGraph, tested:
     const node = n.baseHost ? graph.nodes.find((x) => x.ips.includes(n.baseHost!)) : undefined;
     if (v) out.push({ cpe: 'jc21:nginx_proxy_manager', product: 'Nginx Proxy Manager', version: v, where: n.inst.name, nodeId: node?.id });
   }
+  for (const c of input.nextcloud ?? []) {
+    // "31.0.4.1": the 4th part is a build number; NVD ranges use the release (31.0.4).
+    const v = ver(tested[c.inst.id]?.version ?? c.details?.version)?.split('.').slice(0, 3).join('.');
+    if (v) out.push({ cpe: 'nextcloud:nextcloud_server', product: 'Nextcloud Server', version: v, where: c.inst.name, nodeId: nextcloudNode(graph, c)?.id });
+  }
   for (const u of input.unifi) {
     const v = ver(tested[u.inst.id]?.version);
     const gw = u.devices.find((d) => /gateway/i.test(String(d.details?.type ?? '')));
@@ -1022,4 +1030,108 @@ function usedBy(graph: TopologyGraph, n: TopoNode): string {
   const shown = uniq.slice(0, 3).join('; ') + (uniq.length > 3 ? `; +${uniq.length - 3} more` : '');
   const outside = n.parent ? '' : 'outside your networks';
   return [shown ? `Named by ${shown}` : '', outside].filter(Boolean).join(' · ');
+}
+
+
+// ── Nextcloud (update waiting, end of life, PHP end of life, setup checks) ─
+
+/** The map node a Nextcloud connector landed on (its base URL's host). */
+function nextcloudNode(graph: TopologyGraph, c: NonNullable<BuildInput['nextcloud']>[number]): TopoNode | undefined {
+  return (
+    graph.nodes.find((n) => n.sources.some((s) => s.connectorId === 'nextcloud' && s.instanceId === c.inst.id)) ??
+    (c.baseHost ? graph.nodes.find((n) => n.ips.includes(c.baseHost!)) : undefined)
+  );
+}
+
+export function nextcloudFindings(input: BuildInput, graph: TopologyGraph, intel: OutsideInData | null, now: Date): PostureFinding[] {
+  const out: PostureFinding[] = [];
+  const fromInternet = new Set(graph.edges.filter((e) => e.source === 'internet' && (e.type === 'forwards' || e.type === 'resolves')).map((e) => e.target));
+  const ver = (v: unknown) => /\d+(?:\.\d+)+/.exec(String(v ?? ''))?.[0] ?? null;
+  for (const c of input.nextcloud ?? []) {
+    const node = nextcloudNode(graph, c);
+    const exposed = !!node && fromInternet.has(node.id);
+    const where = { label: c.inst.name, nodeId: node?.id };
+    const slug = c.inst.id.replace(/[^a-z0-9]+/gi, '-');
+    const version = ver(c.details?.version);
+    const update = typeof c.details?.updateAvailable === 'string' ? c.details.updateAvailable : '';
+
+    // 1. A newer Nextcloud release is waiting (from Nextcloud's own update check).
+    if (version && update)
+      out.push({
+        id: `nextcloud-update:${slug}`,
+        severity: exposed ? 'medium' : 'low',
+        category: 'patching',
+        title: `Nextcloud ${version} on ${c.inst.name} has an update waiting`,
+        why: `Nextcloud reports ${update === 'yes' ? 'a newer release' : update} is available. Nextcloud ships security fixes in its point releases.` + (exposed ? ' This server is reachable from the internet.' : ''),
+        fix: 'Back up the Nextcloud folder and database, then update with the built-in updater (Administration → Overview) or `sudo -u www-data php updater/updater.phar`.',
+        affected: [{ ...where, note: `Nextcloud ${version} → ${update}` }],
+        source: 'Nextcloud',
+      });
+
+    // 2–3. Nextcloud and PHP releases past (or near) end of life.
+    const php = ver(c.details?.php);
+    const eolCheck = (product: string, label: string, v: string | null, fix: string) => {
+      const cycles = intel?.eol.get(product);
+      if (!v || !cycles?.length) return;
+      const cyc = cycleFor(v, cycles);
+      const info = cyc ? cycles.find((x) => x.cycle === cyc) : undefined;
+      if (!info || info.eol === false) return;
+      const end = info.eol === true ? null : parseDay(info.eol);
+      const newest = cycles[0]?.cycle;
+      if (info.eol === true || (end && end <= now)) {
+        out.push({
+          id: `nextcloud-eol:${product}:${slug}`,
+          severity: exposed ? 'high' : 'medium',
+          category: 'patching',
+          title: `${label} ${cyc} on ${c.inst.name} is past its end of life`,
+          why: `${label} ${cyc} stopped getting security fixes${end ? ` on ${fmtDayUTC(end)}` : ''}, so any bug found from now on stays open.` + (exposed ? ' This server is reachable from the internet.' : ''),
+          fix,
+          affected: [{ ...where, note: `${label} ${v}${newest && newest !== cyc ? ` · current ${newest}` : ''}` }],
+          source: 'endoflife.date + Nextcloud',
+        });
+      } else if (end && end.getTime() - now.getTime() <= 90 * DAY) {
+        out.push({
+          id: `nextcloud-eol-soon:${product}:${slug}`,
+          severity: 'low',
+          category: 'patching',
+          title: `${label} ${cyc} on ${c.inst.name} loses support on ${fmtDayUTC(end)}`,
+          why: 'After that date the release stops getting security fixes.',
+          fix,
+          affected: [{ ...where, note: `${label} ${v}` }],
+          source: 'endoflife.date + Nextcloud',
+        });
+      }
+    };
+    eolCheck('nextcloud', 'Nextcloud', version, 'Upgrade one major version at a time (Nextcloud can\'t skip majors), backing up first.');
+    eolCheck('php', 'PHP', php, 'Install a supported PHP version (check which ones your Nextcloud release supports) and switch the web server to it.');
+
+    // 4. Nextcloud's own security & setup checks (need SSH on the connector).
+    const checks = c.checks.filter((r) => r.kind === 'setup_check' && (r.status === 'error' || r.status === 'warning'));
+    const errors = checks.filter((r) => r.status === 'error');
+    const warnings = checks.filter((r) => r.status === 'warning');
+    const affected = (rs: ConnectorResource[]) => rs.map((r) => ({ label: r.name, nodeId: node?.id, note: String(r.details?.detail ?? '').slice(0, 300), ...(typeof r.details?.docs === 'string' ? { url: r.details.docs } : {}) }));
+    if (errors.length)
+      out.push({
+        id: `nextcloud-setup-errors:${slug}`,
+        severity: 'medium',
+        category: 'hygiene',
+        title: `Nextcloud on ${c.inst.name} reports ${plural(errors.length, 'setup error', 'setup errors')}`,
+        why: 'These come from Nextcloud\'s own security & setup checks (Administration → Overview). Errors usually mean something is broken or unsafe, such as background jobs not running or a missing security header.',
+        fix: 'Open each one; the linked Nextcloud docs give the fix. They clear here within an hour of fixing (or press "Re-run setup checks" on the connector).',
+        affected: affected(errors),
+        source: 'Nextcloud setup checks',
+      });
+    if (warnings.length)
+      out.push({
+        id: `nextcloud-setup-warnings:${slug}`,
+        severity: 'low',
+        category: 'hygiene',
+        title: `Nextcloud on ${c.inst.name} reports ${plural(warnings.length, 'setup warning', 'setup warnings')}`,
+        why: 'From Nextcloud\'s own security & setup checks. Warnings are worth fixing but rarely urgent.',
+        fix: 'Open each one; the linked Nextcloud docs give the fix.',
+        affected: affected(warnings),
+        source: 'Nextcloud setup checks',
+      });
+  }
+  return out;
 }

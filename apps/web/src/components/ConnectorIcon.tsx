@@ -15,6 +15,17 @@ const svgProps = {
   strokeLinejoin: 'round' as const,
 };
 
+/** Nextcloud — the three linked rings. */
+function NextcloudGlyph({ className }: { className?: string }) {
+  return (
+    <svg {...svgProps} className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="4" />
+      <circle cx="4.5" cy="12" r="2.5" />
+      <circle cx="19.5" cy="12" r="2.5" />
+    </svg>
+  );
+}
+
 /** Microsoft Azure — the brand "A" chevron. */
 function AzureGlyph({ className }: { className?: string }) {
   return (
@@ -62,6 +73,8 @@ export function ConnectorIcon({ icon, className = 'h-5 w-5' }: { icon?: string; 
       return <Route className={className} />;
     case 'technitium':
       return <Network className={className} />;
+    case 'nextcloud':
+      return <NextcloudGlyph className={className} />;
     case 'portainer':
       return <Ship className={className} />;
     case 'unifi':
