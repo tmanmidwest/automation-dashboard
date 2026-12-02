@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs an hour later, a repeated one runs once. Times in the web app and in alerts and run logs follow
   the same zone. Existing schedules keep the clock times you picked. See docs/time-zone.md.
 ### Fixed
+- **Portainer connector side panel no longer slides straight back out.** The connector had no
+  detail view, so clicking a stack or environment opened the panel and closed it on the error.
+  Stacks now show status, environment, source, env variable names (values hidden) and the compose;
+  environments show where they are and their stacks. Any connector whose detail fails to load now
+  keeps the panel open with the reason.
 - **Cerebro plumbing: rescue-agent picker says what each agent is.** The list is grouped into
   *Health agents* and *Fabric Waypoints* (with version and offline state), the matched one says which
   it is, and when a Waypoint and a health agent share a machine the health agent is picked automatically.

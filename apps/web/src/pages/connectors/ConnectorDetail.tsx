@@ -67,6 +67,7 @@ export function ConnectorDetail() {
   const [detailFor, setDetailFor] = useState<ConnectorResource | null>(null);
   const [detail, setDetail] = useState<ConnectorResourceDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailErr, setDetailErr] = useState<string | null>(null);
   const [confirmName, setConfirmName] = useState('');
   const [deleting, setDeleting] = useState(false);
 
@@ -311,6 +312,7 @@ export function ConnectorDetail() {
     setDetail(null);
     setSubItems({});
     setConfirmName('');
+    setDetailErr(null);
     setDetailLoading(true);
     try {
       const d = await api.get<ConnectorResourceDetail>(`/api/connectors/instances/${id}/resources/${k}/${encodeURIComponent(res.id)}`);
@@ -318,8 +320,8 @@ export function ConnectorDetail() {
       // Refine the header/status from the server (matters when opened via a link with a stub resource).
       setDetailFor((prev) => (prev ? { ...prev, name: d.name || prev.name, status: d.status ?? prev.status, kind: d.kind || prev.kind } : prev));
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof ApiError ? err.message : 'Failed to load details' });
-      setDetailFor(null);
+      // Keep the panel open with the reason, rather than sliding it straight back out.
+      setDetailErr(err instanceof ApiError ? err.message : 'Failed to load details');
     } finally {
       setDetailLoading(false);
     }
@@ -820,6 +822,7 @@ export function ConnectorDetail() {
         )}
       >
         {detailLoading && <div className="text-center text-muted-foreground py-8"><Loader2 className="h-5 w-5 animate-spin inline" /></div>}
+        {detailErr && !detailLoading && <p className="text-sm text-destructive">Couldn't load the details: {detailErr}</p>}
         {canAct && (resourceOps.length > 0 || (activeKind?.console && detailFor)) && (
           <div className="flex flex-wrap gap-2 mb-5">
             {activeKind?.console && detailFor && manifest?.id === 'docker' && (
