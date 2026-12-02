@@ -229,6 +229,21 @@ export class AppReplicatorController {
     return this.ingress.listForDeployment(id);
   }
 
+  /** Existing Cloudflare/NPM routes (made outside App Replicator) that point at this deployment. */
+  @Get('deployments/:id/ingress/found')
+  @RequirePermissions('replicator:read')
+  foundIngress(@Param('id') id: string) {
+    return this.ingress.findForDeployment(id);
+  }
+
+  /** Take found routes over as this deployment's routes (by key from /ingress/found). */
+  @Post('deployments/:id/ingress/link')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  linkIngress(@Param('id') id: string, @Body() body: { keys?: string[] }, @CurrentUser() user: SessionUser) {
+    return this.ingress.linkByKeys(id, Array.isArray(body?.keys) ? body.keys.map(String) : [], { actorId: user.id, actorEmail: user.email });
+  }
+
   @Post('deployments/:id/ingress')
   @RequirePermissions('replicator:write')
   @SessionOnly()

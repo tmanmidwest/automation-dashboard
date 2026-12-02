@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { BadRequestException, Injectable, NotFoundException, type OnModuleInit } from '@nestjs/common';
 import type {
   PortainerAdoptCheck, PortainerAdoptInput, PortainerAdoptMode, PortainerAdoptPlan, PortainerAdoptQueueInput,
-  PortainerAdoptRun, PortainerAdoptStep, ReplicatorFixedPort, ReplicatorImportSource, ReplicatorVariable,
+  PortainerAdoptRun, PortainerAdoptStep, ReplicatorFixedPort, ReplicatorFoundRoute, ReplicatorImportSource, ReplicatorVariable,
 } from '@cerebro/shared';
 import type { ReplicatorAdoptRun } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -18,6 +18,7 @@ import type { PortainerApi, PortainerStack } from '../connectors/portainer/porta
 import { PortainerImportService } from '../app-replicator/portainer-import.service';
 import { DeploymentService } from '../app-replicator/deployment.service';
 import { PortAllocatorService } from '../app-replicator/port-allocator.service';
+import { IngressService } from '../app-replicator/ingress.service';
 import { dockerTargetFrom } from '../app-replicator/docker-target';
 import { rewriteRelativeBinds } from '../app-replicator/portainer-compose';
 import { StackBackupService } from '../stack-backup/stack-backup.service';
@@ -60,7 +61,7 @@ const MAX_QUEUE = 20;
 
 type Actor = { actorId?: string; actorEmail?: string };
 type Say = (line: string) => void;
-type PlanInput = { appId?: string; repoTargetId?: string; destInstanceId?: string | null; copyBinds?: boolean };
+type PlanInput = { appId?: string; repoTargetId?: string; destInstanceId?: string | null; copyBinds?: boolean; unmanagedRoutes?: string[] };
 
 /** A Docker host as the adopt needs it. */
 interface Host {
@@ -83,6 +84,9 @@ interface Prepared {
   app: { id: string; name: string; compose: string | null; variables: ReplicatorVariable[]; fixedPorts: ReplicatorFixedPort[]; importedFrom: ReplicatorImportSource | null };
   policyId: string | null;
   helperImage: string | null;
+  /** Existing CF/NPM routes to the stack, and the keys to link to the deployment afterwards. */
+  routes: ReplicatorFoundRoute[];
+  manageRoutes: Set<string>;
 }
 
 /**
@@ -123,6 +127,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
     private readonly targets: BackupTargetService,
     private readonly logging: LoggingService,
     private readonly audit: AuditService,
+    private readonly ingress: IngressService,
   ) {}
 
   /** A run stranded by a restart can't finish; settle it so the way back is offered. */
@@ -257,6 +262,35 @@ export class ReplicatorAdoptService implements OnModuleInit {
       else ok('ports', 'Ports', `Keeps ${split.hostPorts.join(', ')}`);
     }
 
+    // Existing Cloudflare tunnel / NPM routes to the stack: carried along.
+    let routes: ReplicatorFoundRoute[] = [];
+    if (src && inspection) {
+      const srcIp = await this.ingress.hostIpOf(src.instanceId).catch(() => '');
+      const names = inspection.containers.flatMap((c) => [c.name.replace(/^\//, ''), c.service ?? '']).filter(Boolean);
+      routes = await this.ingress.findRoutes({ hosts: [srcIp, src.ssh?.host ?? ''], ports: split.hostPorts, names }).catch(() => []);
+    }
+    const unmanaged = new Set((input.unmanagedRoutes ?? []).map(String));
+    const manageRoutes = new Set(routes.filter((r) => !unmanaged.has(r.key) && !r.byName && !r.path && !r.linkedElsewhere && !r.linkedIngressId).map((r) => r.key));
+    if (routes.length) {
+      const name = (r: ReplicatorFoundRoute) => `${r.hostname}${r.path ?? ''}`;
+      const byName = routes.filter((r) => r.byName);
+      const elsewhere = routes.filter((r) => r.linkedElsewhere);
+      const movable = routes.filter((r) => !r.byName && !r.linkedElsewhere);
+      const parts: string[] = [];
+      if (movable.length) {
+        parts.push(mode === 'move'
+          ? `${movable.map(name).join(', ')} ${movable.length > 1 ? 'are' : 'is'} re-pointed to ${dest?.name ?? 'the new host'} once it's healthy (back again if the move rolls back).`
+          : `${movable.map(name).join(', ')} already ${movable.length > 1 ? 'point' : 'points'} here and stay${movable.length > 1 ? '' : 's'} as ${movable.length > 1 ? 'they are' : 'it is'}.`);
+        if (manageRoutes.size) parts.push(`${manageRoutes.size} become${manageRoutes.size > 1 ? '' : 's'} the deployment's own route${manageRoutes.size > 1 ? 's' : ''} (removing the deployment would then remove ${manageRoutes.size > 1 ? 'them' : 'it'}).`);
+      }
+      if (byName.length) parts.push(`${byName.map((r) => `${name(r)} → ${r.upstreamHost}:${r.port}`).join(', ')} ${byName.length > 1 ? 'point' : 'points'} at a container name${mode === 'move' ? `, which won't follow the move: change ${byName.length > 1 ? 'them' : 'it'} to ${dest?.name ?? 'the new host'}'s address afterwards` : ''}.`);
+      if (elsewhere.length) parts.push(`${elsewhere.map((r) => `${name(r)} (${r.linkedElsewhere})`).join(', ')} already belong${elsewhere.length > 1 ? '' : 's'} to another deployment and ${elsewhere.length > 1 ? 'are' : 'is'} left alone.`);
+      const status = (mode === 'move' && byName.length) || elsewhere.length ? 'warn' : 'ok';
+      checks.push({ id: 'routes', label: 'Tunnel and proxy routes', status, detail: parts.join(' ') });
+    } else if (src) {
+      ok('routes', 'Tunnel and proxy routes', 'No Cloudflare tunnel or NPM route points at this stack.');
+    }
+
     // Will it work there? Images for the new CPU, images built on the old host,
     // database files across CPU types (room on the new host comes after the binds).
     let destInfo: DockerInfo | null = null;
@@ -365,6 +399,8 @@ export class ReplicatorAdoptService implements OnModuleInit {
       portainerFolder,
       copyTo,
       ports: split.hostPorts,
+      routes,
+      unmanagedRoutes: routes.filter((r) => !manageRoutes.has(r.key)).map((r) => r.key),
       checks,
       canStart: !checks.some((c) => c.status === 'fail'),
     };
@@ -372,6 +408,8 @@ export class ReplicatorAdoptService implements OnModuleInit {
       plan, api, stack, originalCompose, inspection, src, dest, app,
       policyId: policy?.id ?? null,
       helperImage: repoTargets.find((t) => t.id === repoTargetId)?.helperImage ?? null,
+      routes,
+      manageRoutes,
     };
   }
 
@@ -411,7 +449,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
     const prepared: Prepared[] = [];
     const problems: string[] = [];
     for (const it of items) {
-      const p = await this.prepare(it.instanceId, Number(it.stackId), { appId: it.appId, repoTargetId: input.repoTargetId, destInstanceId: it.destInstanceId, copyBinds: it.copyBinds });
+      const p = await this.prepare(it.instanceId, Number(it.stackId), { appId: it.appId, repoTargetId: input.repoTargetId, destInstanceId: it.destInstanceId, copyBinds: it.copyBinds, unmanagedRoutes: it.unmanagedRoutes });
       if (!p.plan.canStart) problems.push(`${p.stack.Name}: ${blockers(p.plan)}`);
       prepared.push(p);
     }
@@ -442,7 +480,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
       const it = items[i];
       let p: Prepared | null = null;
       try {
-        p = await this.prepare(it.instanceId, Number(it.stackId), { appId: it.appId, repoTargetId, destInstanceId: it.destInstanceId, copyBinds: it.copyBinds });
+        p = await this.prepare(it.instanceId, Number(it.stackId), { appId: it.appId, repoTargetId, destInstanceId: it.destInstanceId, copyBinds: it.copyBinds, unmanagedRoutes: it.unmanagedRoutes });
       } catch (err) {
         await this.patch(id, { status: 'error', step: 'failed', finishedAt: new Date(), message: `Could not check it before starting: ${msg(err)}` });
       }
@@ -600,9 +638,10 @@ export class ReplicatorAdoptService implements OnModuleInit {
       deploymentId = await this.deployAndCheck(runId, p, say, actor);
 
       await this.markAdopted(p, deploymentId);
+      const routeNote = await this.linkRoutes(p, deploymentId, say);
       await cleanupPolicy();
       const doneMsg = `Adopted. "${p.stack.Name}" now runs as an App Replicator deployment on ${host.name}, with the same volumes and ports.` +
-        `${p.plan.copyTo ? ` Data from Portainer's folder is in ${p.plan.copyTo}.` : ''}`;
+        `${p.plan.copyTo ? ` Data from Portainer's folder is in ${p.plan.copyTo}.` : ''}${routeNote}`;
       say(doneMsg);
       await this.finish(runId, started, log, { status: 'success', step: 'done', message: doneMsg });
       await this.audit.record({ ...actor, action: 'replicator.adopt', target: p.stack.Name, meta: { runId, deploymentId, snapshot: snap, mode: 'in-place' } }).catch(() => undefined);
@@ -642,6 +681,9 @@ export class ReplicatorAdoptService implements OnModuleInit {
     let stopped = false;
     let deploymentId: string | null = null;
     let repointed = false;
+    let routesMoved: ReplicatorFoundRoute[] = [];
+    let destIp = '';
+    let srcIp = '';
     let cleanupPolicy: () => Promise<void> = async () => undefined;
 
     try {
@@ -684,6 +726,19 @@ export class ReplicatorAdoptService implements OnModuleInit {
       // 4–5. Deploy on the new host and check it.
       deploymentId = await this.deployAndCheck(runId, p, say, actor);
 
+      // 5b. Send existing tunnel/proxy routes to the new host (same port and scheme).
+      const movable = p.routes.filter((r) => !r.byName && !r.linkedElsewhere);
+      if (movable.length) {
+        destIp = await this.ingress.hostIpOf(dest.instanceId).catch(() => '');
+        srcIp = await this.ingress.hostIpOf(src.instanceId).catch(() => '');
+        if (!destIp) throw new Error(`Couldn't tell ${dest.name}'s address to point the routes at.`);
+        say(`Pointing ${movable.length} route(s) at ${destIp}: ${movable.map((r) => `${r.hostname}${r.path ?? ''}`).join(', ')}…`);
+        const res = await this.ingress.repointFound(movable, destIp);
+        routesMoved = res.done;
+        if (res.problems.length) throw new Error(`Couldn't re-point ${res.problems.join('; ')}`);
+        say('Routes now point at the new host.');
+      }
+
       // 6. Only now: delete it in Portainer (its containers on the old host are stopped).
       await step('removing');
       say(`Deleting "${p.stack.Name}" in Portainer…`);
@@ -698,10 +753,11 @@ export class ReplicatorAdoptService implements OnModuleInit {
       }
 
       await this.markAdopted(p, deploymentId);
+      const routeNote = await this.linkRoutes(p, deploymentId, say);
       await cleanupPolicy();
       const doneMsg = `Moved. "${p.stack.Name}" now runs as an App Replicator deployment on ${dest.name}, with the same data and ports.` +
         `${p.plan.copyTo ? ` Data from Portainer's folder is in ${p.plan.copyTo}.` : ''}` +
-        `${p.plan.volumes.length ? ` The old volumes are still on ${src.name}; remove them when you're happy.` : ''}${note}`;
+        `${p.plan.volumes.length ? ` The old volumes are still on ${src.name}; remove them when you're happy.` : ''}${routeNote}${note}`;
       say(doneMsg);
       await this.finish(runId, started, log, { status: 'success', step: 'done', message: doneMsg });
       await this.audit.record({ ...actor, action: 'replicator.adopt', target: p.stack.Name, meta: { runId, deploymentId, snapshot: snap, mode: 'move', from: src.name, to: dest.name } }).catch(() => undefined);
@@ -712,6 +768,11 @@ export class ReplicatorAdoptService implements OnModuleInit {
       say(`FAILED: ${reason}`);
       await cleanupPolicy();
       let message = `${reason} Nothing was changed; the stack is still in Portainer.`;
+      if (routesMoved.length && srcIp) {
+        say(`Pointing ${routesMoved.length} route(s) back at ${srcIp}…`);
+        const back = await this.ingress.repointFound(routesMoved, srcIp).catch((e) => ({ done: [], problems: [msg(e)] }));
+        if (back.problems.length) say(`WARNING: couldn't point back ${back.problems.join('; ')}. Fix ${back.problems.length > 1 ? 'those routes' : 'that route'} by hand.`);
+      }
       if (stopped) {
         await step('rolling-back');
         const back = await this.restartSource(runId, p.app.id, repointed ? p.app.compose : undefined, deploymentId, src, project, say, actor);
@@ -726,6 +787,27 @@ export class ReplicatorAdoptService implements OnModuleInit {
       void this.logging.warn('replicator', `[${project}] move failed: ${reason.slice(0, 300)}`);
       return false;
     }
+  }
+
+  /** Make the picked found routes the deployment's own. Never fails the adopt: returns a note for the summary. */
+  private async linkRoutes(p: Prepared, deploymentId: string, say: Say): Promise<string> {
+    const pick = p.routes.filter((r) => p.manageRoutes.has(r.key));
+    const byName = p.routes.filter((r) => r.byName);
+    let note = '';
+    if (pick.length) {
+      try {
+        const res = await this.ingress.linkRoutes(deploymentId, pick, null);
+        if (res.linked.length) say(`Routes now managed by App Replicator: ${res.linked.join(', ')}.`);
+        if (res.skipped.length) say(`Routes left unmanaged: ${res.skipped.join('; ')}.`);
+        if (res.linked.length) note += ` ${res.linked.length} existing route(s) are now its routes (${res.linked.join(', ')}).`;
+      } catch (err) {
+        say(`WARNING: couldn't link the routes (${msg(err)}). Use "Find existing routes" on the deployment.`);
+      }
+    }
+    if (byName.length && p.plan.mode === 'move') {
+      note += ` ${byName.map((r) => `${r.hostname}${r.path ?? ''}`).join(', ')} still point${byName.length > 1 ? '' : 's'} at a container name: change ${byName.length > 1 ? 'them' : 'it'} to the new host's address.`;
+    }
+    return note;
   }
 
   /** Bind paths a move carries: Portainer's folder, plus the others when asked. */

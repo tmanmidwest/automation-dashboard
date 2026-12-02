@@ -189,6 +189,28 @@ copied), and volumes with the same names that would be overwritten (a warning).
   against what the new host has available warns when it's over 70%. Anything that can't be read
   (a socket proxy that blocks it, no sudo for `du`) is skipped rather than guessed.
 
+**Existing tunnel and proxy routes.** The checks also look for Cloudflare tunnel routes and Nginx
+Proxy Manager proxy hosts that already point at the stack (made by hand, outside App Replicator):
+an upstream on the stack's host (its IP or name, looked up both ways in DNS) and one of its
+published ports, or one of its container/service names. The Adopt dialog lists them:
+
+- *In place*, they keep pointing where they do. *On a move*, once the new copy is healthy (and
+  before Portainer's copy is deleted) each is pointed at the new host on the same port, keeping
+  its scheme and path. If one can't be changed, the move rolls back and the ones already changed
+  point back at the old host.
+- Ticked routes (all, by default) become the deployment's own routes once the adopt succeeds, so
+  they show under its Ingress, follow later Stack Migrate moves, and are **removed with the
+  deployment**. Untick one to leave it yours (a move still re-points it).
+- Left alone: path rules (`/api`; managing one would let removing the deployment drop the whole
+  hostname), routes that already belong to another deployment, and routes that point at a container
+  name (cloudflared or NPM on the same Docker network). Those can't follow a move by IP; the
+  check warns and the summary says to change them to the new host's address.
+- One NPM proxy host serving several domains counts as one route.
+
+For deployments that already exist (adopted before this, or deployed by App Replicator and then
+given a route by hand), **Ingress → Find existing routes** runs the same search and lets you pick
+which to take over. Routes behind a tunnel the Cloudflare connector can't see aren't found.
+
 **Queue.** Tick several imported stacks and choose **Adopt selected…**. Each gets its checks and
 its own host choice; typing `adopt <n>` starts them one after another. Every stack is checked up
 front (all must pass) and again just before its turn. The first failure rolls that stack back and
