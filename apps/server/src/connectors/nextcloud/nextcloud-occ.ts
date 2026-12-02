@@ -144,8 +144,16 @@ function str(v: unknown): string {
   return typeof v === 'string' ? v : '';
 }
 
-/** Descriptions can carry {placeholders} or a little HTML; keep the text readable. Tags are
- *  dropped, then any leftover angle bracket too, so no markup survives (e.g. "<scr<b>ipt"). */
+/** Descriptions can carry {placeholders} or a little HTML; keep the text readable. One pass
+ *  over the characters drops everything from a `<` to the next `>`, and no angle bracket
+ *  survives, so nested tricks like "<scr<b>ipt>" leave no markup. */
 function stripTags(v: string): string {
-  return v.replace(/<[^>]*>/g, '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+  let out = '';
+  let depth = 0;
+  for (const ch of v) {
+    if (ch === '<') { depth++; continue; }
+    if (ch === '>') { if (depth > 0) depth--; continue; }
+    if (depth === 0) out += ch;
+  }
+  return out.replace(/\s+/g, ' ').trim();
 }
