@@ -167,9 +167,27 @@ Docker connector with SSH (move). A move never deletes in Portainer until the ne
 A failure in steps 1–4 removes the new deployment, puts the app's compose back as it was and starts
 the old containers again, so Portainer never loses the stack. The old volumes stay on the old host
 after a successful move; remove them once you're happy. Extra checks for a move: the new host
-doesn't already run that project, its ports are free, its CPU type (a warning when it differs),
-other bind folders exist there (or are copied), and volumes with the same names that would be
-overwritten (a warning).
+doesn't already run that project, its ports are free, other bind folders exist there (or are
+copied), and volumes with the same names that would be overwritten (a warning).
+
+**Moving to a different kind of host** (an x86 VM to a Raspberry Pi, say). Before anything stops:
+
+- *Images for the new CPU.* When the CPU types differ, each image's tag is looked up for the new
+  host's platform: through that host's Docker daemon first (its own registry logins), else straight
+  from the registry. An image with no build for it fails the check, unless the app's compose has a
+  `build:` section for that service (then the new host builds it). A registry that can't be asked
+  is a warning.
+- *Images built on the old host* (no registry digest) can't be pulled anywhere else: the check
+  fails unless compose builds them. If a registry has an image of the same name, it's a warning
+  instead, since the new host would pull that one rather than the local build.
+- *Database files across CPU types.* Volumes are copied file by file. Postgres (and Postgres-based
+  images such as TimescaleDB/PostGIS) doesn't promise its files work on another CPU type, so a move
+  across CPU types warns and suggests a `pg_dump` hook on the stack's backup or a trial move first.
+- *Room on the new host.* The volumes' size (Docker's own disk usage on the old host) against free
+  space in Docker's data folder on the new host, and the copied folders' size against free space
+  in its stacks folder: not enough fails, nearly full (over 80%) warns. Memory the stack uses now
+  against what the new host has available warns when it's over 70%. Anything that can't be read
+  (a socket proxy that blocks it, no sudo for `du`) is skipped rather than guessed.
 
 **Queue.** Tick several imported stacks and choose **Adopt selected…**. Each gets its checks and
 its own host choice; typing `adopt <n>` starts them one after another. Every stack is checked up

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Moving a stack to a different kind of host is checked first** (App Replicator, Import from
+  Portainer → Adopt → Run it on). Before a move, Cerebro checks that every image has a build for the
+  new host's CPU (an x86 VM to a Raspberry Pi, say), that images built on the old host can be
+  rebuilt or pulled there, warns about Postgres data moving across CPU types, and compares the
+  data's size and the stack's memory use with what the new host has free. See
+  docs/portainer-import.md, "Moving to a different kind of host".
 - **Move Portainer stacks to another host, adopt several at once** (App Replicator, step 3 of 3,
   docs/portainer-import.md). The Adopt dialog can now run the stack on another Docker host: it
   stops it on the old host, backs it up, restores the data on the new one, deploys and checks it

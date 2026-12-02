@@ -176,6 +176,35 @@ export async function remoteImageMeta(ref: string, platform: { os?: string; arch
   }
 }
 
+/**
+ * The platforms a tag is published for, read from the registry directly (for when a
+ * host's Docker daemon can't be asked — e.g. a socket proxy that blocks /distribution).
+ * A multi-platform index lists them; a single image says it in its config blob. Null
+ * when the registry can't be read (private, rate-limited, offline).
+ */
+export async function remotePlatforms(ref: string): Promise<{ os?: string; architecture?: string; variant?: string }[] | null> {
+  const p = parseImageRef(ref);
+  if (!p) return null;
+  const auth: { token?: string } = {};
+  try {
+    const top = await authedManifestReq(p, encodeURIComponent(p.tag), auth);
+    if (top.status < 200 || top.status >= 300 || !top.body) return null;
+    const list = top.body.manifests;
+    if (Array.isArray(list)) {
+      type Entry = { platform?: { os?: string; architecture?: string; variant?: string } };
+      return (list as Entry[]).map((m) => m.platform ?? {}).filter((x) => x.architecture && x.architecture !== 'unknown');
+    }
+    const configDigest = (top.body.config as { digest?: string } | undefined)?.digest;
+    if (!configDigest) return [];
+    const config = await blobJson(p, configDigest, auth.token).catch(() => null);
+    if (!config) return [];
+    const arch = typeof config.architecture === 'string' ? config.architecture : undefined;
+    return arch ? [{ os: typeof config.os === 'string' ? config.os : 'linux', architecture: arch, variant: typeof config.variant === 'string' ? config.variant : undefined }] : [];
+  } catch {
+    return null;
+  }
+}
+
 /** GET a JSON blob, following one redirect to the registry's storage/CDN host (without the token). */
 function blobJson(p: ParsedRef, digest: string, token?: string): Promise<Record<string, unknown> | null> {
   const get = (url: URL, withAuth: boolean, hops: number): Promise<Record<string, unknown> | null> =>

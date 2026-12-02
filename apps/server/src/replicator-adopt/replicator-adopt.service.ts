@@ -10,7 +10,9 @@ import { AuditService } from '../logging/audit.service';
 import { LoggingService } from '../logging/logging.service';
 import { ConnectorInstanceService } from '../connectors/connector-instance.service';
 import { DockerStackService } from '../connectors/docker/docker-stack.service';
-import type { DockerApi } from '../connectors/docker/docker-api';
+import type { DockerApi, DockerInfo } from '../connectors/docker/docker-api';
+import { remotePlatforms } from '../connectors/docker/docker-registry';
+import { normalizeArch } from '../stack-backup/image-platform';
 import { runSsh, shellQuote, type SshConfig } from '../connectors/docker/docker-ssh';
 import type { PortainerApi, PortainerStack } from '../connectors/portainer/portainer-api';
 import { PortainerImportService } from '../app-replicator/portainer-import.service';
@@ -24,10 +26,31 @@ import { BackupTargetService } from '../stack-backup/backup-target.service';
 import { hostAccess, NO_SSH_REASON } from '../stack-backup/docker-host';
 import { inspectStack, type StackInspection } from '../stack-backup/stack-inspect';
 import { runHelper } from '../stack-backup/helper-runner';
+import { checkImages, databaseCheck, roomCheck, servicesWithBuild, type Platform } from './move-fit';
 import { deployValuesFrom, isPlumbingBind, moveInCompose, movePath, portainerFolderOf, projectName } from './adopt-plan';
 
 const MAX_LOG_CHARS = 64 * 1024;
 const POLL_MS = 3000;
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timed out')), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
+
+/**
+ * The platforms a tag is published for, asked through the new host's daemon first (its
+ * own registry logins, the same path its pull takes), else straight from the registry
+ * (a socket proxy may block /distribution). Null when neither answers.
+ */
+async function platformsOn(api: DockerApi, ref: string): Promise<Platform[] | null> {
+  try {
+    const r = await withTimeout(api.distributionInspect(ref), 15_000);
+    if (r.Platforms?.length) return r.Platforms;
+  } catch { /* fall back to the registry */ }
+  return withTimeout(remotePlatforms(ref), 20_000).catch(() => null);
+}
 const BACKUP_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const RESTORE_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const DEPLOY_TIMEOUT_MS = 30 * 60_000;
@@ -234,13 +257,26 @@ export class ReplicatorAdoptService implements OnModuleInit {
       else ok('ports', 'Ports', `Keeps ${split.hostPorts.join(', ')}`);
     }
 
-    // CPU: images are pulled again on a new host, so its architecture matters.
-    if (mode === 'move' && src && dest) {
+    // Will it work there? Images for the new CPU, images built on the old host,
+    // database files across CPU types (room on the new host comes after the binds).
+    let destInfo: DockerInfo | null = null;
+    if (mode === 'move' && src && dest && inspection) {
       const [a, b] = await Promise.all([src.api.info().catch(() => null), dest.api.info().catch(() => null)]);
-      const arch = (x?: string) => (x === 'aarch64' ? 'arm64' : x === 'x86_64' ? 'amd64' : x);
-      if (a?.Architecture && b?.Architecture && arch(a.Architecture) !== arch(b.Architecture)) {
-        warn('arch', 'Same CPU type', `${src.name} is ${a.Architecture} and ${dest.name} is ${b.Architecture}. Every image needs a build for ${b.Architecture}, or the deploy fails (and rolls back).`);
-      }
+      destInfo = b;
+      const sp = normalizeArch(a?.Architecture), dp = normalizeArch(b?.Architecture);
+      const fit = await checkImages(inspection.images, {
+        buildable: servicesWithBuild(appRow?.compose || originalCompose),
+        src: { name: src.name, platform: sp },
+        dest: { name: dest.name, platform: dp },
+        platformsFor: (ref) => platformsOn(dest.api, ref),
+      });
+      const add = (id: string, label: string, c: { status: 'ok' | 'warn' | 'fail'; detail: string }) => checks.push({ id, label, status: c.status, detail: c.detail });
+      add('images-local', 'Images reachable from the new host', fit.local);
+      if (fit.arch) add('arch', 'Images for the new CPU', fit.arch);
+      else if (!sp || !dp) warn('arch', 'Images for the new CPU', "Couldn't read one host's CPU type, so images weren't checked against it.");
+      const crossArch = !!sp && !!dp && (sp.architecture !== dp.architecture || (sp.variant ?? '') !== (dp.variant ?? ''));
+      const db = databaseCheck(inspection.containers, crossArch);
+      if (db) add('database', 'Database files across CPU types', db);
     }
 
     // Portainer's folder: data under it goes with the stack, so it's copied out.
@@ -275,6 +311,16 @@ export class ReplicatorAdoptService implements OnModuleInit {
         if (missing.length) fail('binds', 'Bind folders', `${missing.join(', ')} ${missing.length > 1 ? "don't" : "doesn't"} exist on ${dest.name}. Tick "Copy bind folders" to bring them along, or create them there (a NAS share, for example).`);
         else ok('binds', 'Bind folders', `Already on ${dest.name} (not copied): ${otherBinds.join(', ')}`);
       }
+    }
+
+    // Room on the new host: volumes land in Docker's data folder, folders in the stacks folder.
+    if (mode === 'move' && src && dest?.ssh && inspection) {
+      const room = await this.roomOnDest(src, dest, destInfo, inspection, [
+        ...(portainerFolder ? [portainerFolder] : []),
+        ...(copyBinds ? otherBinds : []),
+      ]);
+      if (room.disk) checks.push({ id: 'disk', label: `Disk on ${dest.name}`, status: room.disk.status, detail: room.disk.detail });
+      if (room.memory) checks.push({ id: 'memory', label: `Memory on ${dest.name}`, status: room.memory.status, detail: room.memory.detail });
     }
 
     // Safety backup (in place) / the copy itself (move).
@@ -1045,6 +1091,45 @@ export class ReplicatorAdoptService implements OnModuleInit {
   }
 
   // ── Helpers ───────────────────────────────────────────────────────
+
+  /** Free space and memory on the new host against what the stack takes now (best effort: unknowns are skipped). */
+  private async roomOnDest(src: Host, dest: Host, destInfo: DockerInfo | null, insp: StackInspection, folders: string[]) {
+    const names = new Set(insp.volumes.map((v) => v.name));
+    const [df, used, folderBytes, destDisk] = await Promise.all([
+      withTimeout(src.api.df(), 60_000).catch(() => null),
+      Promise.all(insp.containers.filter((c) => RUNNING.has(c.state ?? '')).map((c) =>
+        withTimeout(src.api.containerStats(c.id), 15_000).then((st) => {
+          const m = st.memory_stats as { usage?: number; stats?: { inactive_file?: number; total_inactive_file?: number } } | undefined;
+          return Math.max(0, (m?.usage ?? 0) - (m?.stats?.inactive_file ?? m?.stats?.total_inactive_file ?? 0));
+        }).catch(() => null))),
+      folders.length && src.ssh
+        ? runSsh(src.ssh, `{ sudo -n du -sb ${folders.map(shellQuote).join(' ')} 2>/dev/null || du -sb ${folders.map(shellQuote).join(' ')} 2>/dev/null; } | awk '{s+=$1} END {printf "%d", s}'`, undefined, 120_000)
+            .then((r) => Number(r.stdout.trim()) || null).catch(() => null)
+        : Promise.resolve(null),
+      runSsh(dest.ssh!,
+        `echo "D=$(df -B1 --output=avail ${shellQuote(destInfo?.DockerRootDir || '/var/lib/docker')} 2>/dev/null | tail -n 1)"; ` +
+        `d=${shellQuote(dest.stacksDir)}; while [ ! -e "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; ` +
+        `echo "S=$(df -B1 --output=avail "$d" 2>/dev/null | tail -n 1)"; ` +
+        `echo "M=$(awk '/MemAvailable/{printf "%d", $2*1024}' /proc/meminfo)"`, undefined, 30_000)
+        .then((r) => {
+          const v = (k: string) => { const m = new RegExp(`^${k}=\\s*(\\d+)`, 'm').exec(r.stdout); return m ? Number(m[1]) : null; };
+          return [v('D'), v('S'), v('M')];
+        }).catch(() => null),
+    ]);
+    const volBytes = df?.Volumes
+      ? df.Volumes.filter((v) => v.Name && names.has(v.Name)).reduce((t, v) => t + Math.max(0, v.UsageData?.Size ?? 0), 0)
+      : null;
+    const mems = used.filter((x): x is number => x != null);
+    return roomCheck({
+      dest: dest.name,
+      disk: [
+        { label: "Docker's data folder (volumes)", need: volBytes, avail: destDisk?.[0] ?? null },
+        { label: `${dest.stacksDir} (folders)`, need: folderBytes, avail: destDisk?.[1] ?? null },
+      ],
+      memUsed: mems.length ? mems.reduce((a, b) => a + b, 0) : null,
+      memAvailable: destDisk?.[2] ?? null,
+    });
+  }
 
   private async host(instanceId: string): Promise<Host> {
     const inst = await this.instances.get(instanceId);

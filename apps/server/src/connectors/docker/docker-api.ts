@@ -61,6 +61,7 @@ export interface DockerInfo {
   Images?: number;
   NCPU?: number;
   MemTotal?: number;
+  DockerRootDir?: string;
   KernelVersion?: string;
   OperatingSystem?: string;
   ServerVersion?: string;
