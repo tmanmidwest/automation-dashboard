@@ -21,6 +21,7 @@ import type {
   RuleTrigger,
   TimelineEvent,
 } from '@cerebro/shared';
+import { localDay } from '../common/timezone';
 
 interface ActorCtx {
   actorId?: string | null;
@@ -39,6 +40,8 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   private cache: AutomationRule[] = [];
   /** ruleId → last fired epoch ms (cooldown guard). */
   private readonly lastFired = new Map<string, number>();
+  /** Last wall-clock minute each schedule rule fired in (DST fall-back guard). */
+  private readonly lastScheduleWall = new Map<string, string>();
   /** ruleId → recent match epoch ms (occurrences/debounce window). */
   private readonly recentMatches = new Map<string, number[]>();
 
@@ -171,10 +174,15 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   @Cron(CronExpression.EVERY_MINUTE)
   async scheduleTick(): Promise<void> {
     const now = new Date();
+    // Wall-clock minute in Cerebro's zone. The autumn DST change repeats an hour of
+    // wall time; remembering the last minute each rule fired keeps it to one run.
+    const wall = `${localDay(now)} ${now.getHours()}:${now.getMinutes()}`;
     for (const rule of this.cache) {
       if (rule.trigger.type !== 'schedule') continue;
+      if (!matchCron(rule.trigger.cron, now) || this.lastScheduleWall.get(rule.id) === wall) continue;
       if (!(await this.holds(rule.conditions, syntheticEvent()))) continue;
-      if (matchCron(rule.trigger.cron, now)) void this.fire(rule, `Schedule ${rule.trigger.cron}`, false);
+      this.lastScheduleWall.set(rule.id, wall);
+      void this.fire(rule, `Schedule ${rule.trigger.cron}`, false);
     }
   }
 
@@ -391,7 +399,7 @@ function renderTemplate(tpl: string, rule: AutomationRule, event?: TimelineEvent
   return tpl.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k: string) => tokens[k] ?? '');
 }
 
-/** True if the current server-local time is within [start,end] (HH:MM), wrapping past midnight. */
+/** True if the current time (Cerebro's time zone) is within [start,end] (HH:MM), wrapping past midnight. */
 function inTimeWindow(start: string, end: string): boolean {
   const now = new Date();
   const cur = now.getHours() * 60 + now.getMinutes();

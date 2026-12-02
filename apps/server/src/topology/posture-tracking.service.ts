@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { LoggingService } from '../logging/logging.service';
 import { SettingsService } from '../settings/settings.service';
 import { annotate, listLabels, planSync, type FindingRec } from './posture-tracking';
+import { localDay } from '../common/timezone';
 
 /** Where finding-level snoozes lived before per-item tracking; converted once, then removed. */
 const LEGACY_SNOOZE_KEY = 'posture.snoozes';
@@ -116,8 +117,8 @@ export class PostureTrackingService {
       action === 'reopen'
         ? `${who} reopened ${what}`
         : action === 'snooze'
-          ? `${who} snoozed ${what} until ${data.until!.toISOString().slice(0, 10)}`
-          : `${who} accepted the risk on ${what}${until ? ` until ${until.toISOString().slice(0, 10)}` : ''}${data.note ? `: "${data.note}"` : ''}`);
+          ? `${who} snoozed ${what} until ${localDay(data.until!)}`
+          : `${who} accepted the risk on ${what}${until ? ` until ${localDay(until)}` : ''}${data.note ? `: "${data.note}"` : ''}`);
     await this.prisma.$transaction([
       this.prisma.postureItemRecord.updateMany({ where: { findingId, label: { in: names } }, data }),
       this.prisma.postureEvent.create({ data: { findingId, kind: action === 'reopen' ? 'reopened' : action === 'snooze' ? 'snoozed' : 'accepted', text, actor: opts.actor ?? null } }),

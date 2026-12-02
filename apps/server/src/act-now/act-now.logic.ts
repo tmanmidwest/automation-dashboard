@@ -12,6 +12,7 @@ import {
   type OsUpdatePriority,
   type PostureFinding,
 } from '@cerebro/shared';
+import { localDay } from '../common/timezone';
 
 /**
  * Act Now (docs/act-now.md): turns update, posture and backup records into one ranked
@@ -462,7 +463,7 @@ export function backupItems(b: BackupIn, now: Date = new Date()): ActNowItem[] {
         ...base,
         key: `backup-policy:${p.id}`,
         tier: 4,
-        title: p.lastSuccess ? `${p.stackName} hasn’t backed up since ${p.lastSuccess.toISOString().slice(0, 10)}` : `${p.stackName} has never backed up`,
+        title: p.lastSuccess ? `${p.stackName} hasn’t backed up since ${localDay(p.lastSuccess)}` : `${p.stackName} has never backed up`,
         reason: [`On ${p.hostName}`, `scheduled ${p.scheduleText.toLowerCase()}`, lastGood].join(' · '),
         why: 'The schedule should have produced a backup by now, but nothing has succeeded. A scheduled backup that silently stops is only noticed when you need it.',
         fix: 'Check the stack on Stack Backups: run Back up now and look at the result.',

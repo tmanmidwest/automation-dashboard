@@ -19,6 +19,8 @@ import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { fmtAgo } from './health-ui';
+import { TimeZoneNote } from '@/components/TimeZoneNote';
+import { fromZonedInput, tomorrowAt } from '@/lib/timezone';
 
 /** OS updates UI pieces shared by the Health pages. docs/os-updates.md */
 
@@ -168,16 +170,14 @@ function WhenPicker({ later, setLater, at, setAt }: { later: boolean; setLater: 
         <label className="flex items-center gap-1.5"><input type="radio" checked={later} onChange={() => setLater(true)} /> Later</label>
         {later && <Input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} className="w-56" />}
       </div>
-      {later && <p className="text-xs text-muted-foreground mt-1">A machine that's offline then gets up to 4 hours to come back before the run counts as missed.</p>}
+      {later && <TimeZoneNote className="text-xs text-muted-foreground mt-1">A machine that's offline then gets up to 4 hours to come back before the run counts as missed.</TimeZoneNote>}
     </div>
   );
 }
 
+/** Tomorrow 03:00 in Cerebro's time zone (the picker reads and writes that zone, not the browser's). */
 function defaultLater(): string {
-  const d = new Date(Date.now() + 86_400_000);
-  d.setHours(3, 0, 0, 0);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  return tomorrowAt(3);
 }
 
 type Skipped = { agentId: string; name: string; reason: string }[];
@@ -208,7 +208,7 @@ export function InstallDialog({ machines, onClose, onDone }: { machines: OsUpdat
     setBusy(true); setErr(null);
     try {
       const res = await api.post<{ runs: OsUpdateRun[]; skipped: Skipped }>('/api/os-updates/install', {
-        agentIds: machines.map((m) => m.agentId), scope: sendScope, reboot, snapshot, ...(later ? { at: new Date(at).toISOString() } : {}),
+        agentIds: machines.map((m) => m.agentId), scope: sendScope, reboot, snapshot, ...(later ? { at: fromZonedInput(at)?.toISOString() } : {}),
       });
       if (res.skipped.length) {
         setSkipped(res.skipped);
@@ -312,7 +312,7 @@ export function RebootDialog({ machines, onClose, onDone }: { machines: OsUpdate
     setBusy(true); setErr(null);
     try {
       const res = await api.post<{ runs: OsUpdateRun[]; skipped: Skipped }>('/api/os-updates/reboot', {
-        agentIds: machines.map((m) => m.agentId), ...(later ? { at: new Date(at).toISOString() } : {}),
+        agentIds: machines.map((m) => m.agentId), ...(later ? { at: fromZonedInput(at)?.toISOString() } : {}),
       });
       if (res.runs.length) onDone(res.runs);
       if (res.skipped.length) { setSkipped(res.skipped); return; }
@@ -543,7 +543,7 @@ export function ScheduleDialog({ schedule, machines, onClose, onSaved }: { sched
             </select>
           </div>
         </div>
-        <p className="text-xs text-muted-foreground -mt-2">Server time. A machine that's offline when its ring starts (a laptop that's asleep) gets until the window closes.</p>
+        <TimeZoneNote className="text-xs text-muted-foreground -mt-2">A machine that's offline when its ring starts (a laptop that's asleep) gets until the window closes.</TimeZoneNote>
         <div className="flex flex-wrap gap-x-6 gap-y-2">
           <label className="flex items-center gap-2"><input type="checkbox" checked={v.snapshot} onChange={(e) => set({ snapshot: e.target.checked })} /> Proxmox snapshot first (VMs and containers Cerebro can match)</label>
           <label className="flex items-center gap-2"><input type="checkbox" checked={v.stopOnFailure} onChange={(e) => set({ stopOnFailure: e.target.checked })} /> Hold back later rings if one fails</label>

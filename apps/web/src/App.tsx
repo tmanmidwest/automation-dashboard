@@ -46,6 +46,7 @@ import { Agents } from '@/pages/settings/Agents';
 import { AgentEditor } from '@/pages/settings/AgentEditor';
 import { McpServers } from '@/pages/settings/McpServers';
 import { ZumaSettings } from '@/pages/settings/ZumaSettings';
+import { TimeZoneSettings } from '@/pages/settings/TimeZone';
 
 // The map pulls in React Flow + ELK; load it only when someone opens it.
 import { ACT_NOW_PERMS } from '@/components/ActNowTile';
@@ -148,6 +149,7 @@ function Router() {
       <Route path="/settings/logs" element={<Protected><RequirePerm perm="logs:read"><Logs /></RequirePerm></Protected>} />
       <Route path="/settings/about" element={<Protected><About /></Protected>} />
       <Route path="/settings/authentication" element={<Protected><RequirePerm perm="settings:read"><Authentication /></RequirePerm></Protected>} />
+      <Route path="/settings/time-zone" element={<Protected><RequirePerm perm="settings:read"><TimeZoneSettings /></RequirePerm></Protected>} />
       <Route path="/settings/email" element={<Protected><RequirePerm perm="settings:read"><Email /></RequirePerm></Protected>} />
       <Route path="/settings/notifications" element={<Protected><RequirePerm perm="settings:read"><Notifications /></RequirePerm></Protected>} />
       <Route path="/settings/secrets" element={<Protected><RequirePerm perm="secrets:read"><Secrets /></RequirePerm></Protected>} />

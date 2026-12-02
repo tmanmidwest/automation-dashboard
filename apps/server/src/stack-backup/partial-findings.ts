@@ -1,5 +1,6 @@
 import type { PostureFinding } from '@cerebro/shared';
 import { describeUnreadablePath } from './restic-cli';
+import { localDay } from '../common/timezone';
 
 /** One stack whose latest backup came back `partial`. */
 export interface PartialBackupIn {
@@ -38,7 +39,7 @@ export function partialBackupFindings(rows: PartialBackupIn[]): PostureFinding[]
       note: [
         `${plural(r.unreadableCount, 'path')} unreadable`,
         r.sample.length ? `e.g. ${r.sample.slice(0, 2).join(', ')}` : null,
-        r.at ? `since ${r.at.toISOString().slice(0, 10)}` : null,
+        r.at ? `since ${localDay(r.at)}` : null,
       ].filter(Boolean).join(' · '),
       url: `/backups?tab=stacks&q=${encodeURIComponent(r.stackName)}`,
     })),

@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
+import { TimeZoneNote } from '@/components/TimeZoneNote';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -791,10 +792,10 @@ export function SetDialog({ set, targets, hosts, onClose, onSaved }: {
               </>
             )}
           </div>
-          <p className="text-xs text-muted-foreground mt-2">
-            Server local time. Stacks sharing a repository run one after another, so the whole set finishes later than
+          <TimeZoneNote className="text-xs text-muted-foreground mt-2">
+            Stacks sharing a repository run one after another, so the whole set finishes later than
             the start time.{!enabled && ' Turning the set off pauses every stack that takes its schedule from it.'}
-          </p>
+          </TimeZoneNote>
         </div>
 
         <div className="grid sm:grid-cols-2 gap-3">

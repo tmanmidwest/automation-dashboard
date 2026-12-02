@@ -12,6 +12,7 @@ import { StackBackupScheduler } from './stack-backup-scheduler.service';
 import { clearStaleLocks, isLockedOutput, runResticLocalTolerant } from './restic-cli';
 import { describeSchedule, isDue, nextRunAt, type BackupSchedule } from '../common/backup-schedule';
 import { SNAPSHOT_STATUSES } from './run-status';
+import { minuteSlot } from '../common/timezone';
 
 const SCHEDULE_KEY = 'stackBackup.verifySchedule';
 const LAST_KEY = 'stackBackup.verifyLast';
@@ -100,7 +101,7 @@ export class StackBackupAssuranceService {
   @Cron(CronExpression.EVERY_MINUTE)
   async verifyTick(): Promise<void> {
     const now = new Date();
-    const slot = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    const slot = String(minuteSlot(now)); // epoch minute: a fall-back hour can't repeat it
     if (slot === this.lastSlot) return;
     const s = await this.loadSchedule().catch(() => null);
     if (!s?.enabled || !isDue(asSchedule(s), now)) return;

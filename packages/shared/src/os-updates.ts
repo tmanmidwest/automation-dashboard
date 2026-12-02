@@ -349,7 +349,7 @@ export interface OsUpdateSchedule {
   lastFiredAt: string | null;
   /** ISO, server-computed. */
   nextRunAt: string | null;
-  /** e.g. "Sun, Wed at 03:00 (server time)". */
+  /** e.g. "Sun, Wed at 03:00 CST" (Cerebro's time zone). */
   description: string;
 }
 

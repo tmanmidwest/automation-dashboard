@@ -10,6 +10,7 @@ import { EnableToggle, type Severity } from './notify-ui';
 import { SignalCard } from './SignalCard';
 import { AlertsMatrix } from './AlertsMatrix';
 import { NotificationHistory } from './NotificationHistory';
+import { tzAbbrev, useAppTimeZone } from '@/lib/timezone';
 
 interface QuietCfg {
   enabled: boolean;
@@ -39,6 +40,7 @@ const QUIET_FLOORS: { value: Severity; label: string }[] = [
 
 export function Notifications() {
   const { can } = useAuth();
+  const tz = useAppTimeZone();
   const writable = can('settings:write');
   const [cfg, setCfg] = useState<NotifCfg | null>(null);
   const [textbeltKey, setTextbeltKey] = useState('');
@@ -220,7 +222,7 @@ export function Notifications() {
               <div>
                 <CardTitle className="text-base">Quiet hours</CardTitle>
                 <CardDescription>
-                  Hold non-urgent alerts overnight on the chosen channels (server time).
+                  Hold non-urgent alerts overnight on the chosen channels. Times are in {tz} ({tzAbbrev(new Date(), tz)}).
                 </CardDescription>
               </div>
               <EnableToggle

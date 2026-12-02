@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { ShieldCheck, Mail, Bell, KeyRound, Boxes, Lock, DatabaseBackup, Cpu, Bot, Plug, BadgeCheck, Users, ScrollText, Info } from 'lucide-react';
+import { ShieldCheck, Mail, Bell, KeyRound, Boxes, Lock, DatabaseBackup, Cpu, Bot, Plug, BadgeCheck, Users, ScrollText, Info, Clock } from 'lucide-react';
 import type { Permission } from '@cerebro/shared';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
@@ -15,6 +15,7 @@ export function SettingsHome() {
   // card carries its own permission — the routes enforce the same ones.
   const configSections: SettingsSection[] = [
     { to: '/settings/authentication', icon: ShieldCheck, title: 'Authentication', desc: 'Local accounts and OIDC single sign-on.', perm: 'settings:read' },
+    { to: '/settings/time-zone', icon: Clock, title: 'Time zone', desc: 'The zone schedules run in and times are shown in.', perm: 'settings:read' },
     { to: '/settings/email', icon: Mail, title: 'Email', desc: 'Outbound SMTP server for notifications.', perm: 'settings:read' },
     { to: '/settings/notifications', icon: Bell, title: 'Notifications', desc: 'Outbound alerts by email and SMS.', perm: 'settings:read' },
     { to: '/settings/secrets', icon: Lock, title: 'Secrets Vault', desc: 'Stored credentials, rotation policies, and last-used tracking.', perm: 'secrets:read' },

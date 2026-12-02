@@ -18,6 +18,7 @@ import {
   AwsNatGateway, AwsLoadBalancer, AwsEbsSnapshot, AwsRdsSnapshot, AwsLambdaFunction, AwsCloudFrontDistribution, AwsDynamoTable, AwsElastiCacheCluster,
   EcsTaskDefInput, EcsServiceInput, EnsureAlbInput, CreateTargetGroupInput, CreateListenerRuleInput,
 } from './aws-api';
+import { localDateTime } from '../../common/timezone';
 
 /**
  * Low-level deploy primitives invoked programmatically by the App Replicator's ECS
@@ -174,7 +175,7 @@ const INSTANCE_TYPES = [
 
 function timeAgo(d?: Date): string | undefined {
   if (!d) return undefined;
-  return d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+  return localDateTime(d);
 }
 
 /** Cost Explorer is billed per call, and spend moves ~daily — cache it for a day. */
@@ -1065,7 +1066,7 @@ export class AwsConnector implements Connector {
           items: [
             { label: 'Bucket', value: b.name, variant: 'mono' },
             { label: 'Region', value: b.region || '—' },
-            { label: 'Created', value: b.createdAt ? b.createdAt.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : '—' },
+            { label: 'Created', value: b.createdAt ? localDateTime(b.createdAt) : '—' },
           ],
         },
       ],

@@ -31,7 +31,7 @@ export type ThresholdOp = '>' | '>=' | '<' | '<=' | '==' | '!=';
 
 /** The "if": all conditions must hold (AND). */
 export type RuleCondition =
-  | { type: 'time_window'; start: string; end: string } // "HH:MM".."HH:MM", server-local; wraps past midnight
+  | { type: 'time_window'; start: string; end: string } // "HH:MM".."HH:MM", Cerebro's time zone; wraps past midnight
   | { type: 'severity_at_least'; severity: AutomationSeverity }
   /** Compare a value pulled from the event's `meta` (dotted path) against a number/string. */
   | { type: 'meta_threshold'; path: string; op: ThresholdOp; value: number | string }
