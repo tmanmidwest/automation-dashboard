@@ -3,8 +3,9 @@
 Move stacks that Portainer still deploys over to App Replicator. Design doc:
 <https://claude.ai/artifact/9Wq5ZunAQo56yNYv2wrR8F>.
 
-Built in three steps. Step 1 only reads and registers. **Step 2 (adopt in place)** is the first
-that changes a running stack, one stack at a time, after a typed confirm.
+Built in three steps. Step 1 only reads and registers. Step 2 (adopt in place) and step 3 (move
+to another host, queues, "changed since import") change running stacks, always after a typed
+confirm.
 
 | Step | Delivers | Changes running stacks? |
 | --- | --- | --- |
@@ -132,6 +133,46 @@ The first adopt is the test of the one assumption that couldn't be checked offli
 Portainer's delete keeps named volumes. Step 4 covers it either way, but try it first on a stack
 you don't mind being down for a few minutes.
 
+## Move to another host, queues and drift (step 3)
+
+**Move.** In the Adopt dialog, **Run it on** offers the stack's own host (in place) or any other
+Docker connector with SSH (move). A move never deletes in Portainer until the new copy is healthy:
+
+1. Stop the stack's containers on the old host (Portainer still has the stack).
+2. Back it up: volumes, Portainer's folder, and (with **Copy bind folders**) its other bind
+   folders. The stack's own backup policy is used if it has one; a move is blocked if that policy
+   doesn't capture the folders that must travel.
+3. Restore onto the new host, data only: volumes keep their names, Portainer's folder lands in
+   `<stacksDir>/<project>-data` there, other bind folders at the same paths.
+4. Deploy with App Replicator on the new host (same project name, same ports) and health-check.
+5. Delete the stack in Portainer. If Portainer refuses, the move still counts (the old copy stays
+   stopped) and the run says to delete it there by hand.
+
+A failure in steps 1–4 removes the new deployment, puts the app's compose back as it was and starts
+the old containers again, so Portainer never loses the stack. The old volumes stay on the old host
+after a successful move; remove them once you're happy. Extra checks for a move: the new host
+doesn't already run that project, its ports are free, its CPU type (a warning when it differs),
+other bind folders exist there (or are copied), and volumes with the same names that would be
+overwritten (a warning).
+
+**Queue.** Tick several imported stacks and choose **Adopt selected…**. Each gets its checks and
+its own host choice; typing `adopt <n>` starts them one after another. Every stack is checked up
+front (all must pass) and again just before its turn. The first failure rolls that stack back and
+marks the rest **Skipped**, untouched.
+
+**Changed since import.** Imports now store fingerprints of Portainer's compose and env. The
+Import list says when either changed since. A compose change blocks adopting (Cerebro would deploy
+an outdated compose): open the stack and choose **Update <app>**, which re-imports into the same
+app (its deployments keep running) instead of registering a second one. An env-only change is
+fine, because an adopt reads the env live. Apps imported before this have no fingerprints and are
+not checked.
+
+**Put back** in Recent adoptions now covers moves too: for an interrupted or failed move it
+removes the new deployment and starts the old stack again.
+
+Not built: grouping identical composes into one app. Each stack keeps its own app, which matters
+for stacks with data in Portainer's folder, since an adopt repoints that app's compose.
+
 ## Surface
 
 - `GET /api/replicator/import/portainer/stacks` (replicator:read)
@@ -143,6 +184,10 @@ you don't mind being down for a few minutes.
 - `POST /api/replicator/adopt/start` `{ instanceId, stackId, appId?, repoTargetId?, confirm }` (replicator:write, session only)
 - `GET /api/replicator/adopt/runs`, `GET /api/replicator/adopt/runs/:id` (replicator:read)
 - `POST /api/replicator/adopt/runs/:id/put-back` (replicator:write, session only)
+- `POST /api/replicator/adopt/queue` `{ items: [{ instanceId, stackId, appId?, destInstanceId?, copyBinds? }], repoTargetId?, confirm: "adopt <n>" }` (replicator:write, session only)
+- `plan`/`start` also take `destInstanceId` and `copyBinds`; `register` takes `updateAppId`.
+- Migration `0067_replicator_adopt_move_queue` adds mode, source host, copyBinds, previousCompose
+  and batchId to `ReplicatorAdoptRun`. Audit actions also `replicator.adopt_queued`, `replicator.reimport`.
 - Migration `0066_replicator_adopt_run` adds `ReplicatorAdoptRun`. Audit actions
   `replicator.adopt_started`, `replicator.adopt`, `replicator.adopt_failed`, `replicator.adopt_put_back`.
 

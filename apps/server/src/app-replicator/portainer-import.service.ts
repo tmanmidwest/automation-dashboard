@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import type {
   IntrospectResult, PortainerDraftInput, PortainerEnvEntry, PortainerImportDraft,
@@ -29,6 +30,27 @@ interface DockerHost {
 }
 
 const HOST_CACHE_MS = 5 * 60_000;
+
+interface ImportedApp { id: string; name: string; source: ReplicatorImportSource }
+
+/** sha256 of compose text, line endings and trailing space normalized. */
+export function hashText(text: string): string {
+  const norm = text.replace(/\r\n/g, '\n').split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').trim();
+  return createHash('sha256').update(norm).digest('hex');
+}
+
+/** sha256 of a stack's env, order-independent. */
+export function hashEnv(env: PortainerStack['Env']): string {
+  const lines = (env ?? []).map((e) => `${String(e?.name ?? '')}=${e?.value == null ? '' : String(e.value)}`).sort();
+  return createHash('sha256').update(lines.join('\n')).digest('hex');
+}
+
+/** What changed in Portainer since an import: the compose, only the env, or nothing. */
+function driftOf(src: ReplicatorImportSource, compose: string, env: PortainerStack['Env']): 'compose' | 'env' | null {
+  if (src.composeHash && hashText(compose) !== src.composeHash) return 'compose';
+  if (src.envHash && hashEnv(env) !== src.envHash) return 'env';
+  return null;
+}
 
 /** Host part of a Portainer environment URL (tcp://10.0.0.5:9001 → 10.0.0.5). */
 function hostOfUrl(u?: string): string | null {
@@ -71,7 +93,15 @@ export class PortainerImportService {
         const api = await this.apiFor(inst);
         const [list, eps] = await Promise.all([api.stacks(), api.endpoints().catch(() => [] as PortainerEndpoint[])]);
         const engineIds = await this.engineIds(api, [...new Set(list.map((s) => s.EndpointId))]);
-        for (const s of list) stacks.push(this.summarize(inst, s, eps, engineIds, hosts, imported));
+        const mine = list.map((s) => this.summarize(inst, s, eps, engineIds, hosts, imported));
+        // Only imported stacks need their compose read, to say whether it changed since.
+        await Promise.all(mine.map(async (sum, i) => {
+          const prior = imported.get(`${inst.id}:${list[i].Id}`);
+          if (!prior?.source.composeHash) return;
+          const text = await api.stackFile(list[i].Id).catch(() => null);
+          if (text != null) sum.changedSinceImport = driftOf(prior.source, text, list[i].Env);
+        }));
+        stacks.push(...mine);
       } catch (err) {
         errors.push({ instanceId: inst.id, instanceName: inst.name, message: err instanceof Error ? err.message : 'Could not read Portainer.' });
       }
@@ -101,7 +131,7 @@ export class PortainerImportService {
     if (summary.type !== 'compose') blockers.push(`This is a ${summary.type} stack. App Replicator deploys Docker Compose stacks only.`);
     if (!originalCompose.trim()) blockers.push("Portainer didn't return a compose file for this stack.");
     if (isPortainerItself(originalCompose)) blockers.push('This stack runs Portainer itself, so it stays in Portainer.');
-    if (summary.state === 'imported') warnings.push(`An app was already registered from this stack ("${summary.importedAppName}"). Registering again creates a second app.`);
+    if (summary.state === 'imported') warnings.push(`An app was already registered from this stack ("${summary.importedAppName}"). Update it to what Portainer runs now, or register a second app.`);
     if (!summary.target) warnings.push(`Portainer environment "${summary.endpointName}" doesn't match any of Cerebro's Docker connectors. You can still register the app; to deploy it, add that host as a Docker connector with SSH.`);
     else if (!summary.target.deployable) warnings.push(`${summary.target.name} has no SSH set up in Cerebro, which App Replicator needs to deploy there.`);
 
@@ -202,9 +232,34 @@ export class PortainerImportService {
     const stack = await api.stack(stackId).catch(() => { throw new NotFoundException('That stack is no longer in Portainer.'); });
     if (stackTypeName(stack.Type) !== 'compose') throw new BadRequestException('Only Docker Compose stacks can be imported.');
     if (input.source !== 'git' && !input.compose?.trim()) throw new BadRequestException('The compose is empty.');
+    const original = await api.stackFile(stackId).catch(() => '');
     const importedFrom: ReplicatorImportSource = {
       source: 'portainer', instanceId, stackId, stackName: stack.Name, endpointId: stack.EndpointId, importedAt: new Date().toISOString(),
+      composeHash: original ? hashText(original) : null,
+      envHash: hashEnv(stack.Env),
     };
+    if (input.updateAppId) {
+      // Re-import into the app that came from this stack: new compose and schema, same app.
+      const existing = await this.prisma.replicatorApp.findUnique({ where: { id: input.updateAppId } });
+      const src = existing?.importedFrom as unknown as ReplicatorImportSource | null;
+      if (!existing || src?.source !== 'portainer' || src.instanceId !== instanceId || src.stackId !== stackId) {
+        throw new BadRequestException('That app was not imported from this stack.');
+      }
+      if (input.source === 'git' ? !!existing.compose : !existing.compose) {
+        throw new BadRequestException(input.source === 'git'
+          ? 'The stack now deploys from Git but the app holds a pasted compose. Register it as a new app instead.'
+          : 'The app deploys from Git, so its compose lives in the repo. Register it as a new app instead.');
+      }
+      const app = await this.replicator.updateApp(existing.id, input.source === 'git'
+        ? { name: input.name, gitUrl: input.gitUrl, gitRef: input.gitRef, gitPath: input.gitPath, gitCredKey: input.gitCredKey ?? null, variables: input.variables, fixedPorts: input.fixedPorts }
+        : { name: input.name, compose: input.compose ?? '', variables: input.variables, fixedPorts: input.fixedPorts });
+      await this.prisma.replicatorApp.update({ where: { id: existing.id }, data: { importedFrom: importedFrom as unknown as object } });
+      await this.audit.record({
+        ...actor, action: 'replicator.reimport', target: app.name,
+        meta: { from: 'portainer', portainer: inst.name, stackId, stackName: stack.Name, appId: app.id },
+      }).catch(() => undefined);
+      return { ...app, importedFrom };
+    }
     const app = input.source === 'git'
       ? await this.replicator.registerApp({
         name: input.name, gitUrl: input.gitUrl, gitRef: input.gitRef, gitPath: input.gitPath, gitCredKey: input.gitCredKey ?? null,
@@ -237,7 +292,10 @@ export class PortainerImportService {
       api.stackFile(stackId).catch(() => ''),
     ]);
     const engineIds = await this.engineIds(api, [stack.EndpointId]);
-    return { api, stack, summary: this.summarize(inst, stack, eps, engineIds, hosts, imported), compose };
+    const summary = this.summarize(inst, stack, eps, engineIds, hosts, imported);
+    const prior = imported.get(`${inst.id}:${stack.Id}`);
+    if (prior?.source.composeHash && compose) summary.changedSinceImport = driftOf(prior.source, compose, stack.Env);
+    return { api, stack, summary, compose };
   }
 
   /** A Portainer client for an instance (used to put a stack back after an adopt). */
@@ -249,7 +307,7 @@ export class PortainerImportService {
 
   private summarize(
     inst: ConnectorInstance, s: PortainerStack, eps: PortainerEndpoint[], engineIds: Map<number, string | null>,
-    hosts: DockerHost[], imported: Map<string, { id: string; name: string }>,
+    hosts: DockerHost[], imported: Map<string, ImportedApp>,
   ): PortainerStackSummary {
     const ep = eps.find((e) => e.Id === s.EndpointId);
     const type = stackTypeName(s.Type);
@@ -363,12 +421,12 @@ export class PortainerImportService {
     }
   }
 
-  private async importedIndex(): Promise<Map<string, { id: string; name: string }>> {
+  private async importedIndex(): Promise<Map<string, ImportedApp>> {
     const rows = await this.prisma.replicatorApp.findMany({ select: { id: true, name: true, importedFrom: true } });
-    const out = new Map<string, { id: string; name: string }>();
+    const out = new Map<string, ImportedApp>();
     for (const r of rows) {
       const src = r.importedFrom as unknown as ReplicatorImportSource | null;
-      if (src?.source === 'portainer') out.set(`${src.instanceId}:${src.stackId}`, { id: r.id, name: r.name });
+      if (src?.source === 'portainer') out.set(`${src.instanceId}:${src.stackId}`, { id: r.id, name: r.name, source: src });
     }
     return out;
   }

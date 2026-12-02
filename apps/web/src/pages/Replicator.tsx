@@ -105,6 +105,7 @@ export function Replicator() {
   const [deployPrefill, setDeployPrefill] = useState<DeployPrefill | undefined>(undefined);
   const [importing, setImporting] = useState(false);
   const [adoptFor, setAdoptFor] = useState<AdoptTarget | null>(null);
+  const [adoptMany, setAdoptMany] = useState<AdoptTarget[] | null>(null);
   const [refreshFor, setRefreshFor] = useState<ReplicatorApp | null>(null);
   const [composeFor, setComposeFor] = useState<ReplicatorApp | null>(null);
   const [editFor, setEditFor] = useState<{ app: ReplicatorApp; d: ReplicatorDeployment } | null>(null);
@@ -285,7 +286,15 @@ export function Replicator() {
           onRegistered={() => { void refresh(); }}
           onDeployCopy={(app, prefill) => { setImporting(false); setDeployPrefill(prefill); setDeployFor(app); void refresh(); }}
           onAdopt={(t) => { setImporting(false); setAdoptFor(t); void refresh(); }}
+          onAdoptMany={(t) => { setImporting(false); setAdoptMany(t); }}
           setErr={setErr}
+        />
+      )}
+      {adoptMany && (
+        <PortainerAdoptQueueDialog
+          targets={adoptMany}
+          onClose={() => { setAdoptMany(null); void refresh(); }}
+          onChanged={() => { void refresh(); }}
         />
       )}
       {adoptFor && (
@@ -2369,27 +2378,62 @@ function VarField({ v, value, usedPorts, onChange, placeholder, hideRequired }: 
 /** Which Portainer stack to adopt, and the app registered from it. */
 interface AdoptTarget { instanceId: string; stackId: number; stackName: string; appId?: string }
 
-const ADOPT_STATUS: Record<'running' | 'done' | 'rolled-back' | 'failed', { label: string; cls: string }> = {
+type AdoptBadge = 'queued' | 'running' | 'done' | 'rolled-back' | 'failed' | 'skipped';
+const ADOPT_STATUS: Record<AdoptBadge, { label: string; cls: string }> = {
+  queued: { label: 'Queued', cls: 'bg-muted text-muted-foreground' },
   running: { label: 'Running', cls: 'bg-amber-500/15 text-amber-400' },
   done: { label: 'Adopted', cls: 'bg-emerald-500/15 text-emerald-400' },
   'rolled-back': { label: 'Rolled back', cls: 'bg-sky-500/15 text-sky-400' },
   failed: { label: 'Failed', cls: 'bg-destructive/15 text-destructive' },
+  skipped: { label: 'Skipped', cls: 'bg-muted text-muted-foreground' },
 };
+function adoptBadge(r: PortainerAdoptRun): AdoptBadge {
+  if (r.status === 'queued') return 'queued';
+  if (r.status === 'running') return 'running';
+  if (r.step === 'done') return 'done';
+  if (r.step === 'rolled-back') return 'rolled-back';
+  if (r.step === 'skipped') return 'skipped';
+  return 'failed';
+}
 
 /** The steps of a run, in order, as the progress list shows them. */
-const ADOPT_STEPS: { id: PortainerAdoptStep; label: string }[] = [
-  { id: 'backing-up', label: 'Safety backup' },
-  { id: 'copying', label: "Copy data out of Portainer's folder" },
-  { id: 'removing', label: 'Delete the stack in Portainer' },
-  { id: 'checking-volumes', label: 'Check the named volumes are still there' },
-  { id: 'deploying', label: 'Deploy with App Replicator' },
-  { id: 'verifying', label: 'Health check' },
-];
+const ADOPT_STEPS: Record<'in-place' | 'move', { id: PortainerAdoptStep; label: string }[]> = {
+  'in-place': [
+    { id: 'backing-up', label: 'Safety backup' },
+    { id: 'copying', label: "Copy data out of Portainer's folder" },
+    { id: 'removing', label: 'Delete the stack in Portainer' },
+    { id: 'checking-volumes', label: 'Check the named volumes are still there' },
+    { id: 'deploying', label: 'Deploy with App Replicator' },
+    { id: 'verifying', label: 'Health check' },
+  ],
+  move: [
+    { id: 'stopping', label: 'Stop it on the old host' },
+    { id: 'backing-up', label: 'Back up its data' },
+    { id: 'restoring', label: 'Restore the data on the new host' },
+    { id: 'deploying', label: 'Deploy with App Replicator' },
+    { id: 'verifying', label: 'Health check' },
+    { id: 'removing', label: 'Delete the stack in Portainer' },
+  ],
+};
+
+function CheckList({ checks }: { checks: PortainerAdoptPlan['checks'] }) {
+  return (
+    <ul className="space-y-1">
+      {checks.map((c) => (
+        <li key={c.id} className="flex items-start gap-2">
+          {c.status === 'ok' ? <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0 text-emerald-400" />
+            : c.status === 'warn' ? <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
+              : <XCircle className="h-4 w-4 mt-0.5 shrink-0 text-destructive" />}
+          <span><span className="font-medium">{c.label}</span>{c.detail ? <span className="text-muted-foreground"> · {c.detail}</span> : null}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /**
- * Adopt in place: show the checks and what will happen, take the typed stack name,
- * then follow the run (safety backup → copy → delete in Portainer → deploy →
- * health check, rolling back into Portainer if anything after the delete fails).
+ * Adopt one stack: pick in place or another host, show the checks and what will
+ * happen, take the typed stack name, then follow the run.
  */
 function PortainerAdoptDialog({ target, onClose, onChanged }: {
   target: AdoptTarget;
@@ -2398,21 +2442,27 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
 }) {
   const [plan, setPlan] = useState<PortainerAdoptPlan | null>(null);
   const [repoTargetId, setRepoTargetId] = useState('');
+  const [dest, setDest] = useState('');
+  const [copyBinds, setCopyBinds] = useState(false);
   const [confirm, setConfirm] = useState('');
   const [run, setRun] = useState<PortainerAdoptRun | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  async function loadPlan(repo = repoTargetId) {
-    setErr(null);
+  async function loadPlan(o: { repo?: string; dest?: string; copyBinds?: boolean } = {}) {
+    setErr(null); setBusy(true);
     try {
       const p = await api.post<PortainerAdoptPlan>('/api/replicator/adopt/plan', {
-        instanceId: target.instanceId, stackId: target.stackId, appId: target.appId, repoTargetId: repo || undefined,
+        instanceId: target.instanceId, stackId: target.stackId, appId: target.appId,
+        repoTargetId: (o.repo ?? repoTargetId) || undefined,
+        destInstanceId: (o.dest ?? dest) || undefined,
+        copyBinds: o.copyBinds ?? copyBinds,
       });
       setPlan(p); setRepoTargetId(p.repoTargetId ?? '');
     } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not check the stack.'); }
+    finally { setBusy(false); }
   }
-  useEffect(() => { void loadPlan(''); }, []);
+  useEffect(() => { void loadPlan(); }, []);
 
   // Follow a running adopt.
   useEffect(() => {
@@ -2432,6 +2482,7 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
     try {
       setRun(await api.post<PortainerAdoptRun>('/api/replicator/adopt/start', {
         instanceId: target.instanceId, stackId: target.stackId, appId: plan.appId, repoTargetId: repoTargetId || undefined, confirm,
+        destInstanceId: dest || undefined, copyBinds,
       }));
     } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not start.'); }
     finally { setBusy(false); }
@@ -2446,21 +2497,22 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
   }
 
   const running = run?.status === 'running';
-  const status = run ? (running ? 'running' : run.step === 'done' ? 'done' : run.step === 'rolled-back' ? 'rolled-back' : 'failed') : null;
-  const steps = ADOPT_STEPS.filter((st) => st.id !== 'copying' || plan?.portainerFolder || run?.copiedFrom);
-  const at = run ? ADOPT_STEPS.findIndex((st) => st.id === (run.step === 'restoring-volumes' ? 'checking-volumes' : run.step)) : -1;
+  const mode = run?.mode ?? plan?.mode ?? 'in-place';
+  const move = mode === 'move';
 
   return (
     <Dialog open onClose={running ? () => undefined : onClose} size="lg"
-      title={`Adopt ${target.stackName} in place`}
-      description="Cerebro takes over this running stack from Portainer: same host, same project name, so the same volumes and ports. Portainer no longer manages it afterwards."
+      title={`${move ? 'Move' : 'Adopt'} ${target.stackName}${move ? '' : ' in place'}`}
+      description={move
+        ? 'Cerebro moves this stack from Portainer to App Replicator on another host, with its data and the same project name and ports. Portainer no longer manages it afterwards.'
+        : 'Cerebro takes over this running stack from Portainer: same host, same project name, so the same volumes and ports. Portainer no longer manages it afterwards.'}
       footer={
         <>
           <Button variant="outline" onClick={onClose} disabled={running}>{run && !running ? 'Close' : 'Cancel'}</Button>
-          {run?.canPutBack && <Button variant="outline" onClick={putBack} disabled={busy}><Undo2 className="h-4 w-4" /> Put back in Portainer</Button>}
+          {run?.canPutBack && <Button variant="outline" onClick={putBack} disabled={busy}><Undo2 className="h-4 w-4" /> {run.mode === 'move' ? 'Start the old stack again' : 'Put back in Portainer'}</Button>}
           {!run && (
             <Button variant="destructive" onClick={start} disabled={busy || !plan?.canStart || confirm.trim() !== target.stackName}>
-              {busy ? 'Starting…' : 'Adopt now'}
+              {busy ? 'Working…' : move ? 'Move now' : 'Adopt now'}
             </Button>
           )}
         </>
@@ -2471,35 +2523,52 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
 
         {plan && !run && (
           <>
-            <ul className="space-y-1">
-              {plan.checks.map((c) => (
-                <li key={c.id} className="flex items-start gap-2">
-                  {c.status === 'ok' ? <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0 text-emerald-400" />
-                    : c.status === 'warn' ? <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-400" />
-                      : <XCircle className="h-4 w-4 mt-0.5 shrink-0 text-destructive" />}
-                  <span><span className="font-medium">{c.label}</span>{c.detail ? <span className="text-muted-foreground"> · {c.detail}</span> : null}</span>
-                </li>
-              ))}
-            </ul>
-
-            {!plan.hasBackupPolicy && plan.repoTargets.length > 1 && (
-              <div className="max-w-sm">
-                <Label>Safety backup goes to</Label>
-                <select className={selectCls} value={repoTargetId} onChange={(e) => { setRepoTargetId(e.target.value); void loadPlan(e.target.value); }}>
-                  {plan.repoTargets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label>Run it on</Label>
+                <select className={selectCls} value={dest} disabled={busy}
+                  onChange={(e) => { setDest(e.target.value); void loadPlan({ dest: e.target.value }); }}>
+                  <option value="">{plan.source ? `${plan.source.name} (same host, in place)` : 'Same host'}</option>
+                  {plan.hosts.map((h) => <option key={h.instanceId} value={h.instanceId}>{h.name} (move)</option>)}
                 </select>
               </div>
+              {!plan.hasBackupPolicy && plan.repoTargets.length > 1 && (
+                <div>
+                  <Label>{move ? 'Backup goes through' : 'Safety backup goes to'}</Label>
+                  <select className={selectCls} value={repoTargetId} disabled={busy} onChange={(e) => { setRepoTargetId(e.target.value); void loadPlan({ repo: e.target.value }); }}>
+                    {plan.repoTargets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                </div>
+              )}
+            </div>
+            {move && plan.otherBinds.length > 0 && (
+              <label className="flex items-start gap-2">
+                <input type="checkbox" className="mt-1" checked={copyBinds} disabled={busy}
+                  onChange={(e) => { setCopyBinds(e.target.checked); void loadPlan({ copyBinds: e.target.checked }); }} />
+                <span>Copy bind folders to the same paths on the new host <span className="text-muted-foreground">({plan.otherBinds.join(', ')}). Leave off for folders the new host already has, like a NAS share.</span></span>
+              </label>
             )}
+
+            <CheckList checks={plan.checks} />
 
             <div className="rounded-md border border-border/60 p-3 space-y-1.5">
               <p className="font-medium">What happens</p>
-              <ol className="list-decimal pl-5 space-y-1 text-muted-foreground">
-                <li>Back up the stack{plan.volumes.length ? ` (${plan.volumes.length} volume${plan.volumes.length > 1 ? 's' : ''}${plan.portainerFolder ? ' and its folder in Portainer' : ''})` : ''}. If this fails, nothing changes.</li>
-                {plan.portainerFolder && <li>Copy <code>{plan.portainerFolder}</code> to <code>{plan.copyTo}</code>, because Portainer deletes its folder with the stack.</li>}
-                <li>Delete <span className="font-medium text-foreground">{plan.stackName}</span> in Portainer. <span className="text-amber-400">The app is down from here until the new deployment is up.</span> Named volumes are kept.</li>
-                <li>Deploy it as <code>{plan.project}</code> on {plan.target?.name ?? 'the same host'} with Portainer's values{plan.ports.length ? `, on port${plan.ports.length > 1 ? 's' : ''} ${plan.ports.join(', ')}` : ''}.</li>
-                <li>Wait until every container is up and healthy. If the deploy or health check fails, Cerebro removes it and creates the stack in Portainer again.</li>
-              </ol>
+              {move ? (
+                <ol className="list-decimal pl-5 space-y-1 text-muted-foreground">
+                  <li>Stop it on {plan.source?.name ?? 'the old host'} so its data holds still. <span className="text-amber-400">The app is down from here until it's up on {plan.target?.name}.</span></li>
+                  <li>Back it up{plan.volumes.length ? ` (${plan.volumes.length} volume${plan.volumes.length > 1 ? 's' : ''}${plan.portainerFolder ? ', its folder in Portainer' : ''}${plan.copyBinds ? ', its bind folders' : ''})` : ''} and restore that on {plan.target?.name}{plan.copyTo ? <>, Portainer's folder to <code>{plan.copyTo}</code></> : null}.</li>
+                  <li>Deploy it there as <code>{plan.project}</code> with Portainer's values{plan.ports.length ? `, on port${plan.ports.length > 1 ? 's' : ''} ${plan.ports.join(', ')}` : ''}, and wait until it's healthy.</li>
+                  <li>Only then delete <span className="font-medium text-foreground">{plan.stackName}</span> in Portainer. If anything before this fails, Cerebro removes the new deployment and starts the old stack again.</li>
+                </ol>
+              ) : (
+                <ol className="list-decimal pl-5 space-y-1 text-muted-foreground">
+                  <li>Back up the stack{plan.volumes.length ? ` (${plan.volumes.length} volume${plan.volumes.length > 1 ? 's' : ''}${plan.portainerFolder ? ' and its folder in Portainer' : ''})` : ''}. If this fails, nothing changes.</li>
+                  {plan.portainerFolder && <li>Copy <code>{plan.portainerFolder}</code> to <code>{plan.copyTo}</code>, because Portainer deletes its folder with the stack.</li>}
+                  <li>Delete <span className="font-medium text-foreground">{plan.stackName}</span> in Portainer. <span className="text-amber-400">The app is down from here until the new deployment is up.</span> Named volumes are kept.</li>
+                  <li>Deploy it as <code>{plan.project}</code> on {plan.target?.name ?? 'the same host'} with Portainer's values{plan.ports.length ? `, on port${plan.ports.length > 1 ? 's' : ''} ${plan.ports.join(', ')}` : ''}.</li>
+                  <li>Wait until every container is up and healthy. If the deploy or health check fails, Cerebro removes it and creates the stack in Portainer again.</li>
+                </ol>
+              )}
             </div>
 
             <div className="max-w-sm">
@@ -2509,45 +2578,181 @@ function PortainerAdoptDialog({ target, onClose, onChanged }: {
           </>
         )}
 
-        {run && (
-          <>
-            <ul className="space-y-1">
-              {steps.map((st) => {
-                const i = ADOPT_STEPS.findIndex((x) => x.id === st.id);
-                const done = status === 'done' || (at > i);
-                const current = running && at === i;
-                const failedHere = !running && status !== 'done' && at === i;
-                return (
-                  <li key={st.id} className="flex items-center gap-2">
-                    {done ? <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                      : current ? <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
-                        : failedHere ? <XCircle className="h-4 w-4 text-destructive" />
-                          : <Circle className="h-4 w-4 text-muted-foreground" />}
-                    <span className={done || current ? '' : 'text-muted-foreground'}>
-                      {st.label}{st.id === 'checking-volumes' && run.step === 'restoring-volumes' ? ' (restoring from the backup)' : ''}
-                    </span>
-                  </li>
-                );
-              })}
-              {(run.step === 'rolling-back' || run.step === 'rolled-back') && (
-                <li className="flex items-center gap-2">
-                  {run.step === 'rolling-back' ? <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> : <Undo2 className="h-4 w-4 text-sky-400" />}
-                  <span>Put the stack back in Portainer</span>
-                </li>
-              )}
-            </ul>
-            {status && (
-              <p className={`rounded px-2 py-1 ${ADOPT_STATUS[status].cls}`}>
-                {run.message ?? (running ? 'Working… you can leave this open; it carries on if you close the page.' : '')}
-              </p>
-            )}
-            {run.log && (
-              <pre className="max-h-64 overflow-auto rounded-md bg-muted/40 p-2 text-xs whitespace-pre-wrap">
-                {run.log.split('\n').map((l) => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, '')).join('\n')}
-              </pre>
-            )}
-          </>
+        {run && <AdoptRunView run={run} />}
+      </div>
+    </Dialog>
+  );
+}
+
+/** Step list, outcome and log of one run. */
+function AdoptRunView({ run }: { run: PortainerAdoptRun }) {
+  const running = run.status === 'running';
+  const badge = adoptBadge(run);
+  const steps = ADOPT_STEPS[run.mode].filter((st) => st.id !== 'copying' || run.copiedFrom);
+  const cur = run.step === 'restoring-volumes' ? 'checking-volumes' : run.step;
+  const at = steps.findIndex((x) => x.id === cur);
+  return (
+    <div className="space-y-3">
+      <ul className="space-y-1">
+        {steps.map((st, i) => {
+          const done = badge === 'done' || at > i;
+          const current = running && at === i;
+          const failedHere = !running && badge !== 'done' && at === i;
+          return (
+            <li key={st.id} className="flex items-center gap-2">
+              {done ? <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                : current ? <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                  : failedHere ? <XCircle className="h-4 w-4 text-destructive" />
+                    : <Circle className="h-4 w-4 text-muted-foreground" />}
+              <span className={done || current ? '' : 'text-muted-foreground'}>
+                {st.label}{st.id === 'checking-volumes' && run.step === 'restoring-volumes' ? ' (restoring from the backup)' : ''}
+              </span>
+            </li>
+          );
+        })}
+        {(run.step === 'rolling-back' || run.step === 'rolled-back') && (
+          <li className="flex items-center gap-2">
+            {run.step === 'rolling-back' ? <Loader2 className="h-4 w-4 animate-spin text-amber-400" /> : <Undo2 className="h-4 w-4 text-sky-400" />}
+            <span>{run.mode === 'move' ? 'Start the old stack again' : 'Put the stack back in Portainer'}</span>
+          </li>
         )}
+      </ul>
+      <p className={`rounded px-2 py-1 ${ADOPT_STATUS[badge].cls}`}>
+        {run.message ?? (running ? 'Working… it carries on if you close this.' : badge === 'queued' ? 'Waiting for its turn.' : '')}
+      </p>
+      {run.log && (
+        <pre className="max-h-64 overflow-auto rounded-md bg-muted/40 p-2 text-xs whitespace-pre-wrap">
+          {run.log.split('\n').map((l) => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, '')).join('\n')}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Adopt several imported stacks one after another. Each gets its checks (and a
+ * host to run on); one typed confirm starts the queue, which stops at the first
+ * failure.
+ */
+function PortainerAdoptQueueDialog({ targets, onClose, onChanged }: {
+  targets: AdoptTarget[];
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  type Row = { t: AdoptTarget; dest: string; copyBinds: boolean; plan: PortainerAdoptPlan | null; err: string | null; open: boolean };
+  const [rows, setRows] = useState<Row[]>(targets.map((t) => ({ t, dest: '', copyBinds: false, plan: null, err: null, open: false })));
+  const [confirm, setConfirm] = useState('');
+  const [runs, setRuns] = useState<PortainerAdoptRun[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function check(i: number, patch: Partial<Row> = {}) {
+    const r = { ...rows[i], ...patch };
+    setRows((rs) => rs.map((x, j) => (j === i ? { ...r, plan: null, err: null } : x)));
+    try {
+      const plan = await api.post<PortainerAdoptPlan>('/api/replicator/adopt/plan', {
+        instanceId: r.t.instanceId, stackId: r.t.stackId, appId: r.t.appId, destInstanceId: r.dest || undefined, copyBinds: r.copyBinds,
+      });
+      setRows((rs) => rs.map((x, j) => (j === i ? { ...x, ...patch, plan } : x)));
+    } catch (e) {
+      setRows((rs) => rs.map((x, j) => (j === i ? { ...x, ...patch, err: e instanceof ApiError ? e.message : 'Could not check it.' } : x)));
+    }
+  }
+  useEffect(() => { rows.forEach((_, i) => void check(i)); }, []);
+
+  const batchId = runs?.[0]?.batchId;
+  const active = !!runs?.some((r) => r.status === 'running' || r.status === 'queued');
+  useEffect(() => {
+    if (!batchId || !active) return;
+    const t = setInterval(() => {
+      void api.get<PortainerAdoptRun[]>('/api/replicator/adopt/runs?limit=50').then((all) => {
+        const mine = all.filter((r) => r.batchId === batchId).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+        if (mine.length) setRuns(mine);
+        if (!mine.some((r) => r.status === 'running' || r.status === 'queued')) onChanged();
+      }).catch(() => undefined);
+    }, 2500);
+    return () => clearInterval(t);
+  }, [batchId, active]);
+
+  async function start() {
+    setBusy(true); setErr(null);
+    try {
+      setRuns(await api.post<PortainerAdoptRun[]>('/api/replicator/adopt/queue', {
+        items: rows.map((r) => ({ instanceId: r.t.instanceId, stackId: r.t.stackId, appId: r.t.appId, destInstanceId: r.dest || undefined, copyBinds: r.copyBinds })),
+        confirm,
+      }));
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not start the queue.'); }
+    finally { setBusy(false); }
+  }
+
+  const want = `adopt ${rows.length}`;
+  const ready = rows.every((r) => r.plan?.canStart);
+  return (
+    <Dialog open onClose={active ? () => undefined : onClose} size="lg"
+      title={`Adopt ${rows.length} stacks`}
+      description="They run one after another, each the same way as a single adopt (in place, or moved to the host you pick). The queue stops at the first failure; that stack rolls back and the rest are left untouched."
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose} disabled={active}>{runs && !active ? 'Close' : 'Cancel'}</Button>
+          {!runs && <Button variant="destructive" onClick={start} disabled={busy || !ready || confirm.trim().toLowerCase() !== want}>{busy ? 'Starting…' : 'Start queue'}</Button>}
+        </>
+      }>
+      <div className="space-y-3 text-sm">
+        {err && <p className="text-destructive">{err}</p>}
+        {!runs && rows.map((r, i) => {
+          const fails = r.plan?.checks.filter((c) => c.status === 'fail') ?? [];
+          const warns = r.plan?.checks.filter((c) => c.status === 'warn') ?? [];
+          return (
+            <div key={`${r.t.instanceId}:${r.t.stackId}`} className="rounded-md border border-border/60 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-medium">{i + 1}. {r.t.stackName}</span>
+                <span className="flex items-center gap-2">
+                  {r.plan && (
+                    <select className="h-8 rounded-md border border-input bg-background/60 px-2 text-xs" value={r.dest}
+                      onChange={(e) => void check(i, { dest: e.target.value })}>
+                      <option value="">{r.plan.source ? `${r.plan.source.name} (in place)` : 'Same host'}</option>
+                      {r.plan.hosts.map((h) => <option key={h.instanceId} value={h.instanceId}>{h.name} (move)</option>)}
+                    </select>
+                  )}
+                  {!r.plan && !r.err ? <Loader2 className="h-4 w-4 animate-spin" />
+                    : r.err || fails.length ? <XCircle className="h-4 w-4 text-destructive" />
+                      : warns.length ? <AlertTriangle className="h-4 w-4 text-amber-400" />
+                        : <CheckCircle2 className="h-4 w-4 text-emerald-400" />}
+                </span>
+              </div>
+              {r.err && <p className="text-xs text-destructive">{r.err}</p>}
+              {fails.map((c) => <p key={c.id} className="text-xs text-destructive">✕ {c.label}: {c.detail}</p>)}
+              {warns.map((c) => <p key={c.id} className="text-xs text-amber-400">⚠ {c.label}: {c.detail}</p>)}
+              {r.plan?.mode === 'move' && r.plan.otherBinds.length > 0 && (
+                <label className="flex items-start gap-2 text-xs">
+                  <input type="checkbox" className="mt-0.5" checked={r.copyBinds} onChange={(e) => void check(i, { copyBinds: e.target.checked })} />
+                  <span>Copy bind folders to the new host ({r.plan.otherBinds.join(', ')})</span>
+                </label>
+              )}
+              {r.plan && (
+                <button type="button" className="text-xs underline text-muted-foreground" onClick={() => setRows((rs) => rs.map((x, j) => (j === i ? { ...x, open: !x.open } : x)))}>
+                  {r.open ? 'Hide checks' : 'Show all checks'}
+                </button>
+              )}
+              {r.open && r.plan && <CheckList checks={r.plan.checks} />}
+            </div>
+          );
+        })}
+        {!runs && (
+          <div className="max-w-sm">
+            <Label>Type <span className="font-mono">{want}</span> to confirm</Label>
+            <Input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={want} disabled={!ready} />
+          </div>
+        )}
+        {runs && runs.map((r) => (
+          <div key={r.id} className="rounded-md border border-border/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <span className="font-medium">{r.stackName}<span className="text-xs text-muted-foreground font-normal"> · {r.mode === 'move' ? `${r.sourceName ?? 'old host'} → ${r.targetName ?? 'new host'}` : `in place on ${r.targetName ?? 'host'}`}</span></span>
+              <span className={`rounded px-2 py-0.5 text-xs ${ADOPT_STATUS[adoptBadge(r)].cls}`}>{ADOPT_STATUS[adoptBadge(r)].label}</span>
+            </div>
+            {r.status === 'running' ? <AdoptRunView run={r} /> : r.message && <p className="text-xs text-muted-foreground">{r.message}</p>}
+          </div>
+        ))}
       </div>
     </Dialog>
   );
@@ -2586,12 +2791,13 @@ const ENV_USE: Record<PortainerEnvEntry['use'], string> = {
  * Never touches the running stack; "Deploy a copy" opens the normal Deploy dialog
  * with the stack's values carried over.
  */
-function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, onAdopt, setErr }: {
+function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, onAdopt, onAdoptMany, setErr }: {
   gitSecrets: SecretSummary[];
   onClose: () => void;
   onRegistered: () => void;
   onDeployCopy: (app: ReplicatorApp, prefill: DeployPrefill) => void;
   onAdopt: (t: AdoptTarget) => void;
+  onAdoptMany: (t: AdoptTarget[]) => void;
   setErr: (s: string | null) => void;
 }) {
   const [list, setList] = useState<PortainerStackList | null>(null);
@@ -2606,10 +2812,13 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
   const [env, setEnv] = useState<PortainerEnvEntry[]>([]);
   const [reveal, setReveal] = useState(false);
   const [registered, setRegistered] = useState<ReplicatorApp | null>(null);
+  const [updated, setUpdated] = useState(false);
   const [busy, setBusy] = useState(false);
   const [localErr, setLocalErr] = useState<string | null>(null);
 
   const [runs, setRuns] = useState<PortainerAdoptRun[]>([]);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const keyOf = (s: PortainerStackSummary) => `${s.instanceId}:${s.stackId}`;
   async function load() {
     setLocalErr(null);
     void api.get<PortainerAdoptRun[]>('/api/replicator/adopt/runs?limit=5').then(setRuns).catch(() => undefined);
@@ -2649,13 +2858,14 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
     finally { setBusy(false); }
   }
 
-  async function register() {
+  async function register(updateAppId?: string) {
     if (!draft || !pick) return;
     setBusy(true); setLocalErr(null);
     try {
       const app = await api.post<ReplicatorApp>(`/api/replicator/import/portainer/${pick.instanceId}/stacks/${pick.stackId}/register`, draft.source === 'git'
-        ? { name, source: 'git', gitUrl: draft.gitUrl, gitRef: draft.gitRef, gitPath: draft.gitPath, gitCredKey: gitCredKey || null, variables: vars, fixedPorts }
-        : { name, source: 'compose', compose, variables: vars, fixedPorts });
+        ? { name, source: 'git', gitUrl: draft.gitUrl, gitRef: draft.gitRef, gitPath: draft.gitPath, gitCredKey: gitCredKey || null, variables: vars, fixedPorts, updateAppId }
+        : { name, source: 'compose', compose, variables: vars, fixedPorts, updateAppId });
+      setUpdated(!!updateAppId);
       setRegistered(app);
       onRegistered();
     } catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Register failed.'); }
@@ -2702,10 +2912,22 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
           <Button variant="outline" onClick={onClose}>{step === 'done' ? 'Close' : 'Cancel'}</Button>
           {step === 'review' && (composeDirty
             ? <Button onClick={reread} disabled={busy}>{busy ? 'Reading…' : 'Re-read compose'}</Button>
-            : <Button onClick={register} disabled={busy || blocked}>{busy ? 'Registering…' : 'Register app'}</Button>)}
+            : (
+              <>
+                {draft?.stack.importedAppId && (
+                  <Button onClick={() => void register(draft.stack.importedAppId)} disabled={busy || blocked}
+                    title={`Replace "${draft.stack.importedAppName}" with what Portainer runs now (same app, its deployments keep running)`}>
+                    {busy ? 'Saving…' : `Update ${draft.stack.importedAppName ?? 'app'}`}
+                  </Button>
+                )}
+                <Button variant={draft?.stack.importedAppId ? 'outline' : 'default'} onClick={() => void register()} disabled={busy || blocked}>
+                  {busy ? 'Registering…' : draft?.stack.importedAppId ? 'Register as new app' : 'Register app'}
+                </Button>
+              </>
+            ))}
           {step === 'done' && registered && pick && draft?.stack.target && (
             <Button variant="outline" onClick={() => onAdopt({ instanceId: pick.instanceId, stackId: pick.stackId, stackName: pick.name, appId: registered.id })}>
-              <Truck className="h-4 w-4" /> Adopt in place…
+              <Truck className="h-4 w-4" /> Adopt…
             </Button>
           )}
           {step === 'done' && registered && (
@@ -2727,6 +2949,17 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
           <div className="space-y-4">
             {list.errors.map((e) => <p key={e.instanceId} className="text-xs text-destructive">⚠ {e.instanceName}: {e.message}</p>)}
             {!list.stacks.length && !list.errors.length && <p className="text-sm text-muted-foreground">No stacks found in Portainer.</p>}
+            {picked.size > 0 && (
+              <div className="flex items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2">
+                <span>{picked.size} stack{picked.size > 1 ? 's' : ''} selected</span>
+                <span className="flex gap-2">
+                  <Button size="sm" variant="ghost" onClick={() => setPicked(new Set())}>Clear</Button>
+                  <Button size="sm" onClick={() => onAdoptMany((list.stacks ?? []).filter((s) => picked.has(keyOf(s))).map((s) => ({ instanceId: s.instanceId, stackId: s.stackId, stackName: s.name, appId: s.importedAppId })))}>
+                    <Truck className="h-4 w-4" /> Adopt selected…
+                  </Button>
+                </span>
+              </div>
+            )}
             {runs.length > 0 && (
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Recent adoptions</p>
@@ -2734,14 +2967,12 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                   <div key={r.id} className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm">
                     <span className="min-w-0">
                       <span className="font-medium">{r.stackName}</span>
-                      <span className="text-xs text-muted-foreground"> · {r.targetName ?? 'host'} · {new Date(r.startedAt).toLocaleString()}</span>
+                      <span className="text-xs text-muted-foreground"> · {r.mode === 'move' ? `${r.sourceName ?? 'old host'} → ${r.targetName ?? 'new host'}` : r.targetName ?? 'host'} · {new Date(r.startedAt).toLocaleString()}</span>
                       {r.message && <span className="block text-xs text-muted-foreground">{r.message}</span>}
                     </span>
                     <span className="shrink-0 flex items-center gap-2">
-                      {r.canPutBack && <Button size="sm" variant="outline" disabled={busy} onClick={() => void putBack(r)}><Undo2 className="h-4 w-4" /> Put back in Portainer</Button>}
-                      <span className={`rounded px-2 py-0.5 text-xs ${ADOPT_STATUS[r.status === 'running' ? 'running' : r.step === 'done' ? 'done' : r.step === 'rolled-back' ? 'rolled-back' : 'failed'].cls}`}>
-                        {ADOPT_STATUS[r.status === 'running' ? 'running' : r.step === 'done' ? 'done' : r.step === 'rolled-back' ? 'rolled-back' : 'failed'].label}
-                      </span>
+                      {r.canPutBack && <Button size="sm" variant="outline" disabled={busy} onClick={() => void putBack(r)}><Undo2 className="h-4 w-4" /> {r.mode === 'move' ? 'Start the old stack again' : 'Put back in Portainer'}</Button>}
+                      <span className={`rounded px-2 py-0.5 text-xs ${ADOPT_STATUS[adoptBadge(r)].cls}`}>{ADOPT_STATUS[adoptBadge(r)].label}</span>
                     </span>
                   </div>
                 ))}
@@ -2753,8 +2984,13 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                 {stacks.map((s) => {
                   const st = IMPORT_STATE[s.state];
                   const disabled = busy || s.state === 'unsupported';
+                  const adoptable = s.state === 'imported' && !!s.importedAppId;
                   return (
                     <div key={`${s.instanceId}:${s.stackId}`} className="flex items-stretch gap-2">
+                    {adoptable ? (
+                      <input type="checkbox" className="self-center" aria-label={`Select ${s.name} to adopt`} checked={picked.has(keyOf(s))}
+                        onChange={(e) => setPicked((p) => { const n = new Set(p); if (e.target.checked) n.add(keyOf(s)); else n.delete(keyOf(s)); return n; })} />
+                    ) : <span className="w-[13px] shrink-0" />}
                     <button type="button" disabled={disabled}
                       onClick={() => { setGitCredKey(''); void open(s, ''); }}
                       className="flex-1 min-w-0 text-left flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm hover:bg-muted/40 disabled:opacity-60 disabled:hover:bg-transparent">
@@ -2766,12 +3002,14 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
                           {s.envCount ? ` · ${s.envCount} env` : ''}
                         </span>
                         {s.reason && <span className="block text-xs text-muted-foreground">{s.reason}</span>}
+                        {s.changedSinceImport === 'compose' && <span className="block text-xs text-amber-400">⚠ Its compose changed in Portainer since the import. Open it and choose Update app before adopting.</span>}
+                        {s.changedSinceImport === 'env' && <span className="block text-xs text-muted-foreground">Env values changed in Portainer since the import (an adopt uses the current ones).</span>}
                       </span>
                       <span className={`shrink-0 rounded px-2 py-0.5 text-xs ${st.cls}`}>
                         {busy && pick?.stackId === s.stackId && pick.instanceId === s.instanceId ? <Loader2 className="h-3 w-3 animate-spin" /> : st.label}
                       </span>
                     </button>
-                    {s.state === 'imported' && s.importedAppId && (
+                    {adoptable && (
                       <Button variant="outline" size="sm" className="h-auto shrink-0" disabled={busy}
                         title="Let Cerebro run this stack instead of Portainer, on the same host with the same data"
                         onClick={() => onAdopt({ instanceId: s.instanceId, stackId: s.stackId, stackName: s.name, appId: s.importedAppId })}>
@@ -2882,7 +3120,7 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
 
         {step === 'done' && registered && (
           <div className="space-y-2 text-sm">
-            <p className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-400" /> Registered <span className="font-medium">{registered.name}</span> in App Replicator.</p>
+            <p className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-400" /> {updated ? 'Updated' : 'Registered'} <span className="font-medium">{registered.name}</span> in App Replicator.</p>
             <p className="text-muted-foreground">
               The Portainer stack is untouched and still running. "Deploy a copy" starts a second instance under a new name with the
               values from Portainer, so you can try it side by side. "Adopt in place" moves the running stack itself over to App Replicator

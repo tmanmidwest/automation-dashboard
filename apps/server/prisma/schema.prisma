@@ -1620,10 +1620,20 @@ model ReplicatorAdoptRun {
   targetInstanceId    String
   project             String
   repoTargetId        String?
-  /// checking | backing-up | copying | removing | checking-volumes | restoring-volumes
-  /// | deploying | verifying | done | rolling-back | rolled-back | failed.
+  /// in-place | move. For a move, targetInstanceId is the new host and
+  /// sourceInstanceId the one Portainer ran it on.
+  mode                String  @default("in-place")
+  sourceInstanceId    String?
+  /// move: also copy the stack's other bind folders to the new host.
+  copyBinds           Boolean @default(false)
+  /// The app's compose before the run repointed it, restored if a move rolls back.
+  previousCompose     String?
+  /// Runs started together as a queue share this id (they run one by one).
+  batchId             String?
+  /// queued | checking | stopping | backing-up | copying | restoring | removing | checking-volumes
+  /// | restoring-volumes | deploying | verifying | done | rolling-back | rolled-back | failed | skipped.
   step                String  @default("checking")
-  /// running | success | error.
+  /// queued | running | success | error.
   status              String
   message             String?
   log                 String?
@@ -1644,4 +1654,5 @@ model ReplicatorAdoptRun {
   finishedAt          DateTime?
 
   @@index([startedAt])
+  @@index([batchId])
 }

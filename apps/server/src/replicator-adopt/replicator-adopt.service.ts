@@ -1,7 +1,8 @@
+import { randomUUID } from 'crypto';
 import { BadRequestException, Injectable, NotFoundException, type OnModuleInit } from '@nestjs/common';
 import type {
-  PortainerAdoptCheck, PortainerAdoptInput, PortainerAdoptPlan, PortainerAdoptRun, PortainerAdoptStep,
-  ReplicatorFixedPort, ReplicatorImportSource, ReplicatorVariable,
+  PortainerAdoptCheck, PortainerAdoptInput, PortainerAdoptMode, PortainerAdoptPlan, PortainerAdoptQueueInput,
+  PortainerAdoptRun, PortainerAdoptStep, ReplicatorFixedPort, ReplicatorImportSource, ReplicatorVariable,
 } from '@cerebro/shared';
 import type { ReplicatorAdoptRun } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -23,7 +24,7 @@ import { BackupTargetService } from '../stack-backup/backup-target.service';
 import { hostAccess, NO_SSH_REASON } from '../stack-backup/docker-host';
 import { inspectStack, type StackInspection } from '../stack-backup/stack-inspect';
 import { runHelper } from '../stack-backup/helper-runner';
-import { deployValuesFrom, moveInCompose, movePath, portainerFolderOf, projectName } from './adopt-plan';
+import { deployValuesFrom, isPlumbingBind, moveInCompose, movePath, portainerFolderOf, projectName } from './adopt-plan';
 
 const MAX_LOG_CHARS = 64 * 1024;
 const POLL_MS = 3000;
@@ -32,8 +33,20 @@ const RESTORE_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const DEPLOY_TIMEOUT_MS = 30 * 60_000;
 const HEALTH_TIMEOUT_MS = 5 * 60_000;
 const RUNNING = new Set(['running', 'restarting']);
+const MAX_QUEUE = 20;
 
 type Actor = { actorId?: string; actorEmail?: string };
+type Say = (line: string) => void;
+type PlanInput = { appId?: string; repoTargetId?: string; destInstanceId?: string | null; copyBinds?: boolean };
+
+/** A Docker host as the adopt needs it. */
+interface Host {
+  instanceId: string;
+  name: string;
+  api: DockerApi;
+  ssh: SshConfig | null;
+  stacksDir: string;
+}
 
 /** Everything a run needs, worked out (and checked) before anything changes. */
 interface Prepared {
@@ -42,29 +55,37 @@ interface Prepared {
   stack: PortainerStack;
   originalCompose: string;
   inspection: StackInspection | null;
-  docker: DockerApi | null;
-  ssh: SshConfig | null;
-  stacksDir: string;
+  src: Host | null;
+  dest: Host | null;
   app: { id: string; name: string; compose: string | null; variables: ReplicatorVariable[]; fixedPorts: ReplicatorFixedPort[]; importedFrom: ReplicatorImportSource | null };
   policyId: string | null;
   helperImage: string | null;
 }
 
 /**
- * Adopt a Portainer stack in place (docs/portainer-import.md, step 2): the stack
- * keeps its host, project name, ports and named volumes, but App Replicator runs
- * it from now on instead of Portainer.
+ * Adopt a Portainer stack (docs/portainer-import.md, steps 2 and 3): App
+ * Replicator runs it from now on instead of Portainer, under the same project
+ * name, so the named volumes carry over.
  *
- * Order matters. Portainer's delete runs `docker compose down` on the project and
- * removes its stack folder, so: safety backup → copy Portainer's folder out →
- * delete in Portainer → check the named volumes survived (restore them from the
- * backup if not) → deploy under the same project name → health check. Anything
- * failing after the delete removes the new deployment and creates the stack in
- * Portainer again from the saved compose + env.
+ * In place (same host). Portainer's delete runs `docker compose down` on the
+ * project and removes its stack folder, and the ports must be free for the new
+ * deployment, so: safety backup → copy Portainer's folder out → delete in
+ * Portainer → check the volumes survived (restore from the backup if not) →
+ * deploy → health check. A failure after the delete removes the deployment and
+ * creates the stack in Portainer again from the saved compose + env.
+ *
+ * Move (onto another Cerebro Docker host). The source is stopped, backed up and
+ * restored onto the new host (Portainer's folder to `<stacksDir>/<project>-data`),
+ * deployed and health-checked there, and only then deleted in Portainer. A
+ * failure removes the new deployment and starts the source again, so Portainer
+ * never loses the stack.
+ *
+ * Several stacks can be queued; they run one by one and the queue stops at the
+ * first failure.
  */
 @Injectable()
 export class ReplicatorAdoptService implements OnModuleInit {
-  /** One adopt at a time, across the whole server. */
+  /** One adopt (or queue) at a time, across the whole server. */
   private busy: string | null = null;
 
   constructor(
@@ -81,24 +102,28 @@ export class ReplicatorAdoptService implements OnModuleInit {
     private readonly audit: AuditService,
   ) {}
 
-  /** A run stranded by a restart can't finish; settle it so Put back is offered. */
+  /** A run stranded by a restart can't finish; settle it so the way back is offered. */
   async onModuleInit(): Promise<void> {
     await this.prisma.replicatorAdoptRun.updateMany({
       where: { status: 'running' },
       data: {
         status: 'error', step: 'failed', finishedAt: new Date(),
-        message: 'Interrupted by a server restart. If the stack was already deleted in Portainer, use Put back in Portainer (or check that the new deployment is running).',
+        message: 'Interrupted by a server restart. Use Put back (in Portainer, or start the old stack again for a move), or check that the new deployment is running.',
       },
+    }).catch(() => undefined);
+    await this.prisma.replicatorAdoptRun.updateMany({
+      where: { status: 'queued' },
+      data: { status: 'error', step: 'skipped', finishedAt: new Date(), message: 'Not started: the queue was interrupted by a server restart.' },
     }).catch(() => undefined);
   }
 
   // ── Plan ──────────────────────────────────────────────────────────
 
-  async plan(instanceId: string, stackId: number, input: { appId?: string; repoTargetId?: string } = {}): Promise<PortainerAdoptPlan> {
+  async plan(instanceId: string, stackId: number, input: PlanInput = {}): Promise<PortainerAdoptPlan> {
     return (await this.prepare(instanceId, stackId, input)).plan;
   }
 
-  private async prepare(instanceId: string, stackId: number, input: { appId?: string; repoTargetId?: string }): Promise<Prepared> {
+  private async prepare(instanceId: string, stackId: number, input: PlanInput): Promise<Prepared> {
     const { api, stack, summary, compose: originalCompose } = await this.portainer.locate(instanceId, stackId);
     const checks: PortainerAdoptCheck[] = [];
     const ok = (id: string, label: string, detail?: string) => checks.push({ id, label, status: 'ok', detail });
@@ -124,32 +149,40 @@ export class ReplicatorAdoptService implements OnModuleInit {
 
     if (summary.type !== 'compose') fail('type', 'Compose stack', `This is a ${summary.type} stack.`);
     if (!originalCompose.trim()) fail('compose', 'Compose readable', "Portainer didn't return the stack's compose, so it couldn't be put back on failure.");
+    if (summary.changedSinceImport === 'compose') {
+      fail('drift', 'Unchanged since import', "The compose was edited in Portainer after you imported it. Open the stack in Import from Portainer and choose Update app, so Cerebro deploys what Portainer runs now.");
+    } else if (summary.changedSinceImport === 'env') {
+      ok('drift', 'Unchanged since import', 'Only env values changed in Portainer; the adopt uses the current ones.');
+    }
 
-    // The host.
+    // The hosts: where it runs now, and where it will run.
     const project = projectName(stack.Name);
-    let docker: DockerApi | null = null;
-    let ssh: SshConfig | null = null;
-    let stacksDir = '/opt/cerebro-stacks';
+    const hostList = await this.deployableHosts();
+    let src: Host | null = null;
     if (!summary.target) fail('host', 'Host in Cerebro', `Portainer environment "${summary.endpointName}" doesn't match any of Cerebro's Docker connectors.`);
     else {
-      const ctx = await this.instances.contextFor(await this.instances.get(summary.target.instanceId));
-      const access = hostAccess(ctx, this.dockerStacks);
-      docker = access.api;
-      ssh = access.ssh;
-      stacksDir = dockerTargetFrom(ctx).stacksDir;
-      if (!ssh || !summary.target.deployable) fail('host', 'Host in Cerebro', `${summary.target.name}: ${NO_SSH_REASON}`);
+      src = await this.host(summary.target.instanceId);
+      if (!src.ssh || !summary.target.deployable) fail('host', 'Host in Cerebro', `${summary.target.name}: ${NO_SSH_REASON}`);
       else ok('host', 'Host in Cerebro', summary.target.name);
+    }
+    const mode: PortainerAdoptMode = input.destInstanceId && input.destInstanceId !== summary.target?.instanceId ? 'move' : 'in-place';
+    let dest: Host | null = src;
+    if (mode === 'move') {
+      dest = await this.host(input.destInstanceId!).catch(() => null);
+      if (!dest) fail('dest', 'New host', 'That host is not one of Cerebro\'s Docker connectors.');
+      else if (!dest.ssh) fail('dest', 'New host', `${dest.name}: ${NO_SSH_REASON}`);
+      else ok('dest', 'New host', dest.name);
     }
 
     // The running stack, under the name the deployment will use.
     let inspection: StackInspection | null = null;
-    if (docker) {
-      inspection = await inspectStack(docker, project).catch(() => null);
+    if (src) {
+      inspection = await inspectStack(src.api, project).catch(() => null);
       if (!inspection) {
-        const raw = await inspectStack(docker, stack.Name).catch(() => null);
+        const raw = await inspectStack(src.api, stack.Name).catch(() => null);
         if (raw) fail('project', 'Same project name', `The stack runs as project "${stack.Name}", which App Replicator can't name a deployment. Adopt needs the names to match so the volumes carry over.`);
         else if (summary.status === 'inactive') fail('running', 'Stack running', 'The stack is stopped in Portainer. Start it there first, so Cerebro can see what it uses.');
-        else fail('running', 'Stack running', `No containers of "${project}" were found on ${summary.target?.name ?? 'the host'}.`);
+        else fail('running', 'Stack running', `No containers of "${project}" were found on ${src.name}.`);
       } else {
         const down = inspection.containers.filter((c) => !RUNNING.has(c.state ?? ''));
         if (down.length) warn('running', 'Stack running', `${down.length} of ${inspection.containers.length} container(s) aren't running (${down.map((c) => c.name).join(', ')}). They'll be judged the same way after the adopt.`);
@@ -157,10 +190,18 @@ export class ReplicatorAdoptService implements OnModuleInit {
       }
     }
 
-    // Name clash with an existing deployment on that host.
-    if (summary.target) {
-      const clash = await this.prisma.replicatorDeployment.findFirst({ where: { dockerInstanceId: summary.target.instanceId, project } });
-      if (clash) fail('name', 'Name free in App Replicator', `A deployment named "${project}" already exists on ${summary.target.name}.`);
+    // Name clash on the host it will run on.
+    if (dest) {
+      const clash = await this.prisma.replicatorDeployment.findFirst({ where: { dockerInstanceId: dest.instanceId, project } });
+      if (clash) fail('name', 'Name free in App Replicator', `A deployment named "${project}" already exists on ${dest.name}.`);
+      if (mode === 'move') {
+        const there = (await dest.api.listContainers(true).catch(() => [])).filter((c) => (c.Labels ?? {})['com.docker.compose.project'] === project);
+        if (there.length) fail('name', 'Name free on the new host', `${dest.name} already runs a stack named "${project}" (${there.length} container(s)).`);
+        const vols = (inspection?.volumes ?? []).map((v) => v.name);
+        const existing: string[] = [];
+        for (const v of vols) if (await dest.api.volumeExists(v).catch(() => false)) existing.push(v);
+        if (existing.length) warn('volumes', 'Volumes on the new host', `${existing.join(', ')} already exist on ${dest.name} and will be overwritten with this stack's data.`);
+      }
     }
 
     // Values: what Portainer runs it with must satisfy the app's schema.
@@ -168,47 +209,84 @@ export class ReplicatorAdoptService implements OnModuleInit {
     if (split.missing.length) fail('values', 'Values', `Portainer has no value for ${split.missing.join(', ')}, which the app requires.`);
     else if (appRow) ok('values', 'Values', `${(stack.Env ?? []).length} env value(s) carried over as they are`);
 
-    // Ports: the same host ports, which only this stack may be using right now.
-    if (ssh && docker && split.hostPorts.length) {
-      const used = new Set(await this.ports.usedPorts(ssh).catch(() => [] as number[]));
+    // Ports: the same host ports. In place, only this stack may hold them; on a new host, nothing may.
+    if (dest?.ssh && split.hostPorts.length) {
+      const used = new Set(await this.ports.usedPorts(dest.ssh).catch(() => [] as number[]));
       const own = new Set<number>();
-      for (const c of await docker.listContainers(true).catch(() => [])) {
-        if ((c.Labels ?? {})['com.docker.compose.project'] !== project) continue;
-        for (const p of c.Ports ?? []) if (p.PublicPort) own.add(p.PublicPort);
+      if (mode === 'in-place') {
+        for (const c of await dest.api.listContainers(true).catch(() => [])) {
+          if ((c.Labels ?? {})['com.docker.compose.project'] !== project) continue;
+          for (const p of c.Ports ?? []) if (p.PublicPort) own.add(p.PublicPort);
+        }
       }
       const taken = split.hostPorts.filter((p) => used.has(p) && !own.has(p));
-      if (taken.length) fail('ports', 'Ports', `Something else on the host already uses ${taken.join(', ')}.`);
+      if (taken.length) fail('ports', 'Ports', `Something else on ${dest.name} already uses ${taken.join(', ')}.`);
       else ok('ports', 'Ports', `Keeps ${split.hostPorts.join(', ')}`);
     }
 
-    // Portainer's folder: data under it is deleted with the stack, so it's copied out.
-    const bindPaths = (inspection?.binds ?? []).map((b) => b.path);
-    const portainerFolder = portainerFolderOf(bindPaths, stack.Id);
-    const copyTo = portainerFolder ? `${stacksDir.replace(/\/+$/, '')}/${project}-data` : null;
-    if (portainerFolder && copyTo) {
-      if (appRow && !appRow.compose) {
-        fail('folder', "Data in Portainer's folder", `Containers keep data in Portainer's folder (${portainerFolder}), and this app deploys from Git, so Cerebro can't point it at a new folder. Move that data and use absolute paths in the repo first.`);
-      } else if (appRow?.compose && !appRow.compose.includes(portainerFolder)) {
-        fail('folder', "Data in Portainer's folder", `Containers keep data in ${portainerFolder}, but the app's compose doesn't point there. Re-import the stack, or fix the app's bind paths, before adopting.`);
-      } else if (ssh) {
-        const res = await runSsh(ssh, `if [ -e ${shellQuote(copyTo)} ]; then ls -A ${shellQuote(copyTo)} | head -n 1; fi`, undefined, 30_000).catch(() => null);
-        if (res && res.code === 0 && res.stdout.trim()) fail('folder', "Data in Portainer's folder", `${copyTo} already has files in it (an earlier attempt?). Move it away first.`);
-        else ok('folder', "Data in Portainer's folder", `Copied to ${copyTo} before Portainer deletes it`);
+    // CPU: images are pulled again on a new host, so its architecture matters.
+    if (mode === 'move' && src && dest) {
+      const [a, b] = await Promise.all([src.api.info().catch(() => null), dest.api.info().catch(() => null)]);
+      const arch = (x?: string) => (x === 'aarch64' ? 'arm64' : x === 'x86_64' ? 'amd64' : x);
+      if (a?.Architecture && b?.Architecture && arch(a.Architecture) !== arch(b.Architecture)) {
+        warn('arch', 'Same CPU type', `${src.name} is ${a.Architecture} and ${dest.name} is ${b.Architecture}. Every image needs a build for ${b.Architecture}, or the deploy fails (and rolls back).`);
       }
     }
 
-    // Safety backup.
+    // Portainer's folder: data under it goes with the stack, so it's copied out.
+    const bindPaths = (inspection?.binds ?? []).map((b) => b.path);
+    const portainerFolder = portainerFolderOf(bindPaths, stack.Id);
+    const copyTo = portainerFolder && dest ? `${dest.stacksDir.replace(/\/+$/, '')}/${project}-data` : null;
+    if (portainerFolder && copyTo && dest) {
+      if (appRow && !appRow.compose) {
+        fail('folder', "Data in Portainer's folder", `Containers keep data in Portainer's folder (${portainerFolder}), and this app deploys from Git, so Cerebro can't point it at a new folder. Move that data and use absolute paths in the repo first.`);
+      } else if (appRow?.compose && !appRow.compose.includes(portainerFolder)) {
+        fail('folder', "Data in Portainer's folder", `Containers keep data in ${portainerFolder}, but the app's compose doesn't point there. Update the app from Import from Portainer, or fix its bind paths, before adopting.`);
+      } else if (dest.ssh) {
+        const res = await runSsh(dest.ssh, `if [ -e ${shellQuote(copyTo)} ]; then ls -A ${shellQuote(copyTo)} | head -n 1; fi`, undefined, 30_000).catch(() => null);
+        if (res && res.code === 0 && res.stdout.trim()) fail('folder', "Data in Portainer's folder", `${copyTo} on ${dest.name} already has files in it (an earlier attempt?). Move it away first.`);
+        else ok('folder', "Data in Portainer's folder", `${mode === 'move' ? 'Restored' : 'Copied'} to ${copyTo}${mode === 'move' ? ` on ${dest.name}` : ' before Portainer deletes it'}`);
+      }
+    }
+
+    // Move: other bind folders must exist on the new host, or be copied there.
+    const otherBinds = mode === 'move'
+      ? bindPaths.filter((b) => !(portainerFolder && (b === portainerFolder || b.startsWith(`${portainerFolder}/`))) && !isPlumbingBind(b))
+      : [];
+    const copyBinds = mode === 'move' && !!input.copyBinds;
+    if (otherBinds.length && dest?.ssh) {
+      if (copyBinds) ok('binds', 'Bind folders', `${otherBinds.length} copied to the same paths on ${dest.name}: ${otherBinds.join(', ')}`);
+      else {
+        const missing: string[] = [];
+        for (const b of otherBinds) {
+          const r = await runSsh(dest.ssh, `[ -e ${shellQuote(b)} ] && echo yes || echo no`, undefined, 30_000).catch(() => null);
+          if (r && r.stdout.trim() === 'no') missing.push(b);
+        }
+        if (missing.length) fail('binds', 'Bind folders', `${missing.join(', ')} ${missing.length > 1 ? "don't" : "doesn't"} exist on ${dest.name}. Tick "Copy bind folders" to bring them along, or create them there (a NAS share, for example).`);
+        else ok('binds', 'Bind folders', `Already on ${dest.name} (not copied): ${otherBinds.join(', ')}`);
+      }
+    }
+
+    // Safety backup (in place) / the copy itself (move).
     const repoTargets = (await this.targets.list().catch(() => [])).map((t) => ({ id: t.id, name: t.name, helperImage: t.helperImage }));
-    const policy = summary.target
-      ? await this.prisma.stackBackupPolicy.findUnique({ where: { connectorInstanceId_stackName: { connectorInstanceId: summary.target.instanceId, stackName: project } } }).catch(() => null)
+    const policy = src
+      ? await this.prisma.stackBackupPolicy.findUnique({ where: { connectorInstanceId_stackName: { connectorInstanceId: src.instanceId, stackName: project } } }).catch(() => null)
       : null;
     let repoTargetId = policy?.targetId ?? input.repoTargetId ?? repoTargets[0]?.id ?? null;
     if (!repoTargets.some((t) => t.id === repoTargetId)) repoTargetId = repoTargets[0]?.id ?? null;
-    if (!repoTargets.length) fail('backup', 'Safety backup', 'Add a backup repository (Stack Backup → Repositories) first. Adopt backs the stack up before it changes anything.');
-    else if (policy) ok('backup', 'Safety backup', 'Uses the stack\'s own backup policy');
-    else ok('backup', 'Safety backup', `One-off backup to ${repoTargets.find((t) => t.id === repoTargetId)?.name ?? 'the repository'}`);
+    const label = mode === 'move' ? 'Backup (carries the data across)' : 'Safety backup';
+    if (!repoTargets.length) fail('backup', label, 'Add a backup repository (Stack Backup → Repositories) first. Adopt backs the stack up before it changes anything.');
+    else if (policy) {
+      const want = [...(inspection?.binds ?? []).map((b) => b.path).filter((b) => portainerFolder && (b === portainerFolder || b.startsWith(`${portainerFolder}/`))), ...(copyBinds ? otherBinds : [])];
+      const lacking = want.filter((b) => !(policy.includeBinds ?? []).includes(b));
+      if (mode === 'move' && lacking.length) fail('backup', label, `The stack's backup policy doesn't capture ${lacking.join(', ')}, so they couldn't reach the new host. Add them to the policy (Stack Backup) first.`);
+      else ok('backup', label, "Uses the stack's own backup policy");
+    } else ok('backup', label, `One-off backup to ${repoTargets.find((t) => t.id === repoTargetId)?.name ?? 'the repository'}`);
 
-    if (stack.GitConfig?.URL) warn('git', 'Git stack', 'If the adopt rolls back, the stack goes back to Portainer as a web-editor stack (same compose), not linked to Git.');
+    if (mode === 'in-place' && stack.GitConfig?.URL) warn('git', 'Git stack', 'If the adopt rolls back, the stack goes back to Portainer as a web-editor stack (same compose), not linked to Git.');
+    if (mode === 'move' && (inspection?.volumes.length ?? 0) > 0) {
+      ok('leftover', 'Old volumes', `The volumes stay on ${src?.name ?? 'the old host'} after the move (Portainer's delete doesn't remove them). Remove them there once you're happy.`);
+    }
 
     const plan: PortainerAdoptPlan = {
       instanceId,
@@ -217,7 +295,12 @@ export class ReplicatorAdoptService implements OnModuleInit {
       project,
       appId: app.id,
       appName: app.name,
-      target: summary.target ? { instanceId: summary.target.instanceId, name: summary.target.name } : null,
+      source: summary.target ? { instanceId: summary.target.instanceId, name: summary.target.name } : null,
+      target: dest ? { instanceId: dest.instanceId, name: dest.name } : null,
+      mode,
+      hosts: hostList.filter((h) => h.instanceId !== summary.target?.instanceId),
+      otherBinds,
+      copyBinds,
       repoTargets: repoTargets.map(({ id, name }) => ({ id, name })),
       repoTargetId,
       hasBackupPolicy: !!policy,
@@ -230,52 +313,128 @@ export class ReplicatorAdoptService implements OnModuleInit {
       canStart: !checks.some((c) => c.status === 'fail'),
     };
     return {
-      plan, api, stack, originalCompose, inspection, docker, ssh, stacksDir, app,
+      plan, api, stack, originalCompose, inspection, src, dest, app,
       policyId: policy?.id ?? null,
       helperImage: repoTargets.find((t) => t.id === repoTargetId)?.helperImage ?? null,
     };
   }
 
-  // ── Start ─────────────────────────────────────────────────────────
+  // ── Start (one) ───────────────────────────────────────────────────
 
   async start(instanceId: string, stackId: number, input: PortainerAdoptInput, actor: Actor): Promise<PortainerAdoptRun> {
-    if (this.busy) throw new BadRequestException('Another adopt is running. Adopt one stack at a time.');
+    if (this.busy) throw new BadRequestException('Another adopt is running. Adopt one stack at a time, or queue several.');
     const p = await this.prepare(instanceId, stackId, input);
     if ((input.confirm ?? '').trim() !== p.stack.Name) throw new BadRequestException(`Type the stack name "${p.stack.Name}" to confirm.`);
-    if (!p.plan.canStart) {
-      throw new BadRequestException(`Adopt blocked: ${p.plan.checks.filter((c) => c.status === 'fail').map((c) => `${c.label}: ${c.detail ?? 'failed'}`).join(' · ')}`);
-    }
-    if (this.busy) throw new BadRequestException('Another adopt is running. Adopt one stack at a time.');
+    if (!p.plan.canStart) throw new BadRequestException(`Adopt blocked: ${blockers(p.plan)}`);
+    if (this.busy) throw new BadRequestException('Another adopt is running. Adopt one stack at a time, or queue several.');
 
-    // The compose to put the stack back with: Portainer's own, with its relative
-    // binds pointed at the copy (Portainer's folder is gone after the delete).
-    const savedCompose = this.rollbackCompose(p);
-    const run = await this.prisma.replicatorAdoptRun.create({
-      data: {
-        appId: p.app.id,
-        portainerInstanceId: instanceId,
-        stackId: p.stack.Id,
-        stackName: p.stack.Name,
-        endpointId: p.stack.EndpointId,
-        targetInstanceId: p.plan.target!.instanceId,
-        project: p.plan.project,
-        repoTargetId: p.plan.repoTargetId,
-        step: 'checking',
-        status: 'running',
-        savedCompose,
-        savedEnv: (p.stack.Env ?? []) as unknown as object,
-        copiedFrom: p.plan.portainerFolder,
-        copiedTo: p.plan.copyTo,
-        actor: actor.actorEmail ?? actor.actorId ?? null,
-      },
-    });
-    await this.audit.record({
-      ...actor, action: 'replicator.adopt_started', target: p.stack.Name,
-      meta: { runId: run.id, portainer: instanceId, stackId: p.stack.Id, host: p.plan.target?.name, appId: p.app.id },
-    }).catch(() => undefined);
+    const run = await this.prisma.replicatorAdoptRun.create({ data: { ...this.runData(p, actor), status: 'running', step: 'checking' } });
+    await this.audited(actor, 'replicator.adopt_started', p, run.id);
     this.busy = run.id;
     void this.execute(run.id, p, actor).finally(() => { this.busy = null; });
     return this.getRun(run.id);
+  }
+
+  // ── Queue ─────────────────────────────────────────────────────────
+
+  /**
+   * Adopt several stacks one after another. Every one is checked up front (all
+   * must pass), then they run in order; each is checked again just before it
+   * starts, and the queue stops at the first failure.
+   */
+  async startQueue(input: PortainerAdoptQueueInput, actor: Actor): Promise<PortainerAdoptRun[]> {
+    const items = Array.isArray(input?.items) ? input.items : [];
+    if (!items.length) throw new BadRequestException('Pick at least one stack.');
+    if (items.length > MAX_QUEUE) throw new BadRequestException(`Queue at most ${MAX_QUEUE} stacks at a time.`);
+    const keys = items.map((i) => `${i.instanceId}:${i.stackId}`);
+    if (new Set(keys).size !== keys.length) throw new BadRequestException('A stack is in the queue twice.');
+    const want = `adopt ${items.length}`;
+    if ((input.confirm ?? '').trim().toLowerCase() !== want) throw new BadRequestException(`Type "${want}" to confirm.`);
+    if (this.busy) throw new BadRequestException('Another adopt is running. Wait for it to finish.');
+
+    const prepared: Prepared[] = [];
+    const problems: string[] = [];
+    for (const it of items) {
+      const p = await this.prepare(it.instanceId, Number(it.stackId), { appId: it.appId, repoTargetId: input.repoTargetId, destInstanceId: it.destInstanceId, copyBinds: it.copyBinds });
+      if (!p.plan.canStart) problems.push(`${p.stack.Name}: ${blockers(p.plan)}`);
+      prepared.push(p);
+    }
+    // Two stacks landing on one host with the same project name would collide.
+    const targets = prepared.map((p) => `${p.plan.target?.instanceId}/${p.plan.project}`);
+    if (new Set(targets).size !== targets.length) problems.push('Two of these stacks would get the same name on the same host.');
+    if (problems.length) throw new BadRequestException(`Queue blocked. ${problems.join(' · ')}`);
+    if (this.busy) throw new BadRequestException('Another adopt is running. Wait for it to finish.');
+
+    const batchId = randomUUID();
+    const runs: ReplicatorAdoptRun[] = [];
+    for (const [i, p] of prepared.entries()) {
+      runs.push(await this.prisma.replicatorAdoptRun.create({
+        data: { ...this.runData(p, actor), status: 'queued', step: 'queued', batchId, startedAt: new Date(Date.now() + i) },
+      }));
+    }
+    await this.audit.record({
+      ...actor, action: 'replicator.adopt_queued', target: prepared.map((p) => p.stack.Name).join(', '),
+      meta: { batchId, count: runs.length },
+    }).catch(() => undefined);
+    this.busy = batchId;
+    void this.runQueue(runs.map((r) => r.id), items, input.repoTargetId, actor).finally(() => { this.busy = null; });
+    return Promise.all(runs.map((r) => this.getRun(r.id)));
+  }
+
+  private async runQueue(ids: string[], items: PortainerAdoptQueueInput['items'], repoTargetId: string | undefined, actor: Actor): Promise<void> {
+    for (const [i, id] of ids.entries()) {
+      const it = items[i];
+      let p: Prepared | null = null;
+      try {
+        p = await this.prepare(it.instanceId, Number(it.stackId), { appId: it.appId, repoTargetId, destInstanceId: it.destInstanceId, copyBinds: it.copyBinds });
+      } catch (err) {
+        await this.patch(id, { status: 'error', step: 'failed', finishedAt: new Date(), message: `Could not check it before starting: ${msg(err)}` });
+      }
+      if (p && !p.plan.canStart) {
+        await this.patch(id, { status: 'error', step: 'failed', finishedAt: new Date(), message: `Blocked when its turn came: ${blockers(p.plan)}` });
+        p = null;
+      }
+      let good = false;
+      if (p) {
+        // Re-read state now: the saved compose and app may have moved on since queuing.
+        await this.patch(id, { ...this.runData(p, actor), status: 'running', step: 'checking', startedAt: new Date() });
+        await this.audited(actor, 'replicator.adopt_started', p, id);
+        good = await this.execute(id, p, actor);
+      }
+      if (!good) {
+        const rest = ids.slice(i + 1);
+        if (rest.length) {
+          await this.prisma.replicatorAdoptRun.updateMany({
+            where: { id: { in: rest }, status: 'queued' },
+            data: { status: 'error', step: 'skipped', finishedAt: new Date(), message: 'Skipped: an earlier stack in the queue failed. Nothing was changed for this one.' },
+          }).catch(() => undefined);
+        }
+        return;
+      }
+    }
+  }
+
+  private runData(p: Prepared, actor: Actor) {
+    return {
+      appId: p.app.id,
+      portainerInstanceId: p.plan.instanceId,
+      stackId: p.stack.Id,
+      stackName: p.stack.Name,
+      endpointId: p.stack.EndpointId,
+      targetInstanceId: p.plan.target!.instanceId,
+      sourceInstanceId: p.plan.source?.instanceId ?? null,
+      mode: p.plan.mode,
+      copyBinds: p.plan.copyBinds,
+      project: p.plan.project,
+      repoTargetId: p.plan.repoTargetId,
+      // The compose to put the stack back in Portainer with (in place only; a move never deletes first).
+      savedCompose: p.plan.mode === 'in-place' ? this.rollbackCompose(p) : null,
+      savedEnv: (p.stack.Env ?? []) as unknown as object,
+      copiedFrom: p.plan.portainerFolder,
+      copiedTo: p.plan.copyTo,
+      previousCompose: p.app.compose,
+      actor: actor.actorEmail ?? actor.actorId ?? null,
+    };
   }
 
   /** Portainer's compose with relative binds resolved, and its folder swapped for the copy. */
@@ -306,16 +465,23 @@ export class ReplicatorAdoptService implements OnModuleInit {
 
   // ── The run ───────────────────────────────────────────────────────
 
-  private async execute(runId: string, p: Prepared, actor: Actor): Promise<void> {
+  /** Run one prepared adopt to its end. True when it succeeded. */
+  private async execute(runId: string, p: Prepared, actor: Actor): Promise<boolean> {
     const started = Date.now();
-    const log: string[] = [];
-    const say = (line: string) => {
+    const row = await this.prisma.replicatorAdoptRun.findUnique({ where: { id: runId } });
+    const log: string[] = (row?.log ?? '').split('\n').filter(Boolean);
+    const say: Say = (line) => {
       log.push(`${new Date().toISOString()}  ${line}`);
       void this.patch(runId, { log: log.join('\n').slice(-MAX_LOG_CHARS) });
     };
+    const ctx = { runId, p, actor, say, log, started };
+    return p.plan.mode === 'move' ? this.executeMove(ctx) : this.executeInPlace(ctx);
+  }
+
+  private async executeInPlace(c: { runId: string; p: Prepared; actor: Actor; say: Say; log: string[]; started: number }): Promise<boolean> {
+    const { runId, p, actor, say, log, started } = c;
     const step = (s: PortainerAdoptStep) => this.patch(runId, { step: s });
-    const docker = p.docker!;
-    const ssh = p.ssh!;
+    const host = p.src!;
     const project = p.plan.project;
     let removed = false;
     let deploymentId: string | null = null;
@@ -324,7 +490,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
     try {
       // 1. Safety backup (named volumes + anything in Portainer's folder).
       await step('backing-up');
-      const policy = await this.ensurePolicy(p, say);
+      const policy = await this.ensurePolicy(p, false, say);
       cleanupPolicy = policy.cleanup;
       say('Backing up the stack before anything changes…');
       const snap = await this.backup(policy.policyId, p.originalCompose, say);
@@ -334,12 +500,8 @@ export class ReplicatorAdoptService implements OnModuleInit {
       // 2. Copy Portainer's folder out, and point the app at the copy.
       if (p.plan.portainerFolder && p.plan.copyTo) {
         await step('copying');
-        await this.copyFolder(ssh, p.helperImage ?? 'restic/restic:latest', p.plan.portainerFolder, p.plan.copyTo, say);
-        if (p.app.compose) {
-          const next = moveInCompose(p.app.compose, p.plan.portainerFolder, p.plan.copyTo);
-          await this.prisma.replicatorApp.update({ where: { id: p.app.id }, data: { compose: next } });
-          say(`Pointed the app's bind mounts at ${p.plan.copyTo}.`);
-        }
+        await this.copyFolder(host.ssh!, p.helperImage ?? 'restic/restic:latest', p.plan.portainerFolder, p.plan.copyTo, say);
+        await this.repointApp(p, say);
       }
 
       // 3. Hand-off: delete the stack in Portainer (compose down, keeps volumes).
@@ -351,7 +513,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
         const still = await p.api.stack(p.stack.Id).then(() => true).catch(() => false);
         if (still) {
           // Nothing was handed over; make sure the stack is up as it was.
-          const n = await this.startProject(docker, project, say);
+          const n = await this.startProject(host.api, project, say);
           if (n) say(`Started ${n} container(s) Portainer had stopped.`);
           throw new Error(`Portainer didn't delete the stack: ${msg(err)}. Nothing else was changed.`);
         }
@@ -359,65 +521,37 @@ export class ReplicatorAdoptService implements OnModuleInit {
       }
       removed = true;
       await this.patch(runId, { portainerRemoved: true });
-      const left = await this.projectContainers(docker, project);
+      const left = await this.projectContainers(host.api, project);
       if (left.length) {
         say(`${left.length} container(s) were left behind by Portainer; removing them (volumes are kept).`);
-        for (const c of left) await docker.removeContainer(c.Id).catch((e) => say(`Could not remove ${c.Names?.[0] ?? c.Id.slice(0, 12)}: ${msg(e)}`));
+        for (const x of left) await host.api.removeContainer(x.Id).catch((e) => say(`Could not remove ${x.Names?.[0] ?? x.Id.slice(0, 12)}: ${msg(e)}`));
       }
       say('Deleted in Portainer.');
 
       // 4. The named volumes must have survived; restore any that didn't.
       await step('checking-volumes');
       const missing: string[] = [];
-      for (const v of p.plan.volumes) if (!(await docker.volumeExists(v).catch(() => false))) missing.push(v);
+      for (const v of p.plan.volumes) if (!(await host.api.volumeExists(v).catch(() => false))) missing.push(v);
       if (missing.length) {
         await step('restoring-volumes');
         say(`Portainer removed ${missing.length} volume(s): ${missing.join(', ')}. Restoring them from the safety backup…`);
-        await this.restoreVolumes(p, snap, missing, say);
+        await this.restoreData(p, snap, { volumes: missing }, say);
       } else if (p.plan.volumes.length) {
         say(`All ${p.plan.volumes.length} named volume(s) are still there.`);
       }
 
-      // 5. Deploy with App Replicator under the same project name and values.
-      await step('deploying');
-      const split = deployValuesFrom(p.stack.Env ?? [], p.app.variables, p.app.fixedPorts);
-      say(`Deploying "${project}" with App Replicator…`);
-      const dep = await this.deployments.deploy(p.app.id, {
-        dockerInstanceId: p.plan.target!.instanceId,
-        name: p.stack.Name,
-        values: split.values,
-        secrets: split.secrets,
-        ports: split.ports,
-        extraEnv: split.extraEnv,
-      }, actor);
-      deploymentId = dep.id;
-      await this.patch(runId, { deploymentId });
-      const final = await this.waitDeployment(dep.id);
-      if (!final || final.status !== 'deployed') {
-        throw new Error(`The App Replicator deploy failed: ${final?.lastMessage ?? (final ? 'it is still running after 30 minutes' : 'the deployment disappeared')}`);
-      }
-      say('Deployed.');
+      // 5–6. Deploy and check.
+      deploymentId = await this.deployAndCheck(runId, p, say, actor);
 
-      // 6. Health.
-      await step('verifying');
-      const health = await this.waitHealthy(docker, project, say);
-      if (!health.ok && !health.degraded) throw new Error(`The stack didn't come up healthy: ${health.detail}`);
-      if (!health.ok) say(`WARNING: everything is running, but not all health checks are green yet (${health.detail}). Keeping it; check the app.`);
-
-      // Done: record it on the app, so the import list and app show it was adopted.
-      if (p.app.importedFrom) {
-        await this.prisma.replicatorApp.update({
-          where: { id: p.app.id },
-          data: { importedFrom: { ...p.app.importedFrom, adoptedAt: new Date().toISOString(), adoptedDeploymentId: deploymentId } as unknown as object },
-        }).catch(() => undefined);
-      }
+      await this.markAdopted(p, deploymentId);
       await cleanupPolicy();
-      const doneMsg = `Adopted. "${p.stack.Name}" now runs as an App Replicator deployment on ${p.plan.target!.name}, with the same volumes and ports.` +
+      const doneMsg = `Adopted. "${p.stack.Name}" now runs as an App Replicator deployment on ${host.name}, with the same volumes and ports.` +
         `${p.plan.copyTo ? ` Data from Portainer's folder is in ${p.plan.copyTo}.` : ''}`;
       say(doneMsg);
       await this.finish(runId, started, log, { status: 'success', step: 'done', message: doneMsg });
-      await this.audit.record({ ...actor, action: 'replicator.adopt', target: p.stack.Name, meta: { runId, deploymentId, snapshot: snap } }).catch(() => undefined);
+      await this.audit.record({ ...actor, action: 'replicator.adopt', target: p.stack.Name, meta: { runId, deploymentId, snapshot: snap, mode: 'in-place' } }).catch(() => undefined);
       void this.logging.info('replicator', `[${project}] adopted from Portainer.`);
+      return true;
     } catch (err) {
       const reason = msg(err);
       say(`FAILED: ${reason}`);
@@ -427,14 +561,169 @@ export class ReplicatorAdoptService implements OnModuleInit {
         await this.finish(runId, started, log, { status: 'error', step: 'failed', message: `${reason} The stack is still in Portainer.` });
       } else {
         await step('rolling-back');
-        const back = await this.putBackInPortainer(runId, p.plan.project, deploymentId, say, actor);
+        const back = await this.putBackInPortainer(runId, project, deploymentId, say, actor);
         await this.finish(runId, started, log, back.ok
           ? { status: 'error', step: 'rolled-back', message: `${reason} Rolled back: the stack runs in Portainer again.` }
-          : { status: 'error', step: 'failed', message: `${reason} Rolling back also failed (${back.message}). Use Put back in Portainer, or restore snapshot from Stack Backup.` });
+          : { status: 'error', step: 'failed', message: `${reason} Rolling back also failed (${back.message}). Use Put back in Portainer, or restore the snapshot from Stack Backup.` });
       }
-      await this.audit.record({ ...actor, action: 'replicator.adopt_failed', target: p.stack.Name, meta: { runId, error: reason.slice(0, 300), removed } }).catch(() => undefined);
+      await this.audit.record({ ...actor, action: 'replicator.adopt_failed', target: p.stack.Name, meta: { runId, error: reason.slice(0, 300), removed, mode: 'in-place' } }).catch(() => undefined);
       void this.logging.warn('replicator', `[${project}] adopt failed: ${reason.slice(0, 300)}`);
+      return false;
     }
+  }
+
+  /**
+   * Move: stop the source, back it up, restore onto the new host, deploy and
+   * check there, and only then delete it in Portainer. Any failure before that
+   * removes the new deployment and starts the source again.
+   */
+  private async executeMove(c: { runId: string; p: Prepared; actor: Actor; say: Say; log: string[]; started: number }): Promise<boolean> {
+    const { runId, p, actor, say, log, started } = c;
+    const step = (s: PortainerAdoptStep) => this.patch(runId, { step: s });
+    const src = p.src!;
+    const dest = p.dest!;
+    const project = p.plan.project;
+    let stopped = false;
+    let deploymentId: string | null = null;
+    let repointed = false;
+    let cleanupPolicy: () => Promise<void> = async () => undefined;
+
+    try {
+      // 1. Stop the source so the copy is consistent (downtime starts here).
+      await step('stopping');
+      say(`Stopping "${project}" on ${src.name} so its data holds still (the app is down from here)…`);
+      const n = await this.stopProject(src.api, project, say);
+      stopped = true;
+      say(`Stopped ${n} container(s). Portainer still has the stack.`);
+
+      // 2. Back up (volumes, Portainer's folder, and the other binds if asked).
+      await step('backing-up');
+      const policy = await this.ensurePolicy(p, true, say);
+      cleanupPolicy = policy.cleanup;
+      const snap = await this.backup(policy.policyId, p.originalCompose, say);
+      await this.patch(runId, { snapshotId: snap });
+      say(`Backup done (snapshot ${snap.slice(0, 8)}).`);
+
+      // 3. Restore it onto the new host: volumes by name, Portainer's folder to the copy.
+      await step('restoring');
+      const binds = this.movedBinds(p);
+      const bindMap: Record<string, string> = {};
+      if (p.plan.portainerFolder && p.plan.copyTo) {
+        for (const b of binds) {
+          const to = movePath(b, p.plan.portainerFolder, p.plan.copyTo);
+          if (to !== b) bindMap[b] = to;
+        }
+      }
+      if (p.plan.volumes.length || binds.length) {
+        say(`Restoring onto ${dest.name}: ${p.plan.volumes.length} volume(s)${binds.length ? `, ${binds.length} bind folder(s)` : ''}…`);
+        await this.restoreData(p, snap, { binds, bindMap, destInstanceId: dest.instanceId }, say);
+      } else {
+        say('Nothing to restore (no volumes or bind folders).');
+      }
+      if (p.plan.portainerFolder && p.plan.copyTo) {
+        await this.repointApp(p, say);
+        repointed = true;
+      }
+
+      // 4–5. Deploy on the new host and check it.
+      deploymentId = await this.deployAndCheck(runId, p, say, actor);
+
+      // 6. Only now: delete it in Portainer (its containers on the old host are stopped).
+      await step('removing');
+      say(`Deleting "${p.stack.Name}" in Portainer…`);
+      let note = '';
+      try {
+        await p.api.deleteStack(p.stack.Id, p.stack.EndpointId);
+        await this.patch(runId, { portainerRemoved: true });
+        say('Deleted in Portainer.');
+      } catch (err) {
+        note = ` Portainer didn't delete its copy (${msg(err)}), which is stopped on ${src.name}: delete it in Portainer yourself, and don't start it, or two copies run.`;
+        say(`WARNING:${note}`);
+      }
+
+      await this.markAdopted(p, deploymentId);
+      await cleanupPolicy();
+      const doneMsg = `Moved. "${p.stack.Name}" now runs as an App Replicator deployment on ${dest.name}, with the same data and ports.` +
+        `${p.plan.copyTo ? ` Data from Portainer's folder is in ${p.plan.copyTo}.` : ''}` +
+        `${p.plan.volumes.length ? ` The old volumes are still on ${src.name}; remove them when you're happy.` : ''}${note}`;
+      say(doneMsg);
+      await this.finish(runId, started, log, { status: 'success', step: 'done', message: doneMsg });
+      await this.audit.record({ ...actor, action: 'replicator.adopt', target: p.stack.Name, meta: { runId, deploymentId, snapshot: snap, mode: 'move', from: src.name, to: dest.name } }).catch(() => undefined);
+      void this.logging.info('replicator', `[${project}] moved from Portainer on ${src.name} to ${dest.name}.`);
+      return true;
+    } catch (err) {
+      const reason = msg(err);
+      say(`FAILED: ${reason}`);
+      await cleanupPolicy();
+      let message = `${reason} Nothing was changed; the stack is still in Portainer.`;
+      if (stopped) {
+        await step('rolling-back');
+        const back = await this.restartSource(runId, p.app.id, repointed ? p.app.compose : undefined, deploymentId, src, project, say, actor);
+        message = back.ok
+          ? `${reason} Rolled back: the stack runs on ${src.name} under Portainer again.`
+          : `${reason} Rolling back also failed (${back.message}). Use Put back, or start the stack in Portainer.`;
+        await this.finish(runId, started, log, { status: 'error', step: back.ok ? 'rolled-back' : 'failed', message });
+      } else {
+        await this.finish(runId, started, log, { status: 'error', step: 'failed', message });
+      }
+      await this.audit.record({ ...actor, action: 'replicator.adopt_failed', target: p.stack.Name, meta: { runId, error: reason.slice(0, 300), mode: 'move' } }).catch(() => undefined);
+      void this.logging.warn('replicator', `[${project}] move failed: ${reason.slice(0, 300)}`);
+      return false;
+    }
+  }
+
+  /** Bind paths a move carries: Portainer's folder, plus the others when asked. */
+  private movedBinds(p: Prepared): string[] {
+    const all = (p.inspection?.binds ?? []).map((b) => b.path);
+    const pf = p.plan.portainerFolder;
+    const inFolder = all.filter((b) => pf && (b === pf || b.startsWith(`${pf}/`)));
+    return [...inFolder, ...(p.plan.copyBinds ? p.plan.otherBinds : [])];
+  }
+
+  /** Point the app's compose at the copy of Portainer's folder. */
+  private async repointApp(p: Prepared, say: Say): Promise<void> {
+    if (!p.app.compose || !p.plan.portainerFolder || !p.plan.copyTo) return;
+    const next = moveInCompose(p.app.compose, p.plan.portainerFolder, p.plan.copyTo);
+    await this.prisma.replicatorApp.update({ where: { id: p.app.id }, data: { compose: next } });
+    say(`Pointed the app's bind mounts at ${p.plan.copyTo}.`);
+  }
+
+  /** Deploy with Portainer's values under the stack's name, wait, health-check. Returns the deployment id. */
+  private async deployAndCheck(runId: string, p: Prepared, say: Say, actor: Actor): Promise<string> {
+    const dest = p.dest!;
+    await this.patch(runId, { step: 'deploying' });
+    const split = deployValuesFrom(p.stack.Env ?? [], p.app.variables, p.app.fixedPorts);
+    say(`Deploying "${p.plan.project}" with App Replicator on ${dest.name}…`);
+    const dep = await this.deployments.deploy(p.app.id, {
+      dockerInstanceId: dest.instanceId,
+      name: p.stack.Name,
+      values: split.values,
+      secrets: split.secrets,
+      ports: split.ports,
+      extraEnv: split.extraEnv,
+    }, actor);
+    await this.patch(runId, { deploymentId: dep.id });
+    const final = await this.waitDeployment(dep.id);
+    if (!final || final.status !== 'deployed') {
+      throw new Error(`The App Replicator deploy failed: ${final?.lastMessage ?? (final ? 'it is still running after 30 minutes' : 'the deployment disappeared')}`);
+    }
+    say('Deployed.');
+    await this.patch(runId, { step: 'verifying' });
+    const health = await this.waitHealthy(dest.api, p.plan.project, say);
+    if (!health.ok && !health.degraded) {
+      throw new Error(`The stack didn't come up healthy: ${health.detail}`);
+    }
+    if (!health.ok) say(`WARNING: everything is running, but not all health checks are green yet (${health.detail}). Keeping it; check the app.`);
+    return dep.id;
+  }
+
+  /** Record on the app that it was adopted, so the import list and app show it. */
+  private async markAdopted(p: Prepared, deploymentId: string): Promise<void> {
+    if (!p.app.importedFrom) return;
+    await this.prisma.replicatorApp.update({
+      where: { id: p.app.id },
+      data: { importedFrom: { ...p.app.importedFrom, adoptedAt: new Date().toISOString(), adoptedDeploymentId: deploymentId } as unknown as object },
+    }).catch(() => undefined);
   }
 
   /**
@@ -442,17 +731,11 @@ export class ReplicatorAdoptService implements OnModuleInit {
    * (compose down, volumes kept), then create the stack there again from the saved
    * compose + env, and wait for it to come up.
    */
-  private async putBackInPortainer(runId: string, project: string, deploymentId: string | null, say: (l: string) => void, actor: Actor): Promise<{ ok: boolean; message: string }> {
+  private async putBackInPortainer(runId: string, project: string, deploymentId: string | null, say: Say, actor: Actor): Promise<{ ok: boolean; message: string }> {
     const row = await this.prisma.replicatorAdoptRun.findUnique({ where: { id: runId } });
     if (!row?.savedCompose) return { ok: false, message: 'no saved compose' };
     try {
-      if (deploymentId && await this.prisma.replicatorDeployment.findUnique({ where: { id: deploymentId } })) {
-        say('Removing the new App Replicator deployment (volumes are kept)…');
-        // A deploy still in flight would race the teardown; give it a moment to settle.
-        await this.waitDeployment(deploymentId, 5 * 60_000);
-        const res = await this.deployments.remove(deploymentId, actor);
-        say(res.message);
-      }
+      await this.removeDeployment(deploymentId ?? row.deploymentId, say, actor);
       const { api: docker } = await this.access(row.targetInstanceId);
       const left = await this.projectContainers(docker, project);
       for (const c of left) await docker.removeContainer(c.Id).catch(() => undefined);
@@ -478,30 +761,64 @@ export class ReplicatorAdoptService implements OnModuleInit {
     }
   }
 
-  /** Manual Put back, for a run that failed (or was interrupted) after the delete. */
+  /** Move rollback: drop the new deployment, restore the app's compose, start the source. */
+  private async restartSource(
+    runId: string, appId: string, previousCompose: string | null | undefined, deploymentId: string | null,
+    src: Host, project: string, say: Say, actor: Actor,
+  ): Promise<{ ok: boolean; message: string }> {
+    try {
+      const row = await this.prisma.replicatorAdoptRun.findUnique({ where: { id: runId } });
+      await this.removeDeployment(deploymentId ?? row?.deploymentId ?? null, say, actor);
+      if (previousCompose !== undefined && previousCompose !== null) {
+        await this.prisma.replicatorApp.update({ where: { id: appId }, data: { compose: previousCompose } }).catch(() => undefined);
+        say("Put the app's compose back as it was.");
+      }
+      const n = await this.startProject(src.api, project, say);
+      say(`Started ${n} container(s) on ${src.name}.`);
+      const health = await this.waitHealthy(src.api, project, say);
+      say(health.ok ? 'It is running again under Portainer.' : `Started, but not healthy yet: ${health.detail}`);
+      return { ok: true, message: 'restarted' };
+    } catch (err) {
+      say(`Could not start the old stack again: ${msg(err)}`);
+      return { ok: false, message: msg(err) };
+    }
+  }
+
+  private async removeDeployment(id: string | null, say: Say, actor: Actor): Promise<void> {
+    if (!id || !(await this.prisma.replicatorDeployment.findUnique({ where: { id } }))) return;
+    say('Removing the new App Replicator deployment (volumes are kept)…');
+    // A deploy still in flight would race the teardown; give it a moment to settle.
+    await this.waitDeployment(id, 5 * 60_000);
+    const res = await this.deployments.remove(id, actor);
+    say(res.message);
+  }
+
+  /** Manual Put back, for a run that failed (or was interrupted). */
   async putBack(id: string, actor: Actor): Promise<PortainerAdoptRun> {
     const row = await this.prisma.replicatorAdoptRun.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('Adopt run not found.');
-    if (!canPutBack(row)) throw new BadRequestException('This run has nothing to put back: the stack was not deleted in Portainer, or it is already back.');
-    if (this.busy) throw new BadRequestException('Another adopt is running. Try again when it finishes.');
+    if (!canPutBack(row)) throw new BadRequestException('This run has nothing to put back: the stack was not handed over, or it is already back.');
+    if (this.busy) throw new BadRequestException('An adopt is running. Try again when it finishes.');
     this.busy = id;
     try {
       const log = (row.log ?? '').split('\n').filter(Boolean);
-      const say = (line: string) => {
+      const say: Say = (line) => {
         log.push(`${new Date().toISOString()}  ${line}`);
         void this.patch(id, { log: log.join('\n').slice(-MAX_LOG_CHARS) });
       };
-      say('Put back in Portainer, started by hand.');
+      say('Put back, started by hand.');
       await this.patch(id, { status: 'running', step: 'rolling-back' });
-      const back = await this.putBackInPortainer(id, row.project, row.deploymentId, say, actor);
+      const back = row.mode === 'move'
+        ? await this.restartSource(id, row.appId, row.previousCompose, row.deploymentId, await this.host(row.sourceInstanceId!), row.project, say, actor)
+        : await this.putBackInPortainer(id, row.project, row.deploymentId, say, actor);
       await this.prisma.replicatorAdoptRun.update({
         where: { id },
         data: {
           status: 'error', step: back.ok ? 'rolled-back' : 'failed', finishedAt: new Date(), log: log.join('\n').slice(-MAX_LOG_CHARS),
-          message: back.ok ? 'Put back: the stack runs in Portainer again.' : `Putting it back failed: ${back.message}`,
+          message: back.ok ? 'Put back: the stack runs under Portainer again.' : `Putting it back failed: ${back.message}`,
         },
       });
-      await this.audit.record({ ...actor, action: 'replicator.adopt_put_back', target: row.stackName, meta: { runId: id, ok: back.ok } }).catch(() => undefined);
+      await this.audit.record({ ...actor, action: 'replicator.adopt_put_back', target: row.stackName, meta: { runId: id, ok: back.ok, mode: row.mode } }).catch(() => undefined);
     } finally {
       this.busy = null;
     }
@@ -511,20 +828,23 @@ export class ReplicatorAdoptService implements OnModuleInit {
   // ── Steps ─────────────────────────────────────────────────────────
 
   /** The stack's own backup policy, or a one-off disabled one (deleted afterwards). */
-  private async ensurePolicy(p: Prepared, say: (l: string) => void): Promise<{ policyId: string; cleanup: () => Promise<void> }> {
-    const binds = (p.inspection?.binds ?? []).map((b) => b.path).filter((b) => p.plan.portainerFolder && (b === p.plan.portainerFolder || b.startsWith(`${p.plan.portainerFolder}/`)));
+  private async ensurePolicy(p: Prepared, move: boolean, say: Say): Promise<{ policyId: string; cleanup: () => Promise<void> }> {
+    const pf = p.plan.portainerFolder;
+    const binds = move
+      ? this.movedBinds(p)
+      : (p.inspection?.binds ?? []).map((b) => b.path).filter((b) => pf && (b === pf || b.startsWith(`${pf}/`)));
     if (p.policyId) {
-      say('Using the stack\'s existing backup policy.');
+      say("Using the stack's existing backup policy.");
       return { policyId: p.policyId, cleanup: async () => undefined };
     }
     const created = await this.prisma.stackBackupPolicy.create({
       data: {
-        connectorInstanceId: p.plan.target!.instanceId,
+        connectorInstanceId: p.src!.instanceId,
         stackName: p.plan.project,
         targetId: p.plan.repoTargetId!,
         enabled: false, // never scheduled; it exists for this one backup
         frequency: 'off',
-        quiesce: 'hot',
+        quiesce: 'hot', // a move stops the stack itself first
         transfer: 'direct',
         secretMode: 'raw', // the env is also kept on this run; restic encrypts the repo
         includeBinds: binds,
@@ -533,16 +853,17 @@ export class ReplicatorAdoptService implements OnModuleInit {
     return { policyId: created.id, cleanup: async () => { await this.prisma.stackBackupPolicy.delete({ where: { id: created.id } }).catch(() => undefined); } };
   }
 
-  private async backup(policyId: string, compose: string, say: (l: string) => void): Promise<string> {
+  private async backup(policyId: string, compose: string, say: Say): Promise<string> {
+    say('Backing up the stack…');
     const run = await this.backups.startBackup(policyId, undefined, 'manual', compose);
     const final = await this.poll(() => this.prisma.stackBackupRun.findUnique({ where: { id: run.id } }), BACKUP_TIMEOUT_MS);
     if (!final || (final.status !== 'success' && final.status !== 'partial') || !final.snapshotId) {
       tail(final?.log, say, 'backup');
-      throw new Error(`The safety backup failed: ${final?.message ?? 'no snapshot was made'}. Nothing was changed.`);
+      throw new Error(`The backup failed: ${final?.message ?? 'no snapshot was made'}.`);
     }
     if (final.status === 'partial') {
       tail(final.log, say, 'backup');
-      throw new Error('The safety backup is incomplete (some files could not be read). Nothing was changed; fix the backup (Stack Backup shows which files) and try again.');
+      throw new Error('The backup is incomplete (some files could not be read); fix the backup (Stack Backup shows which files) and try again.');
     }
     return final.snapshotId;
   }
@@ -551,7 +872,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
    * Copy Portainer's stack folder to `to` on the host with a throwaway container
    * (the host's own Docker, so no sudo is needed), then compare file counts.
    */
-  private async copyFolder(ssh: SshConfig, image: string, from: string, to: string, say: (l: string) => void): Promise<void> {
+  private async copyFolder(ssh: SshConfig, image: string, from: string, to: string, say: Say): Promise<void> {
     say(`Copying ${from} → ${to}…`);
     const res = await runHelper({
       ssh, image, entrypoint: 'sh', env: {},
@@ -565,23 +886,29 @@ export class ReplicatorAdoptService implements OnModuleInit {
     say(`Copied ${m[1]} file(s) and folder(s).`);
   }
 
-  private async restoreVolumes(p: Prepared, snapshotId: string, volumes: string[], say: (l: string) => void): Promise<void> {
+  /** Data-only restore of the snapshot (volumes by name, binds as mapped) onto a host. */
+  private async restoreData(
+    p: Prepared, snapshotId: string,
+    o: { volumes?: string[]; binds?: string[]; bindMap?: Record<string, string>; destInstanceId?: string }, say: Say,
+  ): Promise<void> {
     const run = await this.restores.start({
       targetId: p.plan.repoTargetId!,
       snapshotId,
-      destInstanceId: p.plan.target!.instanceId,
+      destInstanceId: o.destInstanceId ?? p.dest!.instanceId,
       destStackName: p.plan.project,
       mode: 'data',
       deploy: false,
       force: true,
-      volumes,
+      ...(o.volumes ? { volumes: o.volumes } : {}),
+      ...(o.binds?.length ? { binds: o.binds } : {}),
+      ...(o.bindMap && Object.keys(o.bindMap).length ? { bindMap: o.bindMap } : {}),
     });
     const final = await this.poll(() => this.prisma.stackRestoreRun.findUnique({ where: { id: run.id } }), RESTORE_TIMEOUT_MS);
     if (!final || final.status !== 'success') {
       tail(final?.log, say, 'restore');
-      throw new Error(`Restoring the volumes failed: ${final?.message ?? 'unknown error'}`);
+      throw new Error(`Restoring the data failed: ${final?.message ?? 'unknown error'}`);
     }
-    say(`Restored ${final.volumes} volume(s) from the safety backup.`);
+    say(`Restored ${final.volumes} volume(s)${final.binds ? ` and ${final.binds} bind folder(s)` : ''} from the backup.`);
   }
 
   private async waitDeployment(id: string, timeoutMs = DEPLOY_TIMEOUT_MS) {
@@ -595,7 +922,7 @@ export class ReplicatorAdoptService implements OnModuleInit {
   }
 
   /** Every container running (and healthy, where it has a check), twice in a row. */
-  private async waitHealthy(api: DockerApi, project: string, say: (l: string) => void): Promise<{ ok: boolean; degraded: boolean; detail: string }> {
+  private async waitHealthy(api: DockerApi, project: string, say: Say): Promise<{ ok: boolean; degraded: boolean; detail: string }> {
     const deadline = Date.now() + HEALTH_TIMEOUT_MS;
     let streak = 0;
     let last = 'no containers yet';
@@ -629,7 +956,20 @@ export class ReplicatorAdoptService implements OnModuleInit {
     return api.listContainers(true).then((cs) => cs.filter((c) => (c.Labels ?? {})['com.docker.compose.project'] === project));
   }
 
-  private async startProject(api: DockerApi, project: string, say: (l: string) => void): Promise<number> {
+  private async stopProject(api: DockerApi, project: string, say: Say): Promise<number> {
+    const cs = (await this.projectContainers(api, project))
+      .filter((c) => RUNNING.has(c.State ?? ''))
+      .sort((a, b) => (b.Created ?? 0) - (a.Created ?? 0)); // dependents first
+    let n = 0;
+    for (const c of cs) {
+      const name = (c.Names ?? [])[0]?.replace(/^\//, '') ?? c.Id.slice(0, 12);
+      try { await api.stopContainer(c.Id); n++; } catch (e) { throw new Error(`Could not stop ${name}: ${msg(e)}`); }
+      say(`Stopped ${name}.`);
+    }
+    return n;
+  }
+
+  private async startProject(api: DockerApi, project: string, say: Say): Promise<number> {
     const cs = (await this.projectContainers(api, project).catch(() => []))
       .filter((c) => !RUNNING.has(c.State ?? ''))
       .sort((a, b) => (a.Created ?? 0) - (b.Created ?? 0));
@@ -656,8 +996,9 @@ export class ReplicatorAdoptService implements OnModuleInit {
   }
 
   private async names(rows: ReplicatorAdoptRun[]): Promise<{ hosts: Map<string, string>; apps: Map<string, string> }> {
+    const hostIds = [...new Set(rows.flatMap((r) => [r.targetInstanceId, r.sourceInstanceId].filter((x): x is string => !!x)))];
     const [hosts, apps] = await Promise.all([
-      this.prisma.connectorInstance.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.targetInstanceId))] } }, select: { id: true, name: true } }),
+      this.prisma.connectorInstance.findMany({ where: { id: { in: hostIds } }, select: { id: true, name: true } }),
       this.prisma.replicatorApp.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.appId))] } }, select: { id: true, name: true } }),
     ]);
     return { hosts: new Map(hosts.map((h) => [h.id, h.name])), apps: new Map(apps.map((a) => [a.id, a.name])) };
@@ -674,6 +1015,10 @@ export class ReplicatorAdoptService implements OnModuleInit {
       stackName: r.stackName,
       targetInstanceId: r.targetInstanceId,
       targetName: names.hosts.get(r.targetInstanceId),
+      sourceInstanceId: r.sourceInstanceId,
+      sourceName: r.sourceInstanceId ? names.hosts.get(r.sourceInstanceId) : undefined,
+      mode: (r.mode as PortainerAdoptMode) ?? 'in-place',
+      batchId: r.batchId,
       project: r.project,
       step: r.step as PortainerAdoptStep,
       status: r.status as PortainerAdoptRun['status'],
@@ -691,9 +1036,35 @@ export class ReplicatorAdoptService implements OnModuleInit {
 
   // ── Helpers ───────────────────────────────────────────────────────
 
+  private async host(instanceId: string): Promise<Host> {
+    const inst = await this.instances.get(instanceId);
+    if (!inst || inst.connectorId !== 'docker') throw new BadRequestException('Choose a Docker host.');
+    const ctx = await this.instances.contextFor(inst);
+    const access = hostAccess(ctx, this.dockerStacks);
+    return { instanceId: inst.id, name: inst.name, api: access.api, ssh: access.ssh, stacksDir: dockerTargetFrom(ctx).stacksDir };
+  }
+
+  /** Docker connectors App Replicator can deploy to (SSH set). */
+  private async deployableHosts(): Promise<{ instanceId: string; name: string }[]> {
+    const insts = (await this.instances.list().catch(() => [])).filter((i) => i.enabled && i.connectorId === 'docker');
+    const out: { instanceId: string; name: string }[] = [];
+    for (const i of insts) {
+      const ctx = await this.instances.contextFor(i).catch(() => null);
+      if (ctx && dockerTargetFrom(ctx).deployable) out.push({ instanceId: i.id, name: i.name });
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  }
+
   private async access(instanceId: string) {
     const ctx = await this.instances.contextFor(await this.instances.get(instanceId));
     return hostAccess(ctx, this.dockerStacks);
+  }
+
+  private async audited(actor: Actor, action: string, p: Prepared, runId: string): Promise<void> {
+    await this.audit.record({
+      ...actor, action, target: p.stack.Name,
+      meta: { runId, portainer: p.plan.instanceId, stackId: p.stack.Id, mode: p.plan.mode, from: p.plan.source?.name, to: p.plan.target?.name, appId: p.app.id },
+    }).catch(() => undefined);
   }
 
   private async poll<T extends { status: string }>(get: () => Promise<T | null>, timeoutMs: number): Promise<T | null> {
@@ -718,12 +1089,22 @@ export class ReplicatorAdoptService implements OnModuleInit {
   }
 }
 
-/** A run whose stack was deleted in Portainer, isn't back, and didn't succeed. */
-function canPutBack(r: { status: string; portainerRemoved: boolean; newStackId: number | null; savedCompose: string | null }): boolean {
-  return r.status === 'error' && r.portainerRemoved && r.newStackId == null && !!r.savedCompose;
+/**
+ * Something is left to undo by hand:
+ * - in place: the stack was deleted in Portainer and isn't back;
+ * - move: the run failed without a clean rollback (the source may still be stopped).
+ */
+function canPutBack(r: { status: string; step: string; mode?: string | null; portainerRemoved: boolean; newStackId: number | null; savedCompose: string | null; sourceInstanceId?: string | null }): boolean {
+  if (r.status !== 'error') return false;
+  if (r.mode === 'move') return r.step === 'failed' && !r.portainerRemoved && !!r.sourceInstanceId;
+  return r.portainerRemoved && r.newStackId == null && !!r.savedCompose;
 }
 
-function tail(text: string | null | undefined, say: (l: string) => void, label: string): void {
+function blockers(plan: PortainerAdoptPlan): string {
+  return plan.checks.filter((c) => c.status === 'fail').map((c) => `${c.label}: ${c.detail ?? 'failed'}`).join(' · ');
+}
+
+function tail(text: string | null | undefined, say: Say, label: string): void {
   const lines = (text ?? '').trim().split('\n').filter(Boolean).slice(-12);
   if (!lines.length) return;
   say(`— ${label} log (last ${lines.length} lines) —`);

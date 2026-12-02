@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Move Portainer stacks to another host, adopt several at once** (App Replicator, step 3 of 3,
+  docs/portainer-import.md). The Adopt dialog can now run the stack on another Docker host: it
+  stops it on the old host, backs it up, restores the data on the new one, deploys and checks it
+  there, and only then deletes it in Portainer; a failure starts the old stack again. Tick several
+  imported stacks and **Adopt selected…** to run them in a queue that stops at the first failure.
+  The Import list now says when a stack changed in Portainer since you imported it, and **Update
+  app** re-imports into the same app; an adopt is blocked while the compose is out of date.
+  Migration `0067_replicator_adopt_move_queue`.
 - **Adopt a Portainer stack in place** (App Replicator, step 2 of 3, docs/portainer-import.md).
   **Adopt…** on an imported stack hands it from Portainer to App Replicator on the same host,
   keeping its project name (so its volumes) and its ports. Checks run first; then, after you type
