@@ -48,6 +48,9 @@ export interface BuildInput {
    *  updateAvailable) and their security & setup warnings (empty without SSH). Optional so
    *  older callers keep compiling. */
   nextcloud?: { inst: InstRef; baseHost: string | null; details: Record<string, unknown> | null; checks: ConnectorResource[] }[];
+  /** Self-hosted apps that aren't drawn on the map but report a version (Home Assistant,
+   *  Jellyfin); only used for the version CVE check. Optional so older callers keep compiling. */
+  apps?: { inst: InstRef; connectorId: 'home-assistant' | 'jellyfin'; baseHost: string | null }[];
   replicator: { name: string; appName: string; project: string; dockerInstanceId: string; status: string }[];
   fabric: { id: string; name: string; hostname: string | null; localIp: string | null; online: boolean; mode: string }[];
   /** Public DNS (Cloudflare zones and record names); only used for posture findings and exposure paths. */
