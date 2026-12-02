@@ -9,6 +9,7 @@ import { runResticLocal, ResticError, listSnapshots, clearStaleLocks, withStaleL
 import { orphanRetentionGroups } from './orphan-retention';
 import { describeSchedule, intervalMs } from '../common/backup-schedule';
 import { SNAPSHOT_STATUSES } from './run-status';
+import { minuteSlot } from '../common/timezone';
 
 /** How long after a schedule's own interval a missing backup becomes an alert. */
 const STALE_FACTOR = 2.5;
@@ -50,7 +51,7 @@ export class StackBackupScheduler {
   @Cron(CronExpression.EVERY_MINUTE)
   async tick(): Promise<void> {
     const now = new Date();
-    const slot = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    const slot = String(minuteSlot(now)); // epoch minute: a fall-back hour can't repeat it
 
     let due: Awaited<ReturnType<StackBackupService['duePolicies']>>;
     try {
@@ -387,8 +388,8 @@ export class StackBackupScheduler {
       await this.notifications.dispatchAlert('backup.stale', {
         title: `No recent backup: ${policy.stackName}`,
         body: lastGood
-          ? `The last successful backup of "${policy.stackName}" was ${days} day(s) ago, but it is scheduled ${describeSchedule(this.backups.scheduleOf(policy)).toLowerCase()}.`
-          : `"${policy.stackName}" is scheduled ${describeSchedule(this.backups.scheduleOf(policy)).toLowerCase()} but has never completed a successful backup.`,
+          ? `The last successful backup of "${policy.stackName}" was ${days} day(s) ago, but it is scheduled ${lowerFirst(describeSchedule(this.backups.scheduleOf(policy)))}.`
+          : `"${policy.stackName}" is scheduled ${lowerFirst(describeSchedule(this.backups.scheduleOf(policy)))} but has never completed a successful backup.`,
         // One alert per policy per day, not one per hourly sweep.
         dedupeKey: `stack-backup:stale:${policy.id}:${new Date().toISOString().slice(0, 10)}`,
         connectorId: policy.connectorInstanceId,
@@ -425,3 +426,6 @@ function sleep(ms: number): Promise<void> {
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
+
+/** "Daily at 03:00 CST" → "daily at 03:00 CST" (keeps the zone's capitals). */
+const lowerFirst = (t: string) => t.charAt(0).toLowerCase() + t.slice(1);

@@ -5,6 +5,7 @@ import { LoggingService } from '../../logging/logging.service';
 import { ConnectorInstanceService } from '../connector-instance.service';
 import { BackupRunService } from './backup-run.service';
 import { parseSchedule, isDue, describeSchedule } from './schedule-util';
+import { minuteSlot } from '../../common/timezone';
 
 const BACKBLAZE_ID = 'backblaze';
 const BACKUP_OP = 'backup-now';
@@ -32,7 +33,7 @@ export class BackupSchedulerService {
   @Cron(CronExpression.EVERY_MINUTE)
   async tick(): Promise<void> {
     const now = new Date();
-    const slot = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    const slot = String(minuteSlot(now)); // epoch minute: a fall-back hour can't repeat it
 
     let rows: { id: string; name: string; config: unknown }[];
     try {

@@ -122,13 +122,13 @@ set the connector's **Local dump path** to `/mnt/dump/dump`.
 | Local dump path | `/mnt/dump` |
 | Automatic backup | Off / Daily / Weekly / Monthly |
 | Day of week / Day of month | used for Weekly / Monthly |
-| Time — hour / minute | when the backup runs (server time) |
+| Time — hour / minute | when the backup runs, in Cerebro's [time zone](../time-zone.md) |
 | Delete backups older than (days) | retention; blank/0 = keep everything |
 | B2 storage price (per TB / month) | for the cost estimate; default 6 (B2 list price ~$6/TB/mo) |
 | Currency | ISO code for the estimate, e.g. USD |
 
 Click **Test**. A healthy result looks like:
-`Repo: OK — 14 snapshots, latest yesterday. Mount: OK — read/write. Backup: Weekly on Sunday at 04:00 (server time).`
+`Repo: OK — 14 snapshots, latest yesterday. Mount: OK — read/write. Backup: Weekly on Sunday at 04:00 CST.`
 
 - **Repo FAILED** → check the B2 key, repository string, and restic password.
 - **Mount FAILED / READ-ONLY** → the share isn't mounted or the user lacks write

@@ -155,7 +155,7 @@ the machine's name (or "restart") to confirm. Restarts can also be scheduled for
 
 ## Schedules
 
-A schedule is a maintenance window. It has days of the week, a start time (server time), how long
+A schedule is a maintenance window. It has days of the week, a start time (in Cerebro's [time zone](time-zone.md)), how long
 the window stays open, what to install, and whether to restart and snapshot.
 
 - **Rings:** ring 1 starts when the window opens. Each later ring starts a set number of hours after

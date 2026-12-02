@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Schedules run in your time zone, not UTC.** Every schedule (stack backups, retention at 02:30,
+  test restores, integrity checks, Backblaze backups, OS update windows and one-off installs,
+  automations, quiet hours, the nightly image scan) now runs at its clock time in Cerebro's time zone,
+  default America/Chicago, set in **Settings → Time zone**. Daylight saving is handled: a skipped time
+  runs an hour later, a repeated one runs once. Times in the web app and in alerts and run logs follow
+  the same zone. Existing schedules keep the clock times you picked. See docs/time-zone.md.
 ### Fixed
 - **Cerebro plumbing: rescue-agent picker says what each agent is.** The list is grouped into
   *Health agents* and *Fabric Waypoints* (with version and offline state), the matched one says which

@@ -7,6 +7,7 @@ import { LoggingService } from '../logging/logging.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ProbeRegistry } from './probe-registry.service';
 import { withDeadline, type ProbeResult } from './probes/probe';
+import { localDateTime } from '../common/timezone';
 
 const TICK_MS = 5000;
 const CACHE_TTL_MS = 60_000;
@@ -214,7 +215,7 @@ export class MonitorSchedulerService {
         const when = result.cert.daysLeft < 0 ? `expired ${-result.cert.daysLeft} day(s) ago` : `expires in ${result.cert.daysLeft} day(s)`;
         void this.notifications.dispatchAlert('monitor.cert_expiring', {
           title: `Certificate ${result.cert.daysLeft < 0 ? 'expired' : 'expiring'}: ${m.name}`,
-          body: `${target}\nCertificate for ${result.cert.subject ?? target} ${when} (${new Date(result.cert.validTo).toUTCString()}).`,
+          body: `${target}\nCertificate for ${result.cert.subject ?? target} ${when} (${localDateTime(new Date(result.cert.validTo))}).`,
           dedupeKey: `monitor:${m.id}:cert:${result.cert.validTo}`,
           monitorId: m.id,
         });

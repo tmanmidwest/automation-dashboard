@@ -1,3 +1,4 @@
+import { zoneAbbrev } from '../common/timezone';
 import type {
   OsUpdateAgentRun,
   OsUpdateDistro,
@@ -317,17 +318,26 @@ export interface ScheduleTiming {
   minute: number;
 }
 
-/** True when `now` is the minute a window opens (server local time). */
+/**
+ * True when a window opens inside the minute `now` falls in (Cerebro's time zone).
+ * Goes through nextWindowStart so DST is handled in one place: a start time the
+ * spring-forward night skips opens an hour later, and one the fall-back night
+ * repeats opens only once.
+ */
 export function isWindowStart(s: ScheduleTiming, now: Date): boolean {
-  return s.enabled && s.days.includes(now.getDay()) && now.getHours() === s.hour && now.getMinutes() === s.minute;
+  if (!s.enabled || !s.days.length) return false;
+  const minuteStart = Math.floor(now.getTime() / 60_000) * 60_000;
+  const next = nextWindowStart(s, new Date(minuteStart - 1));
+  return !!next && next.getTime() >= minuteStart && next.getTime() < minuteStart + 60_000;
 }
 
-/** The next window start after `from`, or null when disabled / no days. */
+/** The next window start after `from`, or null when disabled / no days. Calendar-day arithmetic, so DST-safe. */
 export function nextWindowStart(s: ScheduleTiming, from: Date = new Date()): Date | null {
   if (!s.enabled || !s.days.length) return null;
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 9; i += 1) {
     const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + i, s.hour, s.minute, 0, 0);
-    if (d > from && s.days.includes(d.getDay())) return d;
+    const dow = new Date(from.getFullYear(), from.getMonth(), from.getDate() + i).getDay();
+    if (d > from && s.days.includes(dow)) return d;
   }
   return null;
 }
@@ -337,7 +347,7 @@ export function describeTiming(s: ScheduleTiming): string {
   const time = `${String(s.hour).padStart(2, '0')}:${String(s.minute).padStart(2, '0')}`;
   const days = [...s.days].sort((a, b) => a - b);
   const dayText = days.length === 7 ? 'Every day' : days.join(',') === '1,2,3,4,5' ? 'Weekdays' : days.join(',') === '0,6' ? 'Weekends' : days.map((d) => DAY_NAMES_SHORT[d]).join(', ');
-  return `${dayText} at ${time} (server time)`;
+  return `${dayText} at ${time} ${zoneAbbrev(nextWindowStart({ ...s, enabled: true }) ?? new Date())}`;
 }
 
 export function sanitizeRings(raw: unknown): OsUpdateRing[] {

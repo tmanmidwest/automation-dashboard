@@ -24,6 +24,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { TimeZoneNote } from '@/components/TimeZoneNote';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -1531,7 +1532,7 @@ function PolicyDialog({ targets, policy, preselect, onClose, onSaved }: {
             )}
           </div>
           {frequency !== 'off' && (
-            <p className="text-xs text-muted-foreground mt-2">Server local time. A scheduled run captures exactly what “Back up now” does.</p>
+            <TimeZoneNote className="text-xs text-muted-foreground mt-2">A scheduled run captures exactly what “Back up now” does.</TimeZoneNote>
           )}
         </fieldset>
         </div>

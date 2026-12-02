@@ -115,7 +115,7 @@ export interface StackBackupPolicy {
   hasSealPassphrase: boolean;
   /** ISO8601 of the next scheduled fire, or null when the schedule is off. */
   nextRunAt?: string | null;
-  /** Human rendering of the schedule, e.g. "Weekly on Sunday at 04:00 (server time)". */
+  /** Human rendering of the schedule, e.g. "Weekly on Sunday at 04:00 CST" (Cerebro's time zone). */
   scheduleText: string;
   /** The backup set this stack belongs to, if any. */
   setId?: string | null;

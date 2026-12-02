@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { TimeZoneNote } from '@/components/TimeZoneNote';
 
 // Local mirrors (web imports types only from shared).
 const EVENT_KINDS: { id: string; label: string }[] = [
@@ -332,7 +333,8 @@ function RuleEditor({ form, setForm, connectors, monitors, manifests, loadManife
           <div><Label>Cron (min hour day month weekday)</Label>
             <Input className="font-mono" placeholder="0 2 * * *" value={(form.trigger as Extract<RuleTrigger, { type: 'schedule' }>).cron}
               onChange={(e) => set({ trigger: { type: 'schedule', cron: e.target.value } })} />
-            <p className="text-xs text-muted-foreground mt-1">e.g. <code>0 2 * * *</code> = 02:00 daily · <code>*/15 * * * *</code> = every 15 min</p></div>
+            <p className="text-xs text-muted-foreground mt-1">e.g. <code>0 2 * * *</code> = 02:00 daily · <code>*/15 * * * *</code> = every 15 min</p>
+            <TimeZoneNote className="text-xs text-muted-foreground mt-1" /></div>
         )}
       </section>
 

@@ -31,6 +31,8 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env}
       DATABASE_URL: ${DATABASE_URL:-postgresql://cerebro:cerebro_change_me@db:5432/cerebro?schema=public}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      # Time zone schedules run in until one is saved in Settings → Time zone (docs/time-zone.md).
+      CEREBRO_TIMEZONE: ${CEREBRO_TIMEZONE:-America/Chicago}
       # Persistent home for signal-cli account state (--data-dir; see volume below).
       SIGNAL_CLI_DATA_DIR: /data/signal
       # Fabric RDP: where the app reaches the guacd sidecar. FABRIC_GUACD_CALLBACK_HOST

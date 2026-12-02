@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
+import { TimeZoneNote } from '@/components/TimeZoneNote';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -250,6 +251,7 @@ function VerifyScheduleDialog({ status, hosts, onClose, onSaved }: {
               />
             </div>
           </div>
+          <TimeZoneNote className="text-xs text-muted-foreground" />
           <div>
             <Label>Stacks per run</Label>
             <Input type="number" min={1} max={10} value={form.stacksPerRun} onChange={(e) => set('stacksPerRun', Number(e.target.value) || 1)} />

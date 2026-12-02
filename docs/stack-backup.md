@@ -538,7 +538,7 @@ Sunday at 04:00" means the same thing in both places.
 | Cadence | Job |
 |---|---|
 | every minute | fire due policies |
-| 02:30 nightly | apply retention, then prune |
+| 02:30 nightly ([Cerebro's time zone](time-zone.md)) | apply retention, then prune |
 | hourly | notice backups that have silently stopped |
 
 **The minute tick** is guarded three ways: an in-memory minute slot (one tick cannot double-fire), a

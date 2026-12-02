@@ -1070,7 +1070,7 @@ model UpdateSchedule {
   id            String    @id @default(cuid())
   name          String
   enabled       Boolean   @default(true)
-  /// Days of the week it runs (0 = Sunday … 6 = Saturday), server local time.
+  /// Days of the week it runs (0 = Sunday … 6 = Saturday); hour/minute are wall-clock in Cerebro's time zone.
   days          Int[]
   hour          Int
   minute        Int

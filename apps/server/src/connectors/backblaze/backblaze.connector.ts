@@ -18,6 +18,7 @@ import type { BackupRunService, BackupRunView } from './backup-run.service';
 import type { BackupStateService } from './backup-state.service';
 import type { VmNameService } from './vm-name.service';
 import { parseSchedule, describeSchedule } from './schedule-util';
+import { localDateTime } from '../../common/timezone';
 
 /** Hidden file written into the dump folder at backup time so VMID→name travels into every snapshot (DR-safe). */
 const VM_NAMES_FILE = '.cerebro-vm-names.json';
@@ -60,7 +61,7 @@ function fmtBytes(n?: number): string {
 }
 
 function fmtDate(d?: Date): string {
-  return d ? d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, '') : '—';
+  return d ? localDateTime(d) : '—';
 }
 
 function ageStr(d?: Date): string {
@@ -208,7 +209,7 @@ export class BackblazeConnector implements Connector {
         type: 'select',
         default: '4',
         options: Array.from({ length: 24 }, (_, i) => ({ label: String(i).padStart(2, '0'), value: String(i) })),
-        help: 'Hour of day (server time) for automatic backups.',
+        help: 'Hour of day for automatic backups, in Cerebro\'s time zone (Settings → Time zone).',
       },
       {
         key: 'backupMinute',

@@ -47,7 +47,7 @@ interface ChannelView {
   recipients: string;
 }
 
-/** Quiet-hours window (server time): during it, only alerts >= floor go to the listed channels. */
+/** Quiet-hours window (Cerebro's time zone): during it, only alerts >= floor go to the listed channels. */
 interface QuietConfig {
   enabled: boolean;
   start: string; // 'HH:MM'
@@ -80,7 +80,7 @@ function hmToMinutes(s: string): number {
   return (h || 0) * 60 + (m || 0);
 }
 
-/** Is `now` (server-local) inside the [start,end) window, handling midnight wrap? */
+/** Is `now` (Cerebro's time zone) inside the [start,end) window, handling midnight wrap? */
 function inQuietWindow(now: Date, start: string, end: string): boolean {
   const cur = now.getHours() * 60 + now.getMinutes();
   const s = hmToMinutes(start);

@@ -1,3 +1,4 @@
+import './common/boot-timezone';
 import 'reflect-metadata';
 import './auth/session.types';
 import { NestFactory } from '@nestjs/core';
