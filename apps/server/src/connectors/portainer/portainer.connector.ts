@@ -2,7 +2,10 @@ import type {
   Connector,
   ConnectorContext,
   ConnectorManifest,
+  ConnectorDetailGroup,
+  ConnectorDetailItem,
   ConnectorResource,
+  ConnectorResourceDetail,
   ConnectorResourceKind,
   TestConnectionResult,
 } from '@cerebro/shared';
@@ -37,7 +40,7 @@ export class PortainerConnector implements Connector {
     name: 'Portainer',
     description:
       'Read the stacks and environments of a Portainer instance, so App Replicator can import them (compose from the web editor, env values and Git settings). Cerebro changes nothing in Portainer, except when you adopt a stack in place: then it deletes that one stack there (and puts it back if the adopt fails).',
-    version: '0.2.0',
+    version: '0.2.1',
     icon: 'portainer',
     configFields: [
       {
@@ -148,6 +151,88 @@ export class PortainerConnector implements Connector {
       })).sort((a, b) => a.name.localeCompare(b.name));
     }
     return [];
+  }
+
+  /** The side panel for one stack or environment. Reads only; env values stay hidden. */
+  async describeResource(ctx: ConnectorContext, kind: string, resourceId: string): Promise<ConnectorResourceDetail> {
+    const api = this.api(ctx);
+    const id = Number(resourceId);
+    if (!Number.isInteger(id)) throw new Error(`Not a Portainer id: ${resourceId}`);
+    const when = (t?: number) => (t ? new Date(t * 1000).toLocaleString('en-US', { timeZone: process.env.TZ || 'America/Chicago' }) : '—');
+
+    if (kind === STACK_KIND) {
+      const [s, eps, compose] = await Promise.all([api.stack(id), api.endpoints().catch(() => []), api.stackFile(id).catch(() => '')]);
+      const ep = eps.find((e) => e.Id === s.EndpointId);
+      const status = stackStatusName(s.Status) === 'active' ? 'running' : stackStatusName(s.Status) === 'inactive' ? 'stopped' : 'unknown';
+      const overview: ConnectorDetailItem[] = [
+        { label: 'Status', value: status, variant: 'status' },
+        { label: 'Type', value: stackTypeName(s.Type) },
+        ep
+          ? { label: 'Environment', value: ep.Name, to: { kind: ENDPOINT_KIND, id: String(ep.Id) } }
+          : { label: 'Environment', value: `#${s.EndpointId} (not visible to this token)`, variant: 'warn' },
+        { label: 'Stack id', value: String(s.Id), variant: 'mono' },
+        { label: 'Created', value: when(s.CreationDate) },
+        { label: 'Updated', value: when(s.UpdateDate) },
+      ];
+      if (s.ProjectPath) overview.push({ label: "Portainer's folder", value: s.ProjectPath, variant: 'mono' });
+      const groups: ConnectorDetailGroup[] = [{ title: 'Overview', items: overview }];
+      groups.push({
+        title: 'Source',
+        items: s.GitConfig?.URL
+          ? [
+              { label: 'Git repo', value: s.GitConfig.URL, variant: 'link' },
+              { label: 'Ref', value: shortGitRef(s.GitConfig.ReferenceName), variant: 'mono' },
+              { label: 'Compose file', value: s.GitConfig.ConfigFilePath || s.EntryPoint || 'docker-compose.yml', variant: 'mono' },
+              { label: 'Private repo', value: s.GitConfig.Authentication ? 'yes' : 'no' },
+            ]
+          : [{ label: 'Compose', value: 'Web editor / upload' }],
+      });
+      const env = (s.Env ?? []).map((e) => String(e?.name ?? '')).filter(Boolean);
+      groups.push({
+        title: `Environment variables (${env.length})`,
+        items: env.length ? env.map((name) => ({ label: name, value: '••••••', variant: 'mono' as const })) : [{ label: 'None', value: '' }],
+      });
+      return {
+        id: String(s.Id), kind, name: s.Name, status, groups,
+        code: compose.trim() ? [{ title: 'Compose', language: 'yaml', content: compose }] : undefined,
+      };
+    }
+
+    if (kind === ENDPOINT_KIND) {
+      const [eps, stacks] = await Promise.all([api.endpoints(), api.stacks().catch(() => [])]);
+      const ep = eps.find((e) => e.Id === id);
+      if (!ep) throw new Error(`Portainer has no environment ${id} visible to this token.`);
+      const status = ep.Status === 1 ? 'up' : ep.Status === 2 ? 'down' : 'unknown';
+      const url = String(ep.URL ?? '');
+      const local = !url || url.startsWith('unix:') || url.startsWith('npipe:');
+      const mine = stacks.filter((s) => s.EndpointId === id).sort((a, b) => a.Name.localeCompare(b.Name));
+      const groups: ConnectorDetailGroup[] = [
+        {
+          title: 'Overview',
+          items: [
+            { label: 'Status', value: status, variant: 'status' },
+            { label: 'Type', value: ENDPOINT_TYPES[ep.Type ?? 0] ?? 'Unknown' },
+            { label: 'Where', value: local ? "Portainer's own host" : 'Remote host' },
+            ...(url ? [{ label: 'URL', value: url, variant: 'mono' as const }] : []),
+            ...(ep.PublicURL ? [{ label: 'Public URL', value: ep.PublicURL, variant: 'mono' as const }] : []),
+            { label: 'Environment id', value: String(ep.Id), variant: 'mono' },
+          ],
+        },
+        {
+          title: `Stacks (${mine.length})`,
+          items: mine.length
+            ? mine.map((s) => ({
+                label: s.Name,
+                value: stackStatusName(s.Status) === 'active' ? 'running' : stackStatusName(s.Status) === 'inactive' ? 'stopped' : 'unknown',
+                to: { kind: STACK_KIND, id: String(s.Id) },
+              }))
+            : [{ label: 'None', value: '' }],
+        },
+      ];
+      return { id: String(ep.Id), kind, name: ep.Name, status, groups };
+    }
+
+    throw new Error(`Unknown Portainer resource kind: ${kind}`);
   }
 
   async performAction(): Promise<{ ok: boolean; message: string }> {
