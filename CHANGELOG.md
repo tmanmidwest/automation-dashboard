@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Put back in Portainer** for an interrupted run. The Portainer connector now writes only for
   this. Migration `0066_replicator_adopt_run`.
 
+- **Known-CVE checks for PHP, Home Assistant, Jellyfin, Technitium and cloudflared.** Posture now
+  looks up the versions these report in NVD, like it already did for Proxmox, NPM, Nextcloud and
+  UniFi. PHP is the version Nextcloud runs on, which closes a gap: PHP from a PPA (such as
+  ondrej/php) shows on the health agent as a regular update with no CVEs, because only the distro's
+  `-security` pocket counts as security. cloudflared is the release each Cloudflare tunnel reports.
+  See docs/architecture-map.md.
 ### Changed
 - **Schedules run in your time zone, not UTC.** Every schedule (stack backups, retention at 02:30,
   test restores, integrity checks, Backblaze backups, OS update windows and one-off installs,

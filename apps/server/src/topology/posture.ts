@@ -721,6 +721,8 @@ export interface ProductVersion {
   version: string;
   where: string;
   nodeId?: string;
+  /** A caveat added to the finding's explanation (e.g. distro builds that backport fixes). */
+  caveat?: string;
 }
 export interface VersionCveInput {
   products: ProductVersion[];
@@ -728,7 +730,11 @@ export interface VersionCveInput {
   cves: Record<string, { cves: NvdCve[] } | undefined>;
 }
 
-/** Product versions Cerebro knows, from connection tests (`tested[instanceId].version`) and UniFi device firmware. */
+/** PHP from a distro's own packages keeps its version number while fixes are backported into it. */
+const PHP_BACKPORT_CAVEAT =
+  "If PHP comes from your distro's own packages (Ubuntu's or Debian's), fixes are backported without changing the version number, so some of these may already be patched; check the package changelog. PHP from a PPA (such as ondrej/php) or php.net carries the upstream version and these apply as listed.";
+
+/** Product versions Cerebro knows, from connection tests (`tested[instanceId].version`), UniFi device firmware and Cloudflare tunnel clients. */
 export function productVersions(input: BuildInput, graph: TopologyGraph, tested: Record<string, Record<string, unknown> | null>): ProductVersion[] {
   const out: ProductVersion[] = [];
   const ver = (v: unknown) => {
@@ -749,6 +755,29 @@ export function productVersions(input: BuildInput, graph: TopologyGraph, tested:
     // "31.0.4.1": the 4th part is a build number; NVD ranges use the release (31.0.4).
     const v = ver(tested[c.inst.id]?.version ?? c.details?.version)?.split('.').slice(0, 3).join('.');
     if (v) out.push({ cpe: 'nextcloud:nextcloud_server', product: 'Nextcloud Server', version: v, where: c.inst.name, nodeId: nextcloudNode(graph, c)?.id });
+    // The PHP the server runs on, as Nextcloud reports it ("8.4.28").
+    const php = ver(tested[c.inst.id]?.php ?? c.details?.php);
+    if (php) out.push({ cpe: 'php:php', product: 'PHP', version: php, where: c.inst.name, nodeId: nextcloudNode(graph, c)?.id, caveat: PHP_BACKPORT_CAVEAT });
+  }
+  for (const t of input.technitium) {
+    const v = ver(tested[t.inst.id]?.version);
+    const node = t.baseHost ? graph.nodes.find((x) => x.ips.includes(t.baseHost!)) : undefined;
+    if (v) out.push({ cpe: 'technitium:dns_server', product: 'Technitium DNS Server', version: v, where: t.inst.name, nodeId: node?.id });
+  }
+  for (const a of input.apps ?? []) {
+    const v = ver(tested[a.inst.id]?.version);
+    const node = a.baseHost ? graph.nodes.find((x) => x.ips.includes(a.baseHost!)) : undefined;
+    if (!v) continue;
+    if (a.connectorId === 'home-assistant') out.push({ cpe: 'home-assistant:home-assistant', product: 'Home Assistant', version: v, where: a.inst.name, nodeId: node?.id });
+    else out.push({ cpe: 'jellyfin:jellyfin', product: 'Jellyfin', version: v, where: a.inst.name, nodeId: node?.id });
+  }
+  for (const cf of input.cloudflare) {
+    for (const { tunnel } of cf.tunnels) {
+      // The cloudflared release the tunnel's connectors run ("2026.10.4").
+      const v = ver(tunnel.details?.client);
+      const node = graph.nodes.find((x) => x.label.toLowerCase() === tunnel.name.toLowerCase());
+      if (v) out.push({ cpe: 'cloudflare:cloudflared', product: 'cloudflared', version: v, where: `tunnel ${tunnel.name}`, nodeId: node?.id });
+    }
   }
   for (const u of input.unifi) {
     const v = ver(tested[u.inst.id]?.version);
@@ -799,7 +828,8 @@ function versionCveFindings(vc: VersionCveInput, intel: OutsideInData | null): P
       why:
         `NVD lists ${hits.length === 1 ? 'this CVE' : 'these CVEs'} for ${product} ${version}` +
         (critN || highN ? ` (${[critN && `${critN} critical`, highN && `${highN} high`].filter(Boolean).join(', ')})` : '') +
-        '.' + (kevN ? ` ${plural(kevN, 'is', 'are')} on CISA's Known Exploited list, so attackers are using ${kevN === 1 ? 'it' : 'them'} now.` : ''),
+        '.' + (kevN ? ` ${plural(kevN, 'is', 'are')} on CISA's Known Exploited list, so attackers are using ${kevN === 1 ? 'it' : 'them'} now.` : '') +
+        (ps[0].caveat ? ` ${ps[0].caveat}` : ''),
       fix: fixAt ? `Update ${product} to ${fixAt} or later.` : `Update ${product} to the newest release; check each CVE for the fixed version.`,
       affected: [
         ...ps.map((p) => ({ label: p.where, nodeId: p.nodeId, note: `${product} ${version}` })),
