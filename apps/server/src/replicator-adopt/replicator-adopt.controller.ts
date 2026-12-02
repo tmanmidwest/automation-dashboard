@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
-import type { PortainerAdoptInput, SessionUser } from '@cerebro/shared';
+import type { PortainerAdoptInput, PortainerAdoptQueueInput, SessionUser } from '@cerebro/shared';
 import { CurrentUser, RequirePermissions, SessionOnly } from '../auth/decorators';
 import { ReplicatorAdoptService } from './replicator-adopt.service';
 
@@ -12,8 +12,10 @@ export class ReplicatorAdoptController {
   @Post('plan')
   @RequirePermissions('replicator:write')
   @SessionOnly()
-  plan(@Body() body: { instanceId: string; stackId: number; appId?: string; repoTargetId?: string }) {
-    return this.adopt.plan(String(body?.instanceId ?? ''), Number(body?.stackId), { appId: body?.appId, repoTargetId: body?.repoTargetId });
+  plan(@Body() body: { instanceId: string; stackId: number; appId?: string; repoTargetId?: string; destInstanceId?: string | null; copyBinds?: boolean }) {
+    return this.adopt.plan(String(body?.instanceId ?? ''), Number(body?.stackId), {
+      appId: body?.appId, repoTargetId: body?.repoTargetId, destInstanceId: body?.destInstanceId, copyBinds: !!body?.copyBinds,
+    });
   }
 
   /** Start: backs up, deletes the stack in Portainer, deploys it with App Replicator. */
@@ -22,6 +24,14 @@ export class ReplicatorAdoptController {
   @SessionOnly()
   start(@Body() body: PortainerAdoptInput & { instanceId: string; stackId: number }, @CurrentUser() user: SessionUser) {
     return this.adopt.start(String(body?.instanceId ?? ''), Number(body?.stackId), body, { actorId: user.id, actorEmail: user.email });
+  }
+
+  /** Adopt several stacks one after another (stops at the first failure). */
+  @Post('queue')
+  @RequirePermissions('replicator:write')
+  @SessionOnly()
+  queue(@Body() body: PortainerAdoptQueueInput, @CurrentUser() user: SessionUser) {
+    return this.adopt.startQueue(body, { actorId: user.id, actorEmail: user.email });
   }
 
   @Get('runs')
@@ -36,7 +46,7 @@ export class ReplicatorAdoptController {
     return this.adopt.getRun(id);
   }
 
-  /** Recreate the stack in Portainer after a failed or interrupted adopt. */
+  /** Undo a failed or interrupted adopt: recreate the stack in Portainer (in place) or start the old one again (move). */
   @Post('runs/:id/put-back')
   @RequirePermissions('replicator:write')
   @SessionOnly()

@@ -25,6 +25,12 @@ export function portainerFolderOf(bindPaths: string[], stackId: number): string 
   return null;
 }
 
+/** Host paths that are plumbing, not app data (the Docker socket, time zone, /proc…). */
+const PLUMBING = /^\/(var\/run\/docker\.sock|run\/docker\.sock|etc\/localtime|etc\/timezone|etc\/hosts|etc\/resolv\.conf|proc|sys|dev|run\/udev|lib\/modules)(\/|$)/;
+export function isPlumbingBind(path: string): boolean {
+  return PLUMBING.test(path);
+}
+
 /** Swap a folder prefix in a path (`/a/b` + `/a` → `/c` = `/c/b`); other paths unchanged. */
 export function movePath(path: string, from: string, to: string): string {
   if (path === from) return to;
