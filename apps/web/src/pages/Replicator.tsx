@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, ChevronsDownUp, ChevronsUpDown, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck, Search } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck, Search, MoreHorizontal } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
@@ -8,29 +8,23 @@ import type {
   RemovedReplicatorDeployment, RestoreRemovedResult,
   PortainerStackList, PortainerStackSummary, PortainerEnvironmentInfo, PortainerImportDraft, PortainerEnvEntry,
   PortainerAdoptPlan, PortainerAdoptRun, PortainerAdoptStep,
+  CoverageReport, CoverageStatus, StackCoverageRow,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
+import { Sheet } from '@/components/ui/sheet';
 import { Link } from 'react-router-dom';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
-const EXPANDED_KEY = 'replicator.apps.expanded';
-
 /** Case-insensitive, number-aware name order ("app2" before "app10"). */
 const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
-
-const STATUS_COLOR: Record<string, string> = {
-  deployed: 'text-emerald-400', pending: 'text-amber-400', updating: 'text-amber-400',
-  error: 'text-destructive', stopped: 'text-muted-foreground', deleting: 'text-destructive',
-};
 
 /** "2:59" countdown label for the delayed-deletion hold. */
 function formatCountdown(seconds: number): string {
@@ -87,9 +81,30 @@ function randomSecret(bytes = 24): string {
   return btoa(String.fromCharCode(...a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+// ── Page shell: one job per tab ─────────────────────────────────────
+
+type TabId = 'deployments' | 'apps' | 'import' | 'removed';
+const TAB_KEY = 'replicator.tab';
+const TAB_IDS: TabId[] = ['deployments', 'apps', 'import', 'removed'];
+
+/** A raised panel: a step lighter than the page, so each tab's content reads as one layer. */
+const panelCls = 'rounded-2xl border border-surface-border bg-surface shadow-panel';
+/** The section label strip at the top of a panel (or between its groups). */
+const stripCls = 'px-5 py-2.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground bg-surface-strip border-b border-surface-border first:rounded-t-2xl';
+const rowCls = 'flex items-center gap-4 px-5 py-3 border-b border-surface-border/60 last:border-b-0';
+
+const isInFlight = (d: ReplicatorDeployment) => d.status === 'pending' || d.status === 'updating' || d.status === 'deleting';
+/** A deletion hold is counting down, or the teardown is running — no other actions. */
+const isHeld = (d: ReplicatorDeployment) => !!d.deleteAt || d.status === 'deleting';
+const coverageKey = (instanceId: string, stack: string) => `${instanceId}\u0000${stack}`;
+const whereOf = (d: ReplicatorDeployment) => d.targetKind === 'ecs'
+  ? (d.ecs?.cluster ? `ECS cluster ${d.ecs.cluster}` : 'ECS')
+  : (d.dockerInstanceName ?? d.dockerInstanceId);
+
 export function Replicator() {
   const { can } = useAuth();
   const canWrite = can('replicator:write');
+  const canBackups = can('backup:read');
 
   const [apps, setApps] = useState<ReplicatorApp[] | null>(null);
   const [deployments, setDeployments] = useState<ReplicatorDeployment[]>([]);
@@ -100,10 +115,21 @@ export function Replicator() {
   const [gitSecrets, setGitSecrets] = useState<SecretSummary[]>([]);
   const [err, setErr] = useState<string | null>(null);
 
+  const [tab, setTabState] = useState<TabId>(() => {
+    try { const t = localStorage.getItem(TAB_KEY) as TabId | null; return t && TAB_IDS.includes(t) ? t : 'deployments'; } catch { return 'deployments'; }
+  });
+  const setTab = (t: TabId) => {
+    setTabState(t); setErr(null);
+    try { localStorage.setItem(TAB_KEY, t); } catch { /* storage blocked */ }
+  };
+  const [query, setQuery] = useState('');
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
   const [registering, setRegistering] = useState(false);
   const [deployFor, setDeployFor] = useState<ReplicatorApp | null>(null);
   const [deployPrefill, setDeployPrefill] = useState<DeployPrefill | undefined>(undefined);
-  const [importing, setImporting] = useState(false);
+  const [importing, setImporting] = useState<{ stack?: PortainerStackSummary } | null>(null);
   const [adoptFor, setAdoptFor] = useState<AdoptTarget | null>(null);
   const [adoptMany, setAdoptMany] = useState<AdoptTarget[] | null>(null);
   const [refreshFor, setRefreshFor] = useState<ReplicatorApp | null>(null);
@@ -111,23 +137,16 @@ export function Replicator() {
   const [editFor, setEditFor] = useState<{ app: ReplicatorApp; d: ReplicatorDeployment } | null>(null);
   const [ingressFor, setIngressFor] = useState<ReplicatorDeployment | null>(null);
   const [envFor, setEnvFor] = useState<ReplicatorDeployment | null>(null);
+  /** The deployment whose Update was clicked, awaiting Confirm (guards against stray clicks). */
+  const [confirmUpdate, setConfirmUpdate] = useState<ReplicatorDeployment | null>(null);
+  /** The deployment whose Delete was clicked, awaiting Confirm. */
+  const [confirmDelete, setConfirmDelete] = useState<ReplicatorDeployment | null>(null);
   const [checking, setChecking] = useState(false);
   const [removed, setRemoved] = useState<RemovedReplicatorDeployment[] | null>(null);
   const [restoreNotes, setRestoreNotes] = useState<string[] | null>(null);
-  // Apps whose details are expanded (collapsed is the default), remembered per browser.
-  const [expanded, setExpanded] = useState<Set<string>>(() => {
-    try { return new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]') as string[]); } catch { return new Set(); }
-  });
-  const saveExpanded = (next: Set<string>) => {
-    try { localStorage.setItem(EXPANDED_KEY, JSON.stringify([...next])); } catch { /* storage blocked */ }
-    return next;
-  };
-  const toggleExpanded = (id: string) =>
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      return saveExpanded(next);
-    });
+  /** Stack Backup coverage per (host, compose project), for the deployment panel. */
+  const [coverage, setCoverage] = useState<Map<string, StackCoverageRow> | null>(null);
+  const [portainer, setPortainer] = useState<PortainerStackList | null>(null);
 
   async function checkUpdates() {
     setChecking(true); setErr(null);
@@ -157,23 +176,48 @@ export function Replicator() {
     catch { setRemoved([]); }
   }
 
+  // Also slow (SSH to every host); the page works without it.
+  async function refreshCoverage() {
+    if (!canBackups) return;
+    try {
+      const r = await api.get<CoverageReport>('/api/stack-backup/coverage');
+      setCoverage(new Map(r.hosts.flatMap((h) => h.stacks.map((s) => [coverageKey(s.connectorInstanceId, s.stackName), s] as const))));
+    } catch { /* no backup line */ }
+  }
+
+  async function refreshPortainer() {
+    try { setPortainer(await api.get<PortainerStackList>('/api/replicator/import/portainer/stacks')); }
+    catch (e) { setPortainer({ stacks: [], errors: [{ instanceId: '', instanceName: 'Portainer', message: e instanceof ApiError ? e.message : 'Could not read Portainer.' }], noConnectors: false }); }
+  }
+
   useEffect(() => {
     void refresh();
     void refreshRemoved();
+    void refreshCoverage();
     api.get<SecretSummary[]>('/api/secrets').then((s) => setGitSecrets(s.filter((x) => x.kind === 'git'))).catch(() => {});
   }, []);
 
+  // Portainer is read only when its tab is opened (it calls every Portainer server).
+  useEffect(() => {
+    if (tab === 'import' && canWrite && portainer === null) void refreshPortainer();
+  }, [tab]);
+
+  async function act(id: string, fn: () => Promise<unknown>) {
+    setBusy(id); setErr(null);
+    try { await fn(); await refresh(); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'Action failed.'); }
+    finally { setBusy(null); }
+  }
+
+  const appById = useMemo(() => new Map((apps ?? []).map((a) => [a.id, a])), [apps]);
+  const sortedApps = useMemo(() => [...(apps ?? [])].sort((a, b) => byName(a.name, b.name)), [apps]);
   const deploymentsByApp = useMemo(() => {
     const m = new Map<string, ReplicatorDeployment[]>();
     for (const d of deployments) { const arr = m.get(d.appId) ?? []; arr.push(d); m.set(d.appId, arr); }
-    for (const arr of m.values()) arr.sort((a, b) => byName(a.project, b.project));
     return m;
   }, [deployments]);
 
-  const sortedApps = useMemo(() => [...(apps ?? [])].sort((a, b) => byName(a.name, b.name)), [apps]);
-  const allExpanded = sortedApps.length > 0 && sortedApps.every((a) => expanded.has(a.id));
-
-  // Docker host IP per connector instance, so each deployment row can show where
+  // Docker host IP per connector instance, so each deployment can show where
   // to reach its published ports directly.
   const hostIps = useMemo(
     () => new Map(targets.filter((t) => t.targetKind === 'docker' && t.hostIp).map((t) => [t.instanceId, t.hostIp])),
@@ -184,7 +228,7 @@ export function Replicator() {
   // row's phase + final status update on their own. A pending deletion hold polls
   // too (slower), so the row disappears when its timer runs out and a cancel from
   // another tab or the assistant shows up here.
-  const inFlight = deployments.some((d) => d.status === 'pending' || d.status === 'updating' || d.status === 'deleting');
+  const inFlight = deployments.some(isInFlight);
   const anyHeld = deployments.some((d) => d.deleteAt);
   useEffect(() => {
     if (!inFlight && !anyHeld) return;
@@ -192,84 +236,185 @@ export function Replicator() {
     return () => clearInterval(t);
   }, [inFlight, anyHeld]);
 
-  return (
-    <div className="space-y-6">
-      <PageHeader
-        title="App Replicator"
-        description="Register a Git-repo app once, then replicate it as isolated instances onto a Docker host."
-        actions={
-          <>
-            {(apps?.length ?? 0) > 0 && (
-              <Button variant="outline" onClick={checkUpdates} disabled={checking}>
-                {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Check for updates
-              </Button>
-            )}
-            {canWrite && <Button variant="outline" onClick={() => setImporting(true)}><Import className="h-4 w-4" /> Import from Portainer</Button>}
-            {canWrite && <Button onClick={() => setRegistering(true)}><Plus className="h-4 w-4" /> Register app</Button>}
-          </>
-        }
-      />
+  const updates = deployments.filter((d) => d.updateAvailable && !isInFlight(d) && !isHeld(d)).length;
+  const problems = deployments.filter((d) => d.status === 'error').length;
+  const opened = openId ? deployments.find((d) => d.id === openId) ?? null : null;
+  const openedApp = opened ? appById.get(opened.appId) ?? null : null;
 
+  const portainerOpen = portainer?.stacks.filter((s) => s.state !== 'imported').length;
+  const tabs: { id: TabId; label: string; count?: number; dot?: boolean }[] = [
+    { id: 'deployments', label: 'Deployments', count: deployments.length, dot: updates > 0 || problems > 0 },
+    { id: 'apps', label: 'Apps', count: apps?.length },
+    ...(canWrite ? [{ id: 'import' as const, label: 'Import', count: portainerOpen }] : []),
+    { id: 'removed', label: 'Recently removed', count: removed?.length },
+  ];
+  const current = tabs.some((t) => t.id === tab) ? tab : 'deployments';
+
+  const action = current === 'deployments' && (apps?.length ?? 0) > 0
+    ? <Button onClick={checkUpdates} disabled={checking}>{checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Check for updates</Button>
+    : current === 'apps' && canWrite
+      ? <Button onClick={() => setRegistering(true)}><Plus className="h-4 w-4" /> Register app</Button>
+      : current === 'import'
+        ? <Button onClick={() => setImporting({})}><Import className="h-4 w-4" /> Open importer</Button>
+        : null;
+
+  const blurb = current === 'deployments'
+    ? (updates > 0
+      ? `Everything Cerebro runs for you. ${updates} ${updates === 1 ? 'has' : 'have'} a newer version waiting.`
+      : 'Everything Cerebro runs for you. Click one to see its details and actions.')
+    : current === 'apps'
+      ? 'The apps you can deploy. Register one from a Git repo or a pasted compose file, then deploy as many copies as you like.'
+      : current === 'import'
+        ? 'Stacks Portainer still runs. Import one to add it as an app, then adopt it so Cerebro runs it instead.'
+        : 'Removing a deployment keeps its data volumes on the host. Restore deploys it again under the same name with its old settings and secrets, which picks that data back up.';
+
+  return (
+    <div className="space-y-5 max-w-6xl">
+      <PageHeader title="App Replicator" />
+
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-surface-border">
+        <div role="tablist" aria-label="App Replicator" className="flex flex-wrap gap-1">
+          {tabs.map((t) => {
+            const on = current === t.id;
+            return (
+              <button key={t.id} type="button" role="tab" aria-selected={on} onClick={() => setTab(t.id)}
+                className={`-mb-px inline-flex items-center gap-2 h-11 px-4 border-b-2 text-sm transition-colors ${on ? 'border-primary text-foreground font-semibold' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
+                {t.label}
+                {t.count != null && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">{t.count}</span>}
+                {t.dot && <span className="h-2 w-2 rounded-full bg-amber-400" aria-label="Needs attention" />}
+              </button>
+            );
+          })}
+        </div>
+        <div className="pb-2 min-h-[3.25rem]">{action}</div>
+      </div>
+
+      <p className="text-sm text-muted-foreground">{blurb}</p>
       {err && <p className="text-sm text-destructive">{err}</p>}
 
       {apps === null ? (
         <p className="text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>
-      ) : apps.length === 0 ? (
-        <Card><CardContent className="py-10 text-center text-muted-foreground">
-          No apps yet. {canWrite && 'Register one from a Git repo to get started.'}
-        </CardContent></Card>
+      ) : current === 'deployments' ? (
+        <DeploymentsTab
+          deployments={deployments} hostIps={hostIps} fetchedAt={fetchedAt} canWrite={canWrite} busy={busy}
+          query={query} setQuery={setQuery} noApps={apps.length === 0}
+          onOpen={(d) => setOpenId(d.id)} onUpdate={setConfirmUpdate}
+        />
+      ) : current === 'apps' ? (
+        <AppsTab
+          apps={sortedApps} deploymentsByApp={deploymentsByApp} canWrite={canWrite} busy={busy}
+          onDeploy={(a) => { setDeployPrefill(undefined); setDeployFor(a); }}
+          onEditCompose={setComposeFor} onRefreshSchema={setRefreshFor}
+          onRemove={(a) => {
+            if (confirm(`Remove the app "${a.name}" from the catalog? It has no deployments, so nothing running is touched.`)) {
+              void act(`app:${a.id}`, () => api.delete(`/api/replicator/apps/${a.id}`));
+            }
+          }}
+          onShowDeployments={(a) => { setQuery(a.name); setTab('deployments'); }}
+        />
+      ) : current === 'import' ? (
+        <ImportTab list={portainer} busy={busy}
+          onReview={(s) => setImporting({ stack: s })}
+          onAdopt={(s) => setAdoptFor({ instanceId: s.instanceId, stackId: s.stackId, stackName: s.name, appId: s.importedAppId })}
+          onReload={() => { setPortainer(null); void refreshPortainer(); }}
+        />
       ) : (
-        <div className="space-y-2">
-          <div className="flex justify-end">
-            <Button variant="ghost" size="sm"
-              onClick={() => setExpanded(saveExpanded(allExpanded ? new Set() : new Set(sortedApps.map((a) => a.id))))}>
-              {allExpanded
-                ? <><ChevronsDownUp className="h-4 w-4" /> Collapse all</>
-                : <><ChevronsUpDown className="h-4 w-4" /> Expand all</>}
-            </Button>
-          </div>
-          {sortedApps.map((app) => (
-            <AppCard
-              key={app.id}
-              app={app}
-              expanded={expanded.has(app.id)}
-              onToggle={() => toggleExpanded(app.id)}
-              deployments={deploymentsByApp.get(app.id) ?? []}
-              canWrite={canWrite}
-              hasIngress={ingressTargets.length > 0}
-              hostIps={hostIps}
-              onDeploy={() => { setDeployPrefill(undefined); setDeployFor(app); }}
-              onRefreshSchema={() => setRefreshFor(app)}
-              onEditCompose={() => setComposeFor(app)}
-              onEdit={(d) => setEditFor({ app, d })}
-              onIngress={setIngressFor}
-              onEnv={setEnvFor}
-              onChanged={refresh}
-              fetchedAt={fetchedAt}
-              setErr={setErr}
-            />
-          ))}
-        </div>
+        <>
+          {restoreNotes && (
+            <div className={`${panelCls} px-5 py-3 text-sm space-y-1`}>
+              <div className="flex items-start justify-between gap-2">
+                <p className="font-medium">Restore started. To finish it:</p>
+                <Button variant="ghost" size="icon" className="h-6 w-6" aria-label="Dismiss" onClick={() => setRestoreNotes(null)}><X className="h-3.5 w-3.5" /></Button>
+              </div>
+              <ul className="list-disc pl-5 text-muted-foreground">{restoreNotes.map((n) => <li key={n}>{n}</li>)}</ul>
+            </div>
+          )}
+          <RecentlyRemoved
+            items={removed}
+            canWrite={canWrite}
+            setErr={setErr}
+            onRestored={(notes) => { setRestoreNotes(notes.length ? notes : null); void refresh(); void refreshRemoved(); }}
+            onForgotten={() => { void refreshRemoved(); }}
+          />
+        </>
       )}
 
-      {removed && removed.length > 0 && (
-        <RecentlyRemoved
-          items={removed}
-          canWrite={canWrite}
-          setErr={setErr}
-          onRestored={(notes) => { setRestoreNotes(notes.length ? notes : null); void refresh(); void refreshRemoved(); }}
-          onForgotten={() => { void refreshRemoved(); }}
+      {opened && (
+        <DeploymentSheet
+          d={opened} app={openedApp} hostIp={hostIps.get(opened.dockerInstanceId)} fetchedAt={fetchedAt}
+          coverage={coverage} canBackups={canBackups} canWrite={canWrite} hasIngress={ingressTargets.length > 0}
+          busy={busy === opened.id}
+          onClose={() => setOpenId(null)}
+          onUpdate={() => setConfirmUpdate(opened)}
+          onEdit={() => openedApp && setEditFor({ app: openedApp, d: opened })}
+          onEnv={() => setEnvFor(opened)}
+          onIngress={() => setIngressFor(opened)}
+          onDelete={() => setConfirmDelete(opened)}
+          onCancelDelete={() => void act(opened.id, () => api.post(`/api/replicator/deployments/${opened.id}/cancel-delete`))}
+          onDeleteNow={() => {
+            if (confirm(`Delete "${opened.project}" now, skipping the rest of the hold? This can't be undone.`)) {
+              void act(opened.id, () => api.delete(`/api/replicator/deployments/${opened.id}?now=true`));
+            }
+          }}
         />
       )}
-      {restoreNotes && (
-        <Card><CardContent className="py-3 text-sm space-y-1">
-          <div className="flex items-start justify-between gap-2">
-            <p className="font-medium">Restore started. To finish it:</p>
-            <Button variant="ghost" size="icon" className="h-6 w-6" aria-label="Dismiss" onClick={() => setRestoreNotes(null)}><X className="h-3.5 w-3.5" /></Button>
-          </div>
-          <ul className="list-disc pl-5 text-muted-foreground">{restoreNotes.map((n) => <li key={n}>{n}</li>)}</ul>
-        </CardContent></Card>
-      )}
+
+      {confirmUpdate && (() => {
+        const d = confirmUpdate;
+        const app = appById.get(d.appId);
+        const close = () => setConfirmUpdate(null);
+        return (
+          <Dialog open onClose={close} title={`Update ${d.project}?`}
+            footer={<>
+              <Button variant="ghost" onClick={close}>Cancel</Button>
+              <Button autoFocus onClick={() => {
+                close();
+                void act(d.id, () => api.post(`/api/replicator/deployments/${d.id}/redeploy`, { forceRebuild: true }));
+              }}><RotateCw className="h-4 w-4" /> Confirm</Button>
+            </>}>
+            <div className="space-y-2 text-sm">
+              <p>
+                You are about to update <span className="font-semibold">{d.project}</span>
+                {app && d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{whereOf(d)}</span>.
+              </p>
+              <p className="text-muted-foreground">
+                {app?.compose
+                  ? 'Cerebro pulls the latest images and recreates the stack.'
+                  : `Cerebro pulls the latest from ${app?.gitRef ?? 'the repo'}${d.updateAvailable && d.availableCommit ? ` (${d.deployedCommit?.slice(0, 7) ?? '?'} → ${d.availableCommit.slice(0, 7)})` : ''}, rebuilds, and recreates the stack.`}
+                {' '}The app may be briefly unavailable while it restarts.
+              </p>
+              <p>Click <span className="font-semibold">Confirm</span> to proceed.</p>
+            </div>
+          </Dialog>
+        );
+      })()}
+      {confirmDelete && (() => {
+        const d = confirmDelete;
+        const app = appById.get(d.appId);
+        const close = () => setConfirmDelete(null);
+        return (
+          <Dialog open onClose={close} title={`Delete ${d.project}?`}
+            footer={<>
+              <Button variant="ghost" autoFocus onClick={close}>Keep it</Button>
+              <Button variant="destructive" onClick={() => {
+                close();
+                void act(d.id, () => api.delete<ReplicatorDeleteResult>(`/api/replicator/deployments/${d.id}`));
+              }}><Timer className="h-4 w-4" /> Schedule deletion</Button>
+            </>}>
+            <div className="space-y-2 text-sm">
+              <p>
+                You are about to delete <span className="font-semibold">{d.project}</span>
+                {app && d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{whereOf(d)}</span>.
+                This stops the stack and removes its routes. Its data volumes stay on the host, and you can put it back later from Recently removed.
+              </p>
+              <p className="text-muted-foreground">
+                Nothing is removed right away. The deployment is held for <span className="font-semibold text-foreground">3 minutes</span> with
+                a countdown, and you can <span className="font-semibold text-foreground">Cancel</span> any time before it runs out.
+              </p>
+            </div>
+          </Dialog>
+        );
+      })()}
 
       {registering && (
         <RegisterDialog
@@ -282,25 +427,26 @@ export function Replicator() {
       {importing && (
         <PortainerImportDialog
           gitSecrets={gitSecrets}
-          onClose={() => setImporting(false)}
-          onRegistered={() => { void refresh(); }}
-          onDeployCopy={(app, prefill) => { setImporting(false); setDeployPrefill(prefill); setDeployFor(app); void refresh(); }}
-          onAdopt={(t) => { setImporting(false); setAdoptFor(t); void refresh(); }}
-          onAdoptMany={(t) => { setImporting(false); setAdoptMany(t); }}
+          initialStack={importing.stack}
+          onClose={() => { setImporting(null); void refreshPortainer(); }}
+          onRegistered={() => { void refresh(); void refreshPortainer(); }}
+          onDeployCopy={(app, prefill) => { setImporting(null); setDeployPrefill(prefill); setDeployFor(app); void refresh(); }}
+          onAdopt={(t) => { setImporting(null); setAdoptFor(t); void refresh(); }}
+          onAdoptMany={(t) => { setImporting(null); setAdoptMany(t); }}
           setErr={setErr}
         />
       )}
       {adoptMany && (
         <PortainerAdoptQueueDialog
           targets={adoptMany}
-          onClose={() => { setAdoptMany(null); void refresh(); }}
+          onClose={() => { setAdoptMany(null); void refresh(); void refreshPortainer(); }}
           onChanged={() => { void refresh(); }}
         />
       )}
       {adoptFor && (
         <PortainerAdoptDialog
           target={adoptFor}
-          onClose={() => { setAdoptFor(null); void refresh(); }}
+          onClose={() => { setAdoptFor(null); void refresh(); void refreshPortainer(); }}
           onChanged={() => { void refresh(); }}
         />
       )}
@@ -356,10 +502,390 @@ export function Replicator() {
   );
 }
 
-// ── Recently removed ────────────────────────────────────────────────
+/** A small "⋯" menu for a row's less common actions. */
+function RowMenu({ label, items }: {
+  label: string;
+  items: { label: string; onClick: () => void; disabled?: boolean; title?: string; danger?: boolean; icon?: React.ReactNode }[];
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+  return (
+    <div ref={ref} className="relative">
+      <Button variant="ghost" size="icon" aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        <MoreHorizontal className="h-4 w-4" />
+      </Button>
+      {open && (
+        <div role="menu" className="absolute right-0 top-full mt-1 z-20 min-w-52 rounded-xl border border-surface-border bg-surface-strip p-1 shadow-panel">
+          {items.map((i) => (
+            <button key={i.label} type="button" role="menuitem" disabled={i.disabled} title={i.title}
+              onClick={() => { setOpen(false); i.onClick(); }}
+              className={`w-full flex items-center gap-2 text-left px-3 py-2 text-sm rounded-lg hover:bg-muted disabled:opacity-50 disabled:hover:bg-transparent ${i.danger ? 'text-destructive' : ''}`}>
+              {i.icon}{i.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Deployments tab ─────────────────────────────────────────────────
+
+/** Problems first, then running work, then updates, then the rest by name. */
+function deploymentRank(d: ReplicatorDeployment): number {
+  if (isHeld(d)) return 0;
+  if (d.status === 'error') return 1;
+  if (isInFlight(d)) return 2;
+  if (d.updateAvailable) return 3;
+  return 4;
+}
+
+function DeploymentsTab({ deployments, hostIps, fetchedAt, canWrite, busy, query, setQuery, noApps, onOpen, onUpdate }: {
+  deployments: ReplicatorDeployment[]; hostIps: Map<string, string>; fetchedAt: number; canWrite: boolean; busy: string | null;
+  query: string; setQuery: (q: string) => void; noApps: boolean;
+  onOpen: (d: ReplicatorDeployment) => void; onUpdate: (d: ReplicatorDeployment) => void;
+}) {
+  const q = query.trim().toLowerCase();
+  const rows = deployments
+    .filter((d) => !q || [d.project, d.name, d.appName ?? '', d.dockerInstanceName ?? '', ...(d.ingress ?? []).map((i) => i.hostname)]
+      .join(' ').toLowerCase().includes(q))
+    .sort((a, b) => deploymentRank(a) - deploymentRank(b) || byName(a.project, b.project));
+
+  return (
+    <section className={panelCls}>
+      <div className={`${stripCls} flex items-center gap-3 normal-case tracking-normal font-normal text-sm`}>
+        <div className="relative flex-1 max-w-sm">
+          <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input aria-label="Search deployments" placeholder="Search by name, app, host or address" value={query}
+            onChange={(e) => setQuery(e.target.value)} className="pl-9 h-9 bg-background/60" />
+        </div>
+        {q && <Button variant="ghost" size="sm" onClick={() => setQuery('')}>Clear</Button>}
+        <span className="ml-auto text-xs text-muted-foreground tabular-nums">{rows.length} of {deployments.length}</span>
+      </div>
+      {deployments.length === 0 ? (
+        <p className="px-5 py-10 text-center text-sm text-muted-foreground">
+          Nothing deployed yet. {noApps ? 'Register an app on the Apps tab first.' : 'Deploy an app from the Apps tab.'}
+        </p>
+      ) : rows.length === 0 ? (
+        <p className="px-5 py-10 text-center text-sm text-muted-foreground">No deployment matches “{query}”.</p>
+      ) : rows.map((d) => (
+        <DeploymentRow key={d.id} d={d} hostIp={hostIps.get(d.dockerInstanceId)} fetchedAt={fetchedAt}
+          canWrite={canWrite} busy={busy === d.id} onOpen={() => onOpen(d)} onUpdate={() => onUpdate(d)} />
+      ))}
+    </section>
+  );
+}
+
+function statusDot(d: ReplicatorDeployment): { cls: string; label: string } {
+  if (isHeld(d)) return { cls: 'bg-destructive', label: 'Deleting' };
+  if (d.status === 'error') return { cls: 'bg-destructive', label: 'Error' };
+  if (isInFlight(d)) return { cls: 'bg-amber-400 animate-pulse', label: d.phase ?? d.status };
+  if (d.status === 'stopped') return { cls: 'bg-muted-foreground/50', label: 'Stopped' };
+  if (d.updateAvailable) return { cls: 'bg-amber-400', label: 'Update available' };
+  return { cls: 'bg-emerald-400', label: 'Running' };
+}
+
+function DeploymentRow({ d, hostIp, fetchedAt, canWrite, busy, onOpen, onUpdate }: {
+  d: ReplicatorDeployment; hostIp?: string; fetchedAt: number; canWrite: boolean; busy: boolean;
+  onOpen: () => void; onUpdate: () => void;
+}) {
+  const left = useHoldSecondsLeft(d, fetchedAt);
+  const dot = statusDot(d);
+  const route = d.ingress?.[0]?.hostname;
+  const port = d.ports.find((p) => p.hostPort)?.hostPort;
+  const mid = isHeld(d)
+    ? <span className="text-destructive">{d.status === 'deleting' || left === 0 ? 'Deleting…' : `Deleting in ${formatCountdown(left ?? 0)}`}</span>
+    : isInFlight(d)
+      ? <span className="text-amber-400 inline-flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" />{d.phase ?? d.status}</span>
+      : d.status === 'error'
+        ? <span className="text-destructive">Last deploy failed</span>
+        : <>{whereOf(d)}{d.targetKind !== 'ecs' && port ? <span className="font-mono text-xs"> · {hostIp ? `${hostIp}:` : ':'}{port}</span> : null}</>;
+  const canUpdate = canWrite && d.updateAvailable && !isInFlight(d) && !isHeld(d);
+  return (
+    <div className={`${rowCls} hover:bg-surface-strip/60 transition-colors`}>
+      <button type="button" onClick={onOpen} className="flex-1 min-w-0 flex items-center gap-4 text-left">
+        <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dot.cls}`} title={dot.label} aria-label={dot.label} />
+        <span className="flex-1 min-w-0">
+          <span className="flex items-center gap-2 font-medium truncate">
+            <span className="truncate">{d.project}</span>
+            {d.targetKind === 'ecs' && <span className="rounded-full bg-sky-400/15 text-sky-400 px-2 py-0.5 text-[0.6rem] font-semibold uppercase tracking-wide">ECS</span>}
+          </span>
+          <span className="block text-xs text-muted-foreground truncate mt-0.5">
+            {d.appName ?? 'app'}{route ? ` · ${route}` : ''}{(d.ingress?.length ?? 0) > 1 ? ` +${d.ingress!.length - 1}` : ''}
+          </span>
+        </span>
+        <span className="hidden md:block w-80 shrink-0 text-sm text-muted-foreground truncate">{mid}</span>
+      </button>
+      <div className="w-28 shrink-0 flex items-center justify-end gap-1">
+        {canUpdate && (
+          <Button size="sm" disabled={busy} onClick={onUpdate}
+            className="bg-amber-400 text-amber-950 hover:bg-amber-300"
+            title={`Repo moved to ${d.availableCommit?.slice(0, 7) ?? 'a newer commit'} — pull latest & redeploy`}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUpCircle className="h-4 w-4" />} Update
+          </Button>
+        )}
+        <ChevronRight className="h-4 w-4 text-muted-foreground" aria-hidden />
+      </div>
+    </div>
+  );
+}
+
+const COVERAGE_LINE: Record<CoverageStatus, { text: string; cls: string }> = {
+  protected: { text: 'Backed up', cls: 'text-emerald-400' },
+  pending: { text: 'Scheduled, first backup not run yet', cls: 'text-sky-400' },
+  manual: { text: 'Backed up by hand only, no schedule', cls: 'text-amber-400' },
+  stale: { text: 'Backup schedule is overdue', cls: 'text-amber-400' },
+  partial: { text: 'Last backup was incomplete', cls: 'text-amber-400' },
+  failing: { text: 'Last backup failed', cls: 'text-destructive' },
+  disabled: { text: 'Backup is switched off', cls: 'text-amber-400' },
+  unprotected: { text: 'Not backed up', cls: 'text-amber-400' },
+  ignored: { text: 'Not backed up (marked as not needed)', cls: 'text-muted-foreground' },
+  missing: { text: 'Backup exists, but the stack was not found on the host', cls: 'text-amber-400' },
+};
+
+function DeploymentSheet({ d, app, hostIp, fetchedAt, coverage, canBackups, canWrite, hasIngress, busy, onClose, onUpdate, onEdit, onEnv, onIngress, onDelete, onCancelDelete, onDeleteNow }: {
+  d: ReplicatorDeployment; app: ReplicatorApp | null; hostIp?: string; fetchedAt: number;
+  coverage: Map<string, StackCoverageRow> | null; canBackups: boolean; canWrite: boolean; hasIngress: boolean; busy: boolean;
+  onClose: () => void; onUpdate: () => void; onEdit: () => void; onEnv: () => void; onIngress: () => void;
+  onDelete: () => void; onCancelDelete: () => void; onDeleteNow: () => void;
+}) {
+  const locked = busy || isInFlight(d) || isHeld(d);
+  const dot = statusDot(d);
+  const cov = d.targetKind !== 'ecs' ? coverage?.get(coverageKey(d.dockerInstanceId, d.project)) : undefined;
+  const extra = Object.keys(d.extraEnv ?? {}).length + (d.extraSecretVars?.length ?? 0);
+  const Item = ({ k, children }: { k: string; children: React.ReactNode }) => (
+    <div className="grid grid-cols-[7rem_1fr] gap-3 py-2 border-b border-surface-border/60 last:border-b-0 text-sm">
+      <dt className="text-muted-foreground">{k}</dt><dd className="min-w-0 break-words">{children}</dd>
+    </div>
+  );
+  return (
+    <Sheet open onClose={onClose} title={d.project} description={app ? app.name : d.appName}>
+      <div className="space-y-5">
+        {isHeld(d) && (
+          <DeleteHoldBanner d={d} fetchedAt={fetchedAt} canWrite={canWrite} busy={busy} onCancel={onCancelDelete} onDeleteNow={onDeleteNow} />
+        )}
+        {d.status === 'error' && d.lastMessage && (
+          <p className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive whitespace-pre-wrap max-h-40 overflow-y-auto">{d.lastMessage}</p>
+        )}
+
+        {canWrite && (
+          <div className="grid grid-cols-2 gap-2">
+            <Button disabled={locked} onClick={onUpdate}
+              className={d.updateAvailable ? 'bg-amber-400 text-amber-950 hover:bg-amber-300' : undefined}>
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : d.updateAvailable ? <ArrowUpCircle className="h-4 w-4" /> : <RotateCw className="h-4 w-4" />}
+              {d.updateAvailable ? 'Update' : 'Pull latest & redeploy'}
+            </Button>
+            <Button variant="outline" disabled={locked || !app} onClick={onEdit}><Pencil className="h-4 w-4" /> Edit & redeploy</Button>
+          </div>
+        )}
+
+        <dl className="rounded-xl border border-surface-border bg-surface-strip px-4 py-1">
+          <Item k="Status">
+            <span className="inline-flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${dot.cls}`} />{isInFlight(d) ? (d.phase ?? d.status) : d.status}</span>
+          </Item>
+          <Item k="Runs on">
+            {whereOf(d)}{d.targetKind !== 'ecs' && hostIp && <span className="font-mono text-muted-foreground"> ({hostIp})</span>}
+          </Item>
+          {d.targetKind !== 'ecs' && d.ports.length > 0 && (
+            <Item k="Ports"><span className="font-mono text-xs">{d.ports.filter((p) => p.hostPort).map((p) => `${p.hostPort}→${p.containerPort}`).join(', ') || '—'}</span></Item>
+          )}
+          <Item k="Version">
+            <span className="font-mono text-xs">
+              {d.deployedCommit ? d.deployedCommit.slice(0, 7) : (app?.compose ? 'Images from the compose file' : '—')}
+              {d.updateAvailable && d.availableCommit && <span className="text-amber-400"> → {d.availableCommit.slice(0, 7)} available</span>}
+            </span>
+          </Item>
+          {canBackups && d.targetKind !== 'ecs' && (
+            <Item k="Backup">
+              {coverage === null ? <span className="text-muted-foreground">Checking…</span> : (
+                <span>
+                  <span className={COVERAGE_LINE[cov?.status ?? 'unprotected'].cls}>{COVERAGE_LINE[cov?.status ?? 'unprotected'].text}</span>
+                  {cov?.lastSuccessAt && <span className="text-muted-foreground"> · last {new Date(cov.lastSuccessAt).toLocaleDateString()}</span>}
+                  {!!cov?.uncapturedBinds.length && <span className="text-muted-foreground"> · {cov.uncapturedBinds.length} host folder{cov.uncapturedBinds.length === 1 ? '' : 's'} not captured</span>}
+                  {' '}<Link to="/backups" className="text-accent hover:underline">Backups →</Link>
+                </span>
+              )}
+            </Item>
+          )}
+          {extra > 0 && <Item k="Extra env">{extra} entr{extra === 1 ? 'y' : 'ies'}</Item>}
+          <Item k="Created">{new Date(d.createdAt).toLocaleString()}</Item>
+        </dl>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Routes</p>
+            {canWrite && hasIngress && (
+              <Button variant="ghost" size="sm" disabled={locked} onClick={onIngress}><Globe className="h-4 w-4" /> Manage</Button>
+            )}
+          </div>
+          {d.ingress && d.ingress.length > 0 ? d.ingress.map((ing) => (
+            <a key={ing.id} href={ing.url} target="_blank" rel="noreferrer"
+              className="flex items-center justify-between gap-2 rounded-lg border border-surface-border bg-surface-strip px-3 py-2 text-sm hover:bg-muted"
+              title={`${ing.kind === 'cloudflare' ? 'Cloudflare tunnel' : 'NPM proxy'} → :${ing.hostPort}`}>
+              <span className="truncate">{ing.hostname}</span>
+              <span className="shrink-0 text-xs text-muted-foreground inline-flex items-center gap-1">{ing.kind === 'cloudflare' ? 'Cloudflare' : 'NPM'}<ExternalLink className="h-3 w-3" /></span>
+            </a>
+          )) : <p className="text-sm text-muted-foreground">No public route.</p>}
+        </div>
+
+        <div className="flex flex-wrap gap-2 pt-1">
+          <Button variant="outline" onClick={onEnv}
+            title="See every variable this instance receives, and where each came from"><FileText className="h-4 w-4" /> View environment</Button>
+          {canWrite && (
+            <Button variant="ghost" className="text-destructive ml-auto" disabled={locked} onClick={onDelete}
+              title={isHeld(d) ? 'Already scheduled for deletion' : 'Stop, remove & clean up secrets (after a short hold you can cancel)'}>
+              <Trash2 className="h-4 w-4" /> Delete…
+            </Button>
+          )}
+        </div>
+      </div>
+    </Sheet>
+  );
+}
+
+// ── Apps tab ────────────────────────────────────────────────────────
+
+function appSource(a: ReplicatorApp): string {
+  if (a.importedFrom?.source === 'portainer') {
+    return `Imported from Portainer · stack ${a.importedFrom.stackName}${a.importedFrom.adoptedAt ? ' · adopted' : ''}`;
+  }
+  if (a.compose) return 'Pasted compose file';
+  const repo = (a.gitUrl ?? '').replace(/^https?:\/\/(www\.)?github\.com\//, '').replace(/\.git$/, '');
+  return `${repo} @ ${a.gitRef}${a.usesGeneratedCompose ? ' · generated compose' : ''}`;
+}
+
+function AppsTab({ apps, deploymentsByApp, canWrite, busy, onDeploy, onEditCompose, onRefreshSchema, onRemove, onShowDeployments }: {
+  apps: ReplicatorApp[]; deploymentsByApp: Map<string, ReplicatorDeployment[]>; canWrite: boolean; busy: string | null;
+  onDeploy: (a: ReplicatorApp) => void; onEditCompose: (a: ReplicatorApp) => void; onRefreshSchema: (a: ReplicatorApp) => void;
+  onRemove: (a: ReplicatorApp) => void; onShowDeployments: (a: ReplicatorApp) => void;
+}) {
+  return (
+    <section className={panelCls}>
+      {apps.length === 0 ? (
+        <p className="px-5 py-10 text-center text-sm text-muted-foreground">No apps yet. {canWrite && 'Register one from a Git repo to get started.'}</p>
+      ) : apps.map((a) => {
+        const ds = deploymentsByApp.get(a.id) ?? [];
+        const upd = ds.some((d) => d.updateAvailable && !isInFlight(d) && !isHeld(d));
+        const ports = a.variables.filter((v) => v.role === 'host_port').length;
+        const secrets = a.variables.filter((v) => v.secret).length;
+        return (
+          <div key={a.id} className={rowCls}>
+            <span className="h-9 w-9 shrink-0 rounded-lg bg-muted grid place-items-center text-muted-foreground"><Boxes className="h-4 w-4" /></span>
+            <div className="flex-1 min-w-0">
+              <p className="font-medium truncate">{a.name}</p>
+              <p className="text-xs text-muted-foreground truncate mt-0.5"
+                title={`${a.variables.length} variables · ${ports} port${ports === 1 ? '' : 's'} · ${secrets} secret${secrets === 1 ? '' : 's'}`}>
+                {appSource(a)}
+              </p>
+            </div>
+            <div className="hidden md:flex w-56 shrink-0 items-center gap-3 text-sm">
+              {ds.length > 0 ? (
+                <button type="button" onClick={() => onShowDeployments(a)} className="text-muted-foreground hover:text-foreground hover:underline">
+                  {ds.length} deployment{ds.length === 1 ? '' : 's'}
+                </button>
+              ) : <span className="text-muted-foreground">Not deployed</span>}
+              {upd && <span className="text-amber-400 text-xs">Update available</span>}
+            </div>
+            {canWrite && (
+              <div className="w-36 shrink-0 flex items-center justify-end gap-1">
+                <Button variant="outline" size="sm" onClick={() => onDeploy(a)}><Rocket className="h-4 w-4" /> Deploy</Button>
+                <RowMenu label={`More actions for ${a.name}`} items={[
+                  ...(a.compose ? [{ label: 'Edit compose', icon: <Pencil className="h-4 w-4" />, onClick: () => onEditCompose(a) }] : []),
+                  ...(!a.compose ? [{ label: 'Refresh schema', icon: <FileCog className="h-4 w-4" />, onClick: () => onRefreshSchema(a), title: 'Re-read the repo compose to pick up new variables' }] : []),
+                  {
+                    label: 'Remove app', icon: <Trash2 className="h-4 w-4" />, danger: true, onClick: () => onRemove(a),
+                    disabled: ds.length > 0 || busy === `app:${a.id}`, title: ds.length > 0 ? 'Remove its deployments first' : undefined,
+                  },
+                ]} />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+// ── Import tab ──────────────────────────────────────────────────────
+
+const IMPORT_GROUPS: { state: PortainerStackSummary['state']; title: string; dot: string }[] = [
+  { state: 'ready', title: 'Ready to import', dot: 'bg-emerald-400' },
+  { state: 'needs_input', title: 'Needs a choice first', dot: 'bg-amber-400' },
+  { state: 'imported', title: 'Imported, still run by Portainer', dot: 'bg-sky-400' },
+  { state: 'unsupported', title: "Can't be imported", dot: 'bg-muted-foreground/50' },
+];
+
+function ImportTab({ list, busy, onReview, onAdopt, onReload }: {
+  list: PortainerStackList | null; busy: string | null;
+  onReview: (s: PortainerStackSummary) => void; onAdopt: (s: PortainerStackSummary) => void; onReload: () => void;
+}) {
+  if (list === null) {
+    return <p className="text-muted-foreground flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" /> Reading Portainer…</p>;
+  }
+  if (list.noConnectors) {
+    return <section className={`${panelCls} px-5 py-10 text-center text-sm text-muted-foreground`}>Add a Portainer connector first, then its stacks show up here.</section>;
+  }
+  // Already adopted stacks are gone from Portainer, so they never show here.
+  const groups = IMPORT_GROUPS.map((g) => ({ ...g, stacks: list.stacks.filter((s) => s.state === g.state).sort((a, b) => byName(a.name, b.name)) }))
+    .filter((g) => g.stacks.length > 0);
+  return (
+    <div className="space-y-3">
+      {list.errors.map((e) => <p key={`${e.instanceId}:${e.message}`} className="text-sm text-amber-400">⚠ {e.instanceName}: {e.message}</p>)}
+      <section className={panelCls}>
+        {groups.length === 0 ? (
+          <p className="px-5 py-10 text-center text-sm text-muted-foreground">Portainer has no stacks left to import.</p>
+        ) : groups.map((g) => (
+          <div key={g.state}>
+            <div className={`${stripCls} flex items-center justify-between`}>
+              <span>{g.title} · {g.stacks.length}</span>
+            </div>
+            {g.stacks.map((s) => (
+              <div key={`${s.instanceId}:${s.stackId}`} className={rowCls}>
+                <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${g.dot}`} aria-hidden />
+                <div className="flex-1 min-w-0">
+                  <p className="font-medium truncate">{s.name}</p>
+                  <p className="text-xs text-muted-foreground truncate mt-0.5">
+                    {s.reason ?? (s.state === 'imported' ? `App: ${s.importedAppName ?? 'imported'}` : `${s.status === 'active' ? 'Running' : s.status === 'inactive' ? 'Stopped' : 'Unknown state'} · ${s.git ? 'from Git' : 'web editor'}`)}
+                    {s.changedSinceImport === 'compose' && <span className="text-amber-400"> · compose changed since import</span>}
+                  </p>
+                </div>
+                <span className="hidden md:block w-80 shrink-0 text-sm text-muted-foreground truncate">
+                  {s.instanceName} · {s.endpointName}{s.target ? ` → ${s.target.name}` : ''}
+                </span>
+                <div className="w-28 shrink-0 flex justify-end">
+                  {s.state === 'imported' && s.importedAppId && s.changedSinceImport !== 'compose' ? (
+                    <Button size="sm" variant="outline" disabled={!!busy} onClick={() => onAdopt(s)}
+                      title="Let Cerebro run this stack instead of Portainer, on the same host with the same data">
+                      <Truck className="h-4 w-4" /> Adopt…
+                    </Button>
+                  ) : s.state !== 'unsupported' ? (
+                    <Button size="sm" variant="outline" disabled={!!busy} onClick={() => onReview(s)}>{s.state === 'imported' ? 'Update app' : 'Review'}</Button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        ))}
+      </section>
+      <div className="flex justify-end">
+        <Button variant="ghost" size="sm" onClick={onReload}><RefreshCw className="h-4 w-4" /> Re-read Portainer</Button>
+      </div>
+    </div>
+  );
+}
+
+// ── Recently removed tab ────────────────────────────────────────────
 
 function RecentlyRemoved({ items, canWrite, setErr, onRestored, onForgotten }: {
-  items: RemovedReplicatorDeployment[];
+  items: RemovedReplicatorDeployment[] | null;
   canWrite: boolean;
   setErr: (e: string | null) => void;
   onRestored: (notes: string[]) => void;
@@ -391,317 +917,45 @@ function RecentlyRemoved({ items, canWrite, setErr, onRestored, onForgotten }: {
     finally { setBusy(null); }
   }
 
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-base flex items-center gap-2"><Undo2 className="h-4 w-4" /> Recently removed</CardTitle>
-        <CardDescription>
-          Removing a deployment keeps its data volumes on the host. Restore deploys it again under the same name with its old settings and secrets, which picks that data back up.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-2">
-        {items.map((r) => (
-          <div key={r.id} className="rounded-md border border-border/60 px-3 py-2 text-sm flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0 space-y-0.5">
-              <p className="font-medium">
-                <span className="font-mono">{r.project}</span>
-                <span className="text-muted-foreground font-normal"> · {r.appName} · {r.dockerInstanceName ?? r.dockerInstanceId}</span>
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {r.source === 'snapshot' ? 'Removed' : 'Last deployed'} {new Date(r.at).toLocaleString()}
-                {r.source === 'history' && ' · from deploy history'}
-                {r.hostPorts.length > 0 && ` · ports ${r.hostPorts.join(', ')}`}
-                {r.restoredSecrets.length > 0 && ` · ${r.restoredSecrets.length} secret${r.restoredSecrets.length === 1 ? '' : 's'} saved`}
-              </p>
-              <p className="text-xs flex items-center gap-1">
-                <Database className="h-3 w-3" />
-                {r.volumes == null
-                  ? <span className="text-muted-foreground">Couldn't check the host for its volumes</span>
-                  : r.volumes.length
-                    ? <span className="text-emerald-400">Data still on host: <span className="font-mono">{r.volumes.join(', ')}</span></span>
-                    : <span className="text-amber-400">No volumes for it on the host</span>}
-              </p>
-              {r.routes.length > 0 && <p className="text-xs text-muted-foreground">Routes: {r.routes.join(', ')}</p>}
-              {r.blocked && <p className="text-xs text-destructive">{r.blocked}</p>}
-            </div>
-            {canWrite && (
-              <div className="flex gap-1 shrink-0">
-                <Button size="sm" disabled={!!busy || !!r.blocked} onClick={() => restore(r)}>
-                  {busy === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />} Restore
-                </Button>
-                <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => forget(r)}>Forget</Button>
-              </div>
-            )}
-          </div>
-        ))}
-      </CardContent>
-    </Card>
-  );
-}
-
-// ── App card + its deployments ──────────────────────────────────────
-
-function AppCard({ app, expanded, onToggle, deployments, canWrite, hasIngress, hostIps, onDeploy, onRefreshSchema, onEditCompose, onEdit, onIngress, onEnv, onChanged, fetchedAt, setErr }: {
-  app: ReplicatorApp; expanded: boolean; onToggle: () => void;
-  deployments: ReplicatorDeployment[]; canWrite: boolean; hasIngress: boolean;
-  /** Docker connector instance id → host IP/name from its SSH config. */
-  hostIps: Map<string, string>;
-  onDeploy: () => void; onRefreshSchema: () => void; onEditCompose: () => void; onEdit: (d: ReplicatorDeployment) => void;
-  onIngress: (d: ReplicatorDeployment) => void; onEnv: (d: ReplicatorDeployment) => void;
-  onChanged: () => void; fetchedAt: number; setErr: (s: string | null) => void;
-}) {
-  const [busy, setBusy] = useState<string | null>(null);
-  const ports = app.variables.filter((v) => v.role === 'host_port').length;
-  const secrets = app.variables.filter((v) => v.secret).length;
-  const isInFlight = (d: ReplicatorDeployment) => d.status === 'pending' || d.status === 'updating' || d.status === 'deleting';
-  /** A deletion hold is counting down, or the teardown is running — no other actions. */
-  const isHeld = (d: ReplicatorDeployment) => !!d.deleteAt || d.status === 'deleting';
-  /** How many operator-added env entries an instance carries (shown on its row). */
-  const extraCount = (d: ReplicatorDeployment) => Object.keys(d.extraEnv ?? {}).length + (d.extraSecretVars?.length ?? 0);
-
-  /** The deployment whose Redeploy button was clicked, awaiting Confirm (guards against stray clicks). */
-  const [confirmUpdate, setConfirmUpdate] = useState<ReplicatorDeployment | null>(null);
-  /** The deployment whose Delete button was clicked, awaiting Confirm. */
-  const [confirmDelete, setConfirmDelete] = useState<ReplicatorDeployment | null>(null);
-
-  async function act(id: string, fn: () => Promise<unknown>) {
-    setBusy(id); setErr(null);
-    try { await fn(); onChanged(); }
-    catch (e) { setErr(e instanceof ApiError ? e.message : 'Action failed.'); }
-    finally { setBusy(null); }
+  if (items === null) {
+    return <p className="text-muted-foreground flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" /> Checking hosts for leftover data…</p>;
   }
-
-  // Summary chips for the collapsed row, so problems stay visible without expanding.
-  const errors = deployments.filter((d) => d.status === 'error').length;
-  const busyCount = deployments.filter(isInFlight).length;
-  const updates = deployments.filter((d) => d.updateAvailable && !isInFlight(d)).length;
-  const pendingDeletes = deployments.filter((d) => d.deleteAt && d.status !== 'deleting').length;
-  const detailsId = `replicator-app-${app.id}`;
-
   return (
-    <Card>
-      <CardHeader className="flex-row flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3">
-        <button type="button" onClick={onToggle} aria-expanded={expanded} aria-controls={detailsId}
-          className="min-w-0 flex-1 basis-72 flex flex-wrap items-center gap-x-2 gap-y-1 text-left rounded-md -mx-1 px-1 py-1 hover:bg-muted/40">
-          <ChevronRight className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform ${expanded ? 'rotate-90' : ''}`} />
-          <CardTitle className="flex items-center gap-2 min-w-0 text-base">
-            <Boxes className="h-5 w-5 shrink-0" /> <span className="truncate">{app.name}</span>
-          </CardTitle>
-          <span className="flex items-center gap-1.5 flex-wrap text-xs text-muted-foreground">
-            <span className="rounded-full bg-muted/60 px-2 py-0.5">
-              {deployments.length} deployment{deployments.length === 1 ? '' : 's'}
-            </span>
-            {busyCount > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 text-amber-400 px-2 py-0.5">
-                <Loader2 className="h-3 w-3 animate-spin" /> {busyCount} in progress
-              </span>
-            )}
-            {errors > 0 && (
-              <span className="rounded-full bg-destructive/15 text-destructive px-2 py-0.5">{errors} error{errors === 1 ? '' : 's'}</span>
-            )}
-            {pendingDeletes > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-destructive/15 text-destructive px-2 py-0.5"
-                title="Deletion scheduled — expand to see the countdown or cancel">
-                <Timer className="h-3 w-3" /> {pendingDeletes} pending deletion{pendingDeletes === 1 ? '' : 's'}
-              </span>
-            )}
-            {updates > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 text-amber-400 px-2 py-0.5">
-                <ArrowUpCircle className="h-3 w-3" /> {updates === 1 ? 'update available' : `${updates} updates`}
-              </span>
-            )}
-          </span>
-        </button>
-        {canWrite && (
-          <div className="flex items-center gap-2 shrink-0">
-            <Button onClick={onDeploy}><Rocket className="h-4 w-4" /> Deploy</Button>
-            {app.compose && (
-              <Button variant="ghost" size="icon" aria-label="Edit compose" title="Edit the pasted compose" onClick={onEditCompose}>
-                <Pencil className="h-4 w-4" />
+    <section className={panelCls}>
+      {items.length === 0 ? (
+        <p className="px-5 py-10 text-center text-sm text-muted-foreground">Nothing has been removed recently.</p>
+      ) : items.map((r) => (
+        <div key={r.id} className={`${rowCls} items-start`}>
+          <span className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ${r.blocked ? 'bg-amber-400' : 'bg-muted-foreground/50'}`} aria-hidden />
+          <div className="flex-1 min-w-0 space-y-0.5">
+            <p className="font-medium truncate">{r.project}</p>
+            <p className="text-xs text-muted-foreground">
+              {r.appName} · {r.dockerInstanceName ?? r.dockerInstanceId} · {r.source === 'snapshot' ? 'removed' : 'last deployed'} {new Date(r.at).toLocaleString()}
+              {r.source === 'history' && ' · from deploy history'}
+              {r.hostPorts.length > 0 && ` · ports ${r.hostPorts.join(', ')}`}
+            </p>
+            <p className="text-xs flex items-center gap-1">
+              <Database className="h-3 w-3" />
+              {r.volumes == null
+                ? <span className="text-muted-foreground">Couldn't check the host for its volumes</span>
+                : r.volumes.length
+                  ? <span className="text-emerald-400">Data still on host: <span className="font-mono">{r.volumes.join(', ')}</span></span>
+                  : <span className="text-amber-400">No volumes for it on the host</span>}
+            </p>
+            {r.routes.length > 0 && <p className="text-xs text-muted-foreground">Routes: {r.routes.join(', ')}</p>}
+            {r.blocked && <p className="text-xs text-amber-400">{r.blocked}</p>}
+          </div>
+          {canWrite && (
+            <div className="flex gap-1 shrink-0">
+              <Button size="sm" variant="outline" disabled={!!busy || !!r.blocked} onClick={() => restore(r)}>
+                {busy === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />} Restore
               </Button>
-            )}
-            <Button variant="ghost" size="icon" aria-label="Refresh schema"
-              title="Re-read the repo compose to pick up new variables"
-              onClick={onRefreshSchema}>
-              <FileCog className="h-4 w-4" />
-            </Button>
-            <Button variant="ghost" size="icon" aria-label="Remove app"
-              disabled={busy === 'rm' || deployments.length > 0}
-              title={deployments.length > 0 ? 'Remove its deployments first' : 'Remove app'}
-              onClick={() => act('rm', () => api.delete(`/api/replicator/apps/${app.id}`))}>
-              <Trash2 className="h-4 w-4 text-destructive" />
-            </Button>
-          </div>
-        )}
-      </CardHeader>
-      {expanded && (
-        <CardContent id={detailsId} className="pt-0 space-y-3">
-          <div className="pl-6">
-          <CardDescription className="flex items-center gap-2">
-            {app.compose
-              ? <><FileText className="h-3.5 w-3.5" /> Pasted compose <span className="opacity-60">· runs prebuilt images, Docker hosts only</span></>
-              : <><GitBranch className="h-3.5 w-3.5" /> {app.gitUrl}<span className="opacity-60">@{app.gitRef}</span></>}
-          </CardDescription>
-          <p className="text-xs text-muted-foreground mt-1">
-            {app.variables.length} variables · {ports} port{ports === 1 ? '' : 's'} · {secrets} secret{secrets === 1 ? '' : 's'}
-            {app.usesGeneratedCompose && <span className="text-amber-400" title="The repo has no docker-compose.yml; Cerebro generates one at deploy time. Docker hosts only."> · generated compose</span>}
-          </p>
-          </div>
-          {deployments.length === 0 ? (
-            <p className="text-xs text-muted-foreground pl-6">Not deployed anywhere yet.</p>
-          ) : (
-          <div className="rounded-lg border border-border/60 divide-y divide-border/60">
-            {deployments.map((d) => (
-              <div key={d.id} className={`px-3 py-2 text-sm ${isHeld(d) ? 'bg-destructive/5' : ''}`}>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="font-medium truncate flex items-center gap-2">
-                      {d.project}
-                      {d.targetKind === 'ecs' && (
-                        <span className="rounded-full bg-sky-400/15 text-sky-400 px-2 py-0.5 text-[0.6rem] font-semibold uppercase tracking-wide">ECS</span>
-                      )}
-                      {isInFlight(d) ? (
-                        <span className="text-xs text-amber-400 inline-flex items-center gap-1">
-                          <Loader2 className="h-3 w-3 animate-spin" /> {d.phase ?? d.status}
-                        </span>
-                      ) : (
-                        <span className={`text-xs ${STATUS_COLOR[d.status] ?? ''}`}>· {d.status}</span>
-                      )}
-                      {d.updateAvailable && !isInFlight(d) && !isHeld(d) && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 text-amber-400 px-2 py-0.5 text-[0.65rem] font-semibold"
-                          title={`Repo moved to ${d.availableCommit?.slice(0, 7) ?? '?'} — redeploy to update`}>
-                          <ArrowUpCircle className="h-3 w-3" /> update available
-                        </span>
-                      )}
-                    </p>
-                    <p className="text-xs text-muted-foreground truncate">
-                      {d.dockerInstanceName ?? d.dockerInstanceId}
-                      {d.targetKind !== 'ecs' && hostIps.get(d.dockerInstanceId) && (
-                        <span className="font-mono"> ({hostIps.get(d.dockerInstanceId)})</span>
-                      )}
-                      {d.targetKind === 'ecs'
-                        ? (d.ecs?.cluster ? ` · cluster ${d.ecs.cluster}` : '')
-                        : d.ports.map((p) => ` · ${p.hostPort}→${p.containerPort}`).join('')}
-                      {d.deployedCommit && ` · ${d.deployedCommit.slice(0, 7)}`}
-                      {extraCount(d) > 0 && ` · ${extraCount(d)} extra env`}
-                    </p>
-                    {d.lastMessage && d.status === 'error' && <p className="text-xs text-destructive truncate">{d.lastMessage}</p>}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {/* Read-only, so it stays available without replicator:write. */}
-                    <Button variant="ghost" size="icon" aria-label="View environment"
-                      title="See every variable this instance receives, and where each came from"
-                      onClick={() => onEnv(d)}><FileText className="h-4 w-4" /></Button>
-                    {canWrite && (
-                      <>
-                      {hasIngress && (
-                        <Button variant="ghost" size="icon" aria-label="Manage ingress" title="Expose via Cloudflare / NPM"
-                          disabled={isInFlight(d) || isHeld(d)} onClick={() => onIngress(d)}><Globe className="h-4 w-4" /></Button>
-                      )}
-                      <Button variant="ghost" size="icon" aria-label="Edit & redeploy" disabled={busy === d.id || isInFlight(d) || isHeld(d)}
-                        title="Edit values / secrets / ports / extra env, then redeploy"
-                        onClick={() => onEdit(d)}><Pencil className="h-4 w-4" /></Button>
-                      <Button variant={d.updateAvailable && !isHeld(d) ? 'default' : 'ghost'} size="icon" aria-label="Redeploy" disabled={busy === d.id || isInFlight(d) || isHeld(d)}
-                        title={d.updateAvailable ? 'Update available — pull latest & redeploy' : 'Pull latest & redeploy'}
-                        onClick={() => setConfirmUpdate(d)}>
-                        {busy === d.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCw className="h-4 w-4" />}
-                      </Button>
-                      <Button variant="ghost" size="icon" aria-label="Delete deployment" disabled={busy === d.id || isInFlight(d) || isHeld(d)}
-                        title={isHeld(d) ? 'Already scheduled for deletion' : 'Stop, remove & clean up secrets (after a short hold you can cancel)'}
-                        onClick={() => setConfirmDelete(d)}>
-                        <Trash2 className="h-4 w-4 text-destructive" />
-                      </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-                {isHeld(d) && (
-                  <DeleteHoldBanner d={d} fetchedAt={fetchedAt} canWrite={canWrite} busy={busy === d.id}
-                    onCancel={() => act(d.id, () => api.post(`/api/replicator/deployments/${d.id}/cancel-delete`))}
-                    onDeleteNow={() => {
-                      if (confirm(`Delete "${d.project}" now, skipping the rest of the hold? This can't be undone.`)) {
-                        void act(d.id, () => api.delete(`/api/replicator/deployments/${d.id}?now=true`));
-                      }
-                    }} />
-                )}
-                {d.ingress && d.ingress.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-1.5">
-                    {d.ingress.map((ing) => (
-                      <a key={ing.id} href={ing.url} target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-xs hover:bg-muted"
-                        title={`${ing.kind === 'cloudflare' ? 'Cloudflare tunnel' : 'NPM proxy'} → :${ing.hostPort}`}>
-                        <Globe className="h-3 w-3" /> {ing.hostname}<ExternalLink className="h-3 w-3 opacity-60" />
-                      </a>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
+              <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => forget(r)}>Forget</Button>
+            </div>
           )}
-        </CardContent>
-      )}
-      {confirmUpdate && (() => {
-        const d = confirmUpdate;
-        const where = d.targetKind === 'ecs'
-          ? (d.ecs?.cluster ? `ECS cluster ${d.ecs.cluster}` : 'ECS')
-          : (d.dockerInstanceName ?? d.dockerInstanceId);
-        const close = () => setConfirmUpdate(null);
-        return (
-          <Dialog open onClose={close} title={`Update ${d.project}?`}
-            footer={<>
-              <Button variant="ghost" onClick={close}>Cancel</Button>
-              <Button autoFocus onClick={() => {
-                close();
-                void act(d.id, () => api.post(`/api/replicator/deployments/${d.id}/redeploy`, { forceRebuild: true }));
-              }}><RotateCw className="h-4 w-4" /> Confirm</Button>
-            </>}>
-            <div className="space-y-2 text-sm">
-              <p>
-                You are about to update <span className="font-semibold">{d.project}</span>
-                {d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{where}</span>.
-              </p>
-              <p className="text-muted-foreground">
-                {app.compose
-                  ? 'Cerebro pulls the latest images and recreates the stack.'
-                  : `Cerebro pulls the latest from ${app.gitRef}${d.updateAvailable && d.availableCommit ? ` (${d.deployedCommit?.slice(0, 7) ?? '?'} → ${d.availableCommit.slice(0, 7)})` : ''}, rebuilds, and recreates the stack.`}
-                {' '}The app may be briefly unavailable while it restarts.
-              </p>
-              <p>Click <span className="font-semibold">Confirm</span> to proceed.</p>
-            </div>
-          </Dialog>
-        );
-      })()}
-      {confirmDelete && (() => {
-        const d = confirmDelete;
-        const where = d.targetKind === 'ecs'
-          ? (d.ecs?.cluster ? `ECS cluster ${d.ecs.cluster}` : 'ECS')
-          : (d.dockerInstanceName ?? d.dockerInstanceId);
-        const close = () => setConfirmDelete(null);
-        return (
-          <Dialog open onClose={close} title={`Delete ${d.project}?`}
-            footer={<>
-              <Button variant="ghost" autoFocus onClick={close}>Keep it</Button>
-              <Button variant="destructive" onClick={() => {
-                close();
-                void act(d.id, () => api.delete<ReplicatorDeleteResult>(`/api/replicator/deployments/${d.id}`));
-              }}><Timer className="h-4 w-4" /> Schedule deletion</Button>
-            </>}>
-            <div className="space-y-2 text-sm">
-              <p>
-                You are about to delete <span className="font-semibold">{d.project}</span>
-                {d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{where}</span>.
-                This stops the stack and removes its routes. Its data volumes stay on the host, and you can put it back later from Recently removed.
-              </p>
-              <p className="text-muted-foreground">
-                Nothing is removed right away. The deployment is held for <span className="font-semibold text-foreground">3 minutes</span> with
-                a countdown on its row, and you can <span className="font-semibold text-foreground">Cancel</span> any time before it runs out.
-              </p>
-            </div>
-          </Dialog>
-        );
-      })()}
-    </Card>
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -2913,8 +3167,10 @@ function envKindLabel(env?: PortainerEnvironmentInfo): string {
   return env.address ? `remote, ${env.address}` : 'remote';
 }
 
-function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy, onAdopt, onAdoptMany, setErr }: {
+function PortainerImportDialog({ gitSecrets, initialStack, onClose, onRegistered, onDeployCopy, onAdopt, onAdoptMany, setErr }: {
   gitSecrets: SecretSummary[];
+  /** Open straight on this stack's review (from the Import tab), instead of the list. */
+  initialStack?: PortainerStackSummary;
   onClose: () => void;
   onRegistered: () => void;
   onDeployCopy: (app: ReplicatorApp, prefill: DeployPrefill) => void;
@@ -2947,7 +3203,10 @@ function PortainerImportDialog({ gitSecrets, onClose, onRegistered, onDeployCopy
     try { setList(await api.get<PortainerStackList>('/api/replicator/import/portainer/stacks')); }
     catch (e) { setLocalErr(e instanceof ApiError ? e.message : 'Could not read Portainer.'); setList({ stacks: [], errors: [], noConnectors: false }); }
   }
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    if (initialStack) void open(initialStack, '');
+  }, []);
 
   async function putBack(r: PortainerAdoptRun) {
     setBusy(true); setLocalErr(null);

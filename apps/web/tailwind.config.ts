@@ -37,6 +37,11 @@ export default {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        surface: {
+          DEFAULT: 'hsl(var(--surface))',
+          strip: 'hsl(var(--surface-strip))',
+          border: 'hsl(var(--surface-border))',
+        },
         sidebar: {
           DEFAULT: 'hsl(var(--sidebar))',
           foreground: 'hsl(var(--sidebar-foreground))',
@@ -51,6 +56,7 @@ export default {
         sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
       },
       boxShadow: {
+        panel: '0 1px 0 hsl(0 0% 100% / 0.04) inset, 0 10px 30px -8px rgb(0 0 0 / 0.45)',
         glow: '0 0 0 1px hsl(var(--primary) / 0.3), 0 0 24px -4px hsl(var(--primary) / 0.35)',
       },
       keyframes: {
