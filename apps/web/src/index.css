@@ -30,6 +30,10 @@
     --sidebar: 224 32% 6%;
     --sidebar-foreground: 210 30% 88%;
     --radius: 0.7rem;
+    /* Raised panels: a step lighter than the page so content reads in layers. */
+    --surface: 222 30% 13%;
+    --surface-strip: 222 28% 16%;
+    --surface-border: 222 24% 24%;
   }
 
   .light {
@@ -53,6 +57,9 @@
     --sidebar: 222 47% 11%;
     --sidebar-foreground: 210 30% 88%;
     --radius: 0.7rem;
+    --surface: 0 0% 100%;
+    --surface-strip: 210 40% 97%;
+    --surface-border: 214 32% 86%;
   }
 
   * {
