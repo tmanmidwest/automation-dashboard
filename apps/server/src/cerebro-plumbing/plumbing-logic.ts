@@ -239,3 +239,47 @@ export function shortDigest(d: string | null | undefined): string | null {
   const s = at >= 0 ? d.slice(at + 1) : d;
   return s.replace(/^sha256:/, '').slice(0, 12) || null;
 }
+
+/** One host whose socket proxy has a newer image in its registry. */
+export interface PendingProxyUpdate {
+  instanceId: string;
+  host: string;
+  image: string;
+  proxyName: string;
+  local: string | null | undefined;
+  remote: string;
+}
+
+/**
+ * Which pending proxy updates are new since the last notice, and what to remember next.
+ * `notified` maps instanceId → the newer digest the person was already told about.
+ * Hosts that were checked and no longer have an update are forgotten (so a later image
+ * notifies again); hosts that could not be checked keep their entry.
+ */
+export function freshProxyUpdates(
+  pending: PendingProxyUpdate[],
+  notified: Record<string, string>,
+  checked: Set<string>,
+): { fresh: PendingProxyUpdate[]; remember: Record<string, string> } {
+  const remember: Record<string, string> = {};
+  for (const [id, digest] of Object.entries(notified)) if (!checked.has(id)) remember[id] = digest;
+  for (const p of pending) remember[p.instanceId] = p.remote;
+  return { fresh: pending.filter((p) => notified[p.instanceId] !== p.remote), remember };
+}
+
+/** One notice for every host with a new proxy image, instead of one per host per hour. */
+export function proxyUpdateNotice(fresh: PendingProxyUpdate[]): { title: string; body: string; dedupeKey: string } {
+  const hosts = [...fresh].sort((a, b) => a.host.localeCompare(b.host));
+  const images = [...new Set(hosts.map((p) => p.image))];
+  const title = hosts.length === 1
+    ? `New socket proxy image for ${hosts[0].host}`
+    : `New socket proxy image for ${hosts.length} hosts`;
+  const lines = hosts.map((p) => `• ${p.host}: ${p.proxyName} ${shortDigest(p.local) ?? 'unknown'} → ${shortDigest(p.remote) ?? 'new'}`);
+  const body =
+    `${images.join(', ')} has a newer image than the proxy Cerebro reaches ${hosts.length === 1 ? 'this host' : 'these hosts'} through:\n\n` +
+    `${lines.join('\n')}\n\n` +
+    'Open Docker Fleet → Cerebro plumbing to check it with a test proxy and update it safely. ' +
+    'You will not be told about this image again; a later image sends one new notice.';
+  const dedupeKey = `plumbing-update:${[...new Set(hosts.map((p) => p.remote))].sort().join(',')}`;
+  return { title, body, dedupeKey };
+}

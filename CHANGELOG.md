@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs an hour later, a repeated one runs once. Times in the web app and in alerts and run logs follow
   the same zone. Existing schedules keep the clock times you picked. See docs/time-zone.md.
 ### Fixed
+- **No more hourly flood of "New socket proxy image" emails.** The hourly Cerebro plumbing check
+  sent one email per host every hour (its 5-minute dedupe never covered an hourly check, and it
+  reset on restart), so 9 hosts meant 9 emails an hour. It now sends ONE email listing every host
+  with the new image, once per image, remembered across restarts. A later image sends one new notice.
 - **Portainer connector side panel no longer slides straight back out.** The connector had no
   detail view, so clicking a stack or environment opened the panel and closed it on the error.
   Stacks now show status, environment, source, env variable names (values hidden) and the compose;

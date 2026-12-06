@@ -528,7 +528,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   {
     key: 'docker.plumbing_update_available',
     label: 'Socket proxy update available',
-    description: 'A newer image exists for the Docker socket proxy Cerebro reaches a host through. Checked hourly; sent once per new image while the Cerebro plumbing policy is "Notify". Update it from Docker Fleet → Cerebro plumbing, which tests it first.',
+    description: 'A newer image exists for the Docker socket proxy Cerebro reaches a host through. Checked hourly; one email lists every host with the new image, sent once per image (remembered across restarts) while the Cerebro plumbing policy is "Notify". Update it from Docker Fleet → Cerebro plumbing, which tests it first.',
     category: 'Docker',
     defaultSeverity: 'info',
     defaultEnabled: true,
