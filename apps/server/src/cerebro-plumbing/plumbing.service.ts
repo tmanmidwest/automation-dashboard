@@ -28,7 +28,7 @@ import {
   PLUMBING_ROLE_LABEL,
   type LifelineCandidate,
 } from '../connectors/docker/cerebro-lifeline';
-import { canaryEndpoint, shortDigest } from './plumbing-logic';
+import { canaryEndpoint, freshProxyUpdates, proxyUpdateNotice, shortDigest, type PendingProxyUpdate } from './plumbing-logic';
 import { guardedProxyUpdate, type HandoffResult } from './proxy-handoff';
 import { AgentRegistryService } from '../fabric/agent-registry.service';
 import { endpointHost, matchAgent, type MatchAgent, type MatchResult } from './agent-match';
@@ -44,6 +44,8 @@ const COMPOSE_PROJECT = 'com.docker.compose.project';
 const RESCUE_AGENTS_KEY = 'plumbing.rescueAgents';
 /** instanceId → the proxy container last seen there, so a rescue knows its name while the host is unreachable. */
 const KNOWN_PROXIES_KEY = 'plumbing.knownProxies';
+/** instanceId → newer proxy digest the person was already emailed about. */
+const NOTIFIED_KEY = 'plumbing.notifiedImages';
 /** First agent version with the proxy-rescue command. */
 const RESCUE_MIN_AGENT = '0.11.0';
 
@@ -335,10 +337,17 @@ export class PlumbingService implements OnModuleInit {
 
   // ── Background: notify + sweep ──────────────────────────────────
 
-  /** Hourly: tell the person about new proxy images (policy "notify") and remove stale test proxies. */
+  /**
+   * Hourly: tell the person about new proxy images (policy "notify") and remove stale
+   * test proxies. All hosts go in ONE notice, and each host's new image is told once:
+   * the digest already reported is remembered in settings, so neither the next hour
+   * nor a Cerebro restart repeats it.
+   */
   @Interval(60 * 60_000)
   async hourly(): Promise<void> {
     const policy = await this.policy();
+    const pending: PendingProxyUpdate[] = [];
+    const checked = new Set<string>();
     for (const inst of await this.dockerInstances()) {
       try {
         const a = await this.access(inst.id);
@@ -350,16 +359,21 @@ export class PlumbingService implements OnModuleInit {
         if (!proxy) continue;
         const c = containers.find((x) => x.Id === proxy.id)!;
         const u = await this.updateState(a.primary, c);
-        if (u.available !== true) continue;
-        await this.notifications.dispatchAlert('docker.plumbing_update_available', {
-          title: `New socket proxy image for ${inst.name}`,
-          body: `${c.Image} has a newer image (${shortDigest(u.remote)}) than ${proxy.name} runs (${shortDigest(u.local)}). This is the proxy Cerebro reaches ${inst.name} through. Open Docker Fleet → Cerebro plumbing to check it with a test proxy and update it safely.`,
-          dedupeKey: `plumbing-update:${inst.id}:${u.remote}`,
-        }).catch(() => undefined);
+        if (u.available === null || u.available === undefined) continue; // couldn't tell: keep what we knew
+        checked.add(inst.id);
+        if (u.available !== true || !u.remote) continue;
+        pending.push({ instanceId: inst.id, host: inst.name, image: c.Image ?? '', proxyName: proxy.name, local: u.local, remote: u.remote });
       } catch (err) {
         await this.logging.debug('plumbing', `[${inst.name}] hourly check skipped: ${errMsg(err)}`);
       }
     }
+    if (policy !== 'notify') return;
+    const notified = (await this.settings.get<Record<string, string>>(NOTIFIED_KEY)) ?? {};
+    const { fresh, remember } = freshProxyUpdates(pending, notified, checked);
+    if (fresh.length) {
+      await this.notifications.dispatchAlert('docker.plumbing_update_available', proxyUpdateNotice(fresh)).catch(() => undefined);
+    }
+    await this.settings.set(NOTIFIED_KEY, remember).catch((e) => this.warn(`Could not save proxy notices: ${errMsg(e)}`));
   }
 
   private async sweepCanaries(instanceId: string, api: DockerApi, containers: DockerContainer[]): Promise<void> {
