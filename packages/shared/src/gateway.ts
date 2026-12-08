@@ -328,6 +328,15 @@ export interface GatewayCallView {
   errorText: string | null;
 }
 
+/** GET /api/gateway/endpoints/:id/stats: the last 24 hours. */
+export interface GatewayEndpointStats {
+  calls: number;
+  denied: number;
+  errors: number;
+  /** Median reply time of allowed tool calls, ms; null with none. */
+  medianMs: number | null;
+}
+
 export interface GatewayCallPage {
   items: GatewayCallView[];
   /** Pass as `before` for the next (older) page; null at the end. */
@@ -416,6 +425,39 @@ export interface GatewayCallerOptions {
 export interface GatewayCallersView extends GatewayCallerOptions {
   grants: GatewayGrantView[];
   clients: GatewayClientView[];
+}
+
+/** An app that can call an endpoint right now: an OAuth sign-in, an API token or a machine
+ *  client (GET /api/gateway/endpoints/:id/connections). */
+export type GatewayConnectionKind = 'oauth' | 'api_token' | 'machine';
+
+export interface GatewayConnectionView {
+  /** Stable key for the list. */
+  key: string;
+  kind: GatewayConnectionKind;
+  /** The app's name (OAuth client name, token name). */
+  appName: string;
+  /** The person it acts for (machine clients: the user it acts as). */
+  userEmail: string | null;
+  /** e.g. "Signed in with Cerebro", "API token cbro_ab12…". */
+  detail: string;
+  /** Not limited to this endpoint: Disconnect also ends it on the others. */
+  anyEndpoint: boolean;
+  connectedAt: string | null;
+  lastActiveAt: string | null;
+  /** What to send back to disconnect it. */
+  ref: GatewayDisconnectInput;
+}
+
+/** POST /api/gateway/endpoints/:id/connections/disconnect */
+export interface GatewayDisconnectInput {
+  kind: GatewayConnectionKind;
+  userId?: string;
+  clientId?: string;
+  /** OAuth: the resource path the sign-in is bound to; '' = not bound (any endpoint). */
+  resource?: string;
+  tokenId?: string;
+  grantId?: string;
 }
 
 /** What the consent screen shows about a gateway endpoint the client asks for. */

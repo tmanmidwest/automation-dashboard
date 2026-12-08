@@ -45,6 +45,7 @@ import { ComputerSettings } from '@/pages/settings/Computer';
 import { Agents } from '@/pages/settings/Agents';
 import { AgentEditor } from '@/pages/settings/AgentEditor';
 import { Gateway } from '@/pages/Gateway';
+import { GatewayEndpoint } from '@/pages/GatewayEndpoint';
 import { ZumaSettings } from '@/pages/settings/ZumaSettings';
 import { TimeZoneSettings } from '@/pages/settings/TimeZone';
 
@@ -161,6 +162,7 @@ function Router() {
       <Route path="/settings/agents/:id" element={<Protected><RequirePerm perm="agents:manage"><AgentEditor /></RequirePerm></Protected>} />
       <Route path="/settings/mcp-servers" element={<Navigate to="/gateway" replace />} />
       <Route path="/gateway" element={<Protected><RequirePerm perm="gateway:read"><Gateway /></RequirePerm></Protected>} />
+      <Route path="/gateway/endpoints/:slug" element={<Protected><RequirePerm perm="gateway:read"><GatewayEndpoint /></RequirePerm></Protected>} />
       <Route path="/settings/zuma" element={<Protected><RequirePerm perm="agents:manage"><ZumaSettings /></RequirePerm></Protected>} />
       <Route path="/account" element={<Protected><Account /></Protected>} />
       {/* Users, Logs and About used to be top-level; old links redirect to their Settings home. */}

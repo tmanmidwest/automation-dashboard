@@ -7,6 +7,7 @@ import type {
   GatewayBindingView,
   GatewayCallDecision,
   GatewayCallPage,
+  GatewayEndpointStats,
   GatewayCallView,
   GatewayEndpointInput,
   GatewayEndpointView,
@@ -295,7 +296,11 @@ export class GatewayEndpointsService {
     targetId?: string;
     decision?: string;
     tool?: string;
+    /** Caller: matches the email, or the token / client id, exactly or in part. */
+    caller?: string;
     before?: string;
+    /** Only calls at or after this time. */
+    since?: string;
     limit?: number;
   }): Promise<GatewayCallPage> {
     const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 500);
@@ -304,14 +309,50 @@ export class GatewayEndpointsService {
     if (q.targetId) where.targetId = q.targetId;
     if (q.decision === 'allowed' || q.decision === 'denied' || q.decision === 'error') where.decision = q.decision;
     if (q.tool) where.toolName = { contains: q.tool, mode: 'insensitive' };
+    if (q.caller?.trim()) {
+      const c = q.caller.trim();
+      where.OR = [
+        { userEmail: { contains: c, mode: 'insensitive' } },
+        { principalId: c },
+        { clientId: { contains: c, mode: 'insensitive' } },
+      ];
+    }
+    const at: Prisma.DateTimeFilter = {};
     if (q.before) {
       const d = new Date(q.before);
-      if (!Number.isNaN(d.getTime())) where.at = { lt: d };
+      if (!Number.isNaN(d.getTime())) at.lt = d;
     }
+    if (q.since) {
+      const d = new Date(q.since);
+      if (!Number.isNaN(d.getTime())) at.gte = d;
+    }
+    if (at.lt || at.gte) where.at = at;
     const rows = await this.prisma.gatewayCall.findMany({ where, orderBy: { at: 'desc' }, take: limit + 1 });
     const more = rows.length > limit;
     const items = rows.slice(0, limit).map(callView);
     return { items, nextBefore: more ? items[items.length - 1].at : null };
+  }
+
+  /** The endpoint page's one line of numbers: the last 24 hours. */
+  async dayStats(endpointId: string): Promise<GatewayEndpointStats> {
+    await this.rowPlain(endpointId);
+    const since = new Date(Date.now() - 86_400_000);
+    const [byDecision, latencies] = await Promise.all([
+      this.prisma.gatewayCall.groupBy({ by: ['decision'], where: { endpointId, at: { gte: since } }, _count: { _all: true } }),
+      this.prisma.gatewayCall.findMany({
+        where: { endpointId, at: { gte: since }, decision: 'allowed', method: 'tools/call', latencyMs: { not: null } },
+        select: { latencyMs: true },
+        orderBy: { latencyMs: 'asc' },
+        take: 5000,
+      }),
+    ]);
+    const n = (d: string) => byDecision.find((x) => x.decision === d)?._count._all ?? 0;
+    return {
+      calls: byDecision.reduce((a, x) => a + x._count._all, 0),
+      denied: n('denied'),
+      errors: n('error'),
+      medianMs: latencies.length ? (latencies[Math.floor(latencies.length / 2)].latencyMs ?? null) : null,
+    };
   }
 
   /** Nightly: drop call-log rows older than 30 days. */

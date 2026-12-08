@@ -4,6 +4,8 @@ import type {
   GatewayAccess,
   GatewayCallersView,
   GatewayClientView,
+  GatewayConnectionView,
+  GatewayDisconnectInput,
   GatewayGrantInput,
   GatewayGrantView,
   GatewayPrincipalType,
@@ -12,7 +14,7 @@ import type {
 import type { Request } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthService } from '../auth/auth.service';
-import { MCP_RESOURCE_PATH, AGENT_CATALOG_RESOURCE_PATH } from '../auth/oauth-token.service';
+import { MCP_RESOURCE_PATH, AGENT_CATALOG_RESOURCE_PATH, resourcePath } from '../auth/oauth-token.service';
 import { nameMatches } from './tool-resolution';
 
 const PRINCIPALS: GatewayPrincipalType[] = ['user', 'api_token', 'oauth_client'];
@@ -219,6 +221,152 @@ export class GatewayAccessService {
     }
     const n = await this.prisma.oAuthGrant.count({ where: { clientId: c.clientId, revokedAt: null } });
     return clientView(row, n);
+  }
+
+  // ── connected apps (endpoint page → Callers) ───────────────────
+
+  /**
+   * Apps that can call this endpoint right now: OAuth sign-ins with a live refresh token bound
+   * to the endpoint (or to no resource, for people with a grant here), API tokens that reach
+   * it, and machine clients with an active grant.
+   */
+  async connections(endpointId: string): Promise<GatewayConnectionView[]> {
+    const ep = await this.prisma.gatewayEndpoint.findUnique({ where: { id: endpointId } });
+    if (!ep) throw new NotFoundException('Endpoint not found');
+    const paths = new Set([`/gw/${ep.slug}/mcp`, ...(ep.builtIn ? [MCP_RESOURCE_PATH] : [])]);
+    const now = new Date();
+    const [grants, refresh, tokens, signouts, lastCalls] = await Promise.all([
+      this.prisma.gatewayGrant.findMany({ where: { endpointId, revokedAt: null } }),
+      this.prisma.oAuthRefreshToken.findMany({ where: { expiresAt: { gt: now } }, select: { userId: true, clientId: true, resource: true, createdAt: true, revokedAt: true, expiresAt: true } }),
+      this.prisma.apiToken.findMany({ where: { revokedAt: null }, include: { user: true } }),
+      this.prisma.oAuthSignout.findMany(),
+      this.prisma.gatewayCall.groupBy({ by: ['principalType', 'principalId', 'userId'], where: { endpointId }, _max: { at: true } }),
+    ]);
+    const live = grants.filter((g) => isActive(g));
+    const userGrant = new Set(live.filter((g) => g.principalType === 'user').map((g) => g.principalId));
+    const tokenGrant = new Set(live.filter((g) => g.principalType === 'api_token').map((g) => g.principalId));
+    const last = (type: string, principalId: string, userId?: string) => {
+      let at: Date | null = null;
+      for (const c of lastCalls) {
+        if (c.principalType !== type || c.principalId !== principalId || (userId && c.userId !== userId)) continue;
+        if (c._max.at && (!at || c._max.at > at)) at = c._max.at;
+      }
+      return at?.toISOString() ?? null;
+    };
+
+    // OAuth sign-ins, one per user + client + resource.
+    type Sess = { userId: string; clientId: string; resource: string; first: Date; live: boolean };
+    const sessions = new Map<string, Sess>();
+    const cutoff = (userId: string, clientId: string, resource: string) =>
+      signouts.find((x) => x.userId === userId && x.clientId === clientId && x.resource === resource)?.before ?? null;
+    for (const r of refresh) {
+      const path = resourcePath(r.resource);
+      if (path ? !paths.has(path) : !userGrant.has(r.userId)) continue;
+      const resource = path ?? '';
+      const cut = cutoff(r.userId, r.clientId, resource);
+      if (cut && r.createdAt <= cut) continue; // before the last disconnect
+      const k = `${r.userId}|${r.clientId}|${resource}`;
+      const s = sessions.get(k) ?? { userId: r.userId, clientId: r.clientId, resource, first: r.createdAt, live: false };
+      if (r.createdAt < s.first) s.first = r.createdAt;
+      if (!r.revokedAt && r.expiresAt > now) s.live = true;
+      sessions.set(k, s);
+    }
+    const liveSessions = [...sessions.values()].filter((s) => s.live);
+    const userIds = new Set(liveSessions.map((s) => s.userId));
+    for (const g of live) if (g.actAsUserId) userIds.add(g.actAsUserId);
+    const clientIds = new Set([...liveSessions.map((s) => s.clientId), ...live.filter((g) => g.principalType === 'oauth_client').map((g) => g.principalId)]);
+    const [users, clients] = await Promise.all([
+      this.prisma.user.findMany({ where: { id: { in: [...userIds] } }, select: { id: true, email: true } }),
+      this.prisma.oAuthClient.findMany({ where: { clientId: { in: [...clientIds] } }, select: { clientId: true, name: true } }),
+    ]);
+    const email = new Map(users.map((u) => [u.id, u.email]));
+    const clientName = new Map(clients.map((c) => [c.clientId, c.name]));
+
+    const out: GatewayConnectionView[] = liveSessions.map((s) => ({
+      key: `oauth:${s.userId}:${s.clientId}:${s.resource}`,
+      kind: 'oauth',
+      appName: clientName.get(s.clientId) ?? s.clientId,
+      userEmail: email.get(s.userId) ?? null,
+      detail: s.resource ? 'Signed in with Cerebro' : 'Signed in with Cerebro, not limited to one endpoint',
+      anyEndpoint: !s.resource,
+      connectedAt: s.first.toISOString(),
+      lastActiveAt: last('oauth', s.clientId, s.userId),
+      ref: { kind: 'oauth', userId: s.userId, clientId: s.clientId, resource: s.resource },
+    }));
+
+    for (const t of tokens) {
+      if (t.expiresAt && t.expiresAt <= now) continue;
+      const scoped = !t.endpointIds.length || t.endpointIds.includes(endpointId);
+      if (!scoped || !(userGrant.has(t.userId) || tokenGrant.has(t.id))) continue;
+      out.push({
+        key: `token:${t.id}`,
+        kind: 'api_token',
+        appName: t.name,
+        userEmail: t.user.email,
+        detail: `API token cbro_${t.prefix}…`,
+        anyEndpoint: t.endpointIds.length !== 1,
+        connectedAt: t.createdAt.toISOString(),
+        lastActiveAt: last('token', t.id),
+        ref: { kind: 'api_token', tokenId: t.id },
+      });
+    }
+
+    for (const g of live.filter((x) => x.principalType === 'oauth_client')) {
+      out.push({
+        key: `machine:${g.id}`,
+        kind: 'machine',
+        appName: clientName.get(g.principalId) ?? g.principalId,
+        userEmail: g.actAsUserId ? (email.get(g.actAsUserId) ?? null) : null,
+        detail: 'Machine client (client credentials)',
+        anyEndpoint: false,
+        connectedAt: g.createdAt.toISOString(),
+        lastActiveAt: last('machine', g.principalId),
+        ref: { kind: 'machine', grantId: g.id },
+      });
+    }
+    const t = (v: string | null) => (v ? Date.parse(v) : 0);
+    return out.sort((a, b) => t(b.lastActiveAt) - t(a.lastActiveAt) || a.appName.localeCompare(b.appName));
+  }
+
+  /**
+   * Cut one connection off now. OAuth: revoke its refresh tokens and refuse any access token
+   * issued before now (OAuthSignout), so the app has to sign in again. API token: revoke the
+   * token (everywhere). Machine client: revoke its grant on this endpoint.
+   */
+  async disconnect(endpointId: string, input: GatewayDisconnectInput, actor: SessionUser): Promise<{ label: string }> {
+    const ep = await this.prisma.gatewayEndpoint.findUnique({ where: { id: endpointId } });
+    if (!ep) throw new NotFoundException('Endpoint not found');
+    const now = new Date();
+    if (input?.kind === 'oauth') {
+      const { userId, clientId } = input;
+      const resource = input.resource ?? '';
+      if (!userId || !clientId) throw new BadRequestException('Say which sign-in to disconnect.');
+      const allowed = new Set(['', `/gw/${ep.slug}/mcp`, ...(ep.builtIn ? [MCP_RESOURCE_PATH] : [])]);
+      if (!allowed.has(resource)) throw new BadRequestException('That sign-in is not for this endpoint.');
+      const rows = await this.prisma.oAuthRefreshToken.findMany({ where: { userId, clientId, revokedAt: null }, select: { id: true, resource: true } });
+      const ids = rows.filter((r) => (resourcePath(r.resource) ?? '') === resource).map((r) => r.id);
+      if (ids.length) await this.prisma.oAuthRefreshToken.updateMany({ where: { id: { in: ids } }, data: { revokedAt: now } });
+      await this.prisma.oAuthSignout.upsert({
+        where: { userId_clientId_resource: { userId, clientId, resource } },
+        create: { userId, clientId, resource, before: now, createdBy: actor.email },
+        update: { before: now, createdBy: actor.email },
+      });
+      const c = await this.prisma.oAuthClient.findUnique({ where: { clientId }, select: { name: true } });
+      return { label: c?.name ?? clientId };
+    }
+    if (input?.kind === 'api_token') {
+      const t = input.tokenId ? await this.prisma.apiToken.findUnique({ where: { id: input.tokenId } }) : null;
+      if (!t) throw new NotFoundException('Token not found');
+      if (!t.revokedAt) await this.prisma.apiToken.update({ where: { id: t.id }, data: { revokedAt: now } });
+      return { label: t.name };
+    }
+    if (input?.kind === 'machine') {
+      const g = input.grantId ? await this.prisma.gatewayGrant.findUnique({ where: { id: input.grantId } }) : null;
+      if (!g || g.endpointId !== endpointId || g.principalType !== 'oauth_client') throw new NotFoundException('Grant not found');
+      if (!g.revokedAt) await this.prisma.gatewayGrant.update({ where: { id: g.id }, data: { revokedAt: now } });
+      return { label: g.principalId };
+    }
+    throw new BadRequestException('Unknown connection kind.');
   }
 
   /** Limit an API token to some endpoints (empty = any its owner has a grant on). */

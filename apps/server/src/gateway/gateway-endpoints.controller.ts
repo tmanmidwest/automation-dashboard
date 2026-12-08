@@ -3,6 +3,7 @@ import type {
   GatewayBindingInput,
   GatewayCallPage,
   GatewayEndpointInput,
+  GatewayEndpointStats,
   GatewayEndpointView,
   GatewayResolvedTool,
   GatewayToolSettingInput,
@@ -37,6 +38,12 @@ export class GatewayEndpointsController {
   @RequirePermissions('gateway:read')
   get(@Param('id') id: string): Promise<GatewayEndpointView> {
     return this.endpoints.get(id);
+  }
+
+  @Get('endpoints/:id/stats')
+  @RequirePermissions('gateway:read')
+  stats(@Param('id') id: string): Promise<GatewayEndpointStats> {
+    return this.endpoints.dayStats(id);
   }
 
   /** Every tool on the endpoint, as the signed-in user would see it, hidden ones marked. */
@@ -118,10 +125,12 @@ export class GatewayEndpointsController {
     @Query('targetId') targetId?: string,
     @Query('decision') decision?: string,
     @Query('tool') tool?: string,
+    @Query('caller') caller?: string,
     @Query('before') before?: string,
+    @Query('since') since?: string,
     @Query('limit') limit?: string,
   ): Promise<GatewayCallPage> {
-    return this.endpoints.calls({ endpointId, targetId, decision, tool, before, limit: limit ? Number(limit) : undefined });
+    return this.endpoints.calls({ endpointId, targetId, decision, tool, caller, before, since, limit: limit ? Number(limit) : undefined });
   }
 
   private record(user: SessionUser, action: string, target: string, meta: Record<string, unknown>) {
