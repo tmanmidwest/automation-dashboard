@@ -1,9 +1,10 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Param, Post, Put, Query } from '@nestjs/common';
 import type {
   GatewayBindingInput,
   GatewayCallPage,
   GatewayEndpointInput,
   GatewayEndpointStats,
+  GatewayHistory,
   GatewaySettings,
   GatewayEndpointView,
   GatewayResolvedTool,
@@ -135,20 +136,44 @@ export class GatewayEndpointsController {
 
   @Get('calls')
   @RequirePermissions('gateway:read')
-  calls(
-    @Query('endpointId') endpointId?: string,
-    @Query('targetId') targetId?: string,
-    @Query('decision') decision?: string,
-    @Query('tool') tool?: string,
-    @Query('caller') caller?: string,
-    @Query('before') before?: string,
-    @Query('since') since?: string,
-    @Query('limit') limit?: string,
-  ): Promise<GatewayCallPage> {
-    return this.endpoints.calls({ endpointId, targetId, decision, tool, caller, before, since, limit: limit ? Number(limit) : undefined });
+  calls(@Query() q: Record<string, string | undefined>): Promise<GatewayCallPage> {
+    return this.endpoints.calls(callQuery(q));
+  }
+
+  /** The same filters as /calls, as a CSV download (at most 50,000 rows). */
+  @Get('calls.csv')
+  @RequirePermissions('gateway:read')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', 'attachment; filename="gateway-calls.csv"')
+  callsCsv(@Query() q: Record<string, string | undefined>): Promise<string> {
+    return this.endpoints.callsCsv(callQuery(q));
+  }
+
+  @Get('endpoints/:id/history')
+  @RequirePermissions('gateway:read')
+  history(@Param('id') id: string, @Query() q: Record<string, string | undefined>): Promise<GatewayHistory> {
+    return this.endpoints.history(id, { range: q.range, tz: q.tz, tool: q.tool, callerKey: q.callerKey, decision: q.decision });
   }
 
   private record(user: SessionUser, action: string, target: string, meta: Record<string, unknown>) {
     return this.audit.record({ actorId: user.id, actorEmail: user.email, action, target, meta }).catch(() => undefined);
   }
+}
+
+function callQuery(q: Record<string, string | undefined>) {
+  const one = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+  return {
+    endpointId: one(q.endpointId),
+    targetId: one(q.targetId),
+    decision: one(q.decision),
+    tool: one(q.tool),
+    toolExact: one(q.toolExact),
+    caller: one(q.caller),
+    callerKey: one(q.callerKey),
+    q: one(q.q),
+    toolsOnly: q.toolsOnly === '1' || q.toolsOnly === 'true',
+    before: one(q.before),
+    since: one(q.since),
+    limit: one(q.limit) ? Number(q.limit) : undefined,
+  };
 }

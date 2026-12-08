@@ -312,7 +312,10 @@ target, outcome and tool; each endpoint shows calls, refusals and failures over 
 
 - `GET /api/gateway/endpoints[/:id]`, `GET /api/gateway/endpoints/:id/tools`,
   `GET /api/gateway/calls?endpointId&targetId&decision&tool&caller&since&before&limit`,
-  `GET /api/gateway/endpoints/:id/stats` (last 24 hours: calls, refused, failed, median reply) (`gateway:read`)
+  `GET /api/gateway/endpoints/:id/stats` (last 24 hours: calls, refused, failed, median reply),
+  `GET /api/gateway/endpoints/:id/history?range=24h|7d|30d|90d|all&tz&tool&callerKey` (buckets, totals,
+  tools, callers), `GET /api/gateway/calls.csv` (same filters as /calls plus `toolExact`, `callerKey`, `q`,
+  `toolsOnly`, `decision=problems`; at most 50,000 rows) (`gateway:read`)
 - `POST /api/gateway/endpoints`, `PUT|DELETE /api/gateway/endpoints/:id`,
   `POST /api/gateway/endpoints/:id/bindings`, `PUT|DELETE /api/gateway/endpoints/:id/bindings/:bindingId`,
   `PUT /api/gateway/endpoints/:id/tools` (array of per-tool settings; a setting back at the
@@ -326,9 +329,11 @@ All session-only. Audit: `gateway.endpoint_create|update|delete`,
 Clicking an endpoint on the Endpoints tab opens `/gateway/endpoints/<slug>`: a header (name,
 health, URL, on/off switch) and tabs **Overview** (24-hour numbers, recent calls, targets,
 connect snippets), **Tools** (tools and attached targets), **Callers** (connected apps and
-grants), **Activity** (this endpoint's call log: tool, caller, outcome and time range filters, a
-Live switch that refreshes every 5 s, rows expand to caller, address, sizes and the argument
-preview) and **Settings** (the endpoint's fields, Delete).
+grants), **Activity** (this endpoint's call history: pick 24 hours, 7, 30 or 90 days (or all kept days when
+retention is longer); tool calls per hour or per day in the browser's time zone, where clicking a
+bar narrows to it; the most-called tools with their refusals, failures and commonest reason, and
+the callers, each clickable as a filter; the matching calls grouped by day, with search, "only
+refused or failed", tool-list requests on or off, Live, and Export CSV) and **Settings** (the endpoint's fields, Delete).
 
 **Connected apps** lists what can call the endpoint right now: OAuth sign-ins with a live
 refresh token bound to it (or bound to nothing, for people with a grant), API tokens that reach

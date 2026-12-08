@@ -8,6 +8,8 @@ import type {
   GatewayCallDecision,
   GatewayCallPage,
   GatewayEndpointStats,
+  GatewayHistory,
+  GatewayHistoryRange,
   GatewaySettings,
   GatewayCallView,
   GatewayEndpointInput,
@@ -320,6 +322,14 @@ export class GatewayEndpointsService {
     tool?: string;
     /** Caller: matches the email, or the token / client id, exactly or in part. */
     caller?: string;
+    /** Exact exposed tool name (history's Tools list). */
+    toolExact?: string;
+    /** `<principalType>:<principalId>[:<userId>]` from the history's Callers list. */
+    callerKey?: string;
+    /** Free text: tool, caller email, client id or error. */
+    q?: string;
+    /** Only tools/call (leave out tools/list and the like). */
+    toolsOnly?: boolean;
     before?: string;
     /** Only calls at or after this time. */
     since?: string;
@@ -330,6 +340,7 @@ export class GatewayEndpointsService {
     if (q.endpointId) where.endpointId = q.endpointId;
     if (q.targetId) where.targetId = q.targetId;
     if (q.decision === 'allowed' || q.decision === 'denied' || q.decision === 'error') where.decision = q.decision;
+    if (q.decision === 'problems') where.decision = { in: ['denied', 'error'] };
     if (q.tool) where.toolName = { contains: q.tool, mode: 'insensitive' };
     if (q.caller?.trim()) {
       const c = q.caller.trim();
@@ -339,6 +350,20 @@ export class GatewayEndpointsService {
         { clientId: { contains: c, mode: 'insensitive' } },
       ];
     }
+    const and: Prisma.GatewayCallWhereInput[] = [];
+    if (q.toolExact) where.toolName = q.toolExact;
+    if (q.toolsOnly) where.method = 'tools/call';
+    if (q.callerKey) and.push(callerWhere(q.callerKey));
+    if (q.q?.trim()) {
+      const t = q.q.trim();
+      and.push({ OR: [
+        { toolName: { contains: t, mode: 'insensitive' } },
+        { userEmail: { contains: t, mode: 'insensitive' } },
+        { clientId: { contains: t, mode: 'insensitive' } },
+        { errorText: { contains: t, mode: 'insensitive' } },
+      ] });
+    }
+    if (and.length) where.AND = and;
     const at: Prisma.DateTimeFilter = {};
     if (q.before) {
       const d = new Date(q.before);
@@ -353,6 +378,136 @@ export class GatewayEndpointsService {
     const more = rows.length > limit;
     const items = rows.slice(0, limit).map(callView);
     return { items, nextBefore: more ? items[items.length - 1].at : null };
+  }
+
+  /**
+   * Tool calls on one endpoint over a range: per hour (24h) or per day in `tz`, totals, the
+   * most-called tools and the callers. `tool` / `callerKey` narrow everything but their own list.
+   */
+  async history(endpointId: string, q: { range?: string; tz?: string; tool?: string; callerKey?: string; decision?: string }): Promise<GatewayHistory> {
+    await this.rowPlain(endpointId);
+    const range: GatewayHistoryRange = (['24h', '7d', '30d', '90d', 'all'] as const).find((r) => r === q.range) ?? '30d';
+    const { callRetentionDays } = await this.getSettings();
+    const tz = validTz(q.tz) ? q.tz! : 'UTC';
+    const bucket: 'hour' | 'day' = range === '24h' ? 'hour' : 'day';
+    const now = new Date();
+    const days = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : range === 'all' ? callRetentionDays : 1;
+    const from = new Date(now.getTime() - days * 86_400_000);
+
+    const base: Prisma.GatewayCallWhereInput = { endpointId, method: 'tools/call', at: { gte: from } };
+    if (q.decision === 'allowed' || q.decision === 'denied' || q.decision === 'error') base.decision = q.decision;
+    const byTool: Prisma.GatewayCallWhereInput = q.tool ? { toolName: q.tool } : {};
+    const byCaller: Prisma.GatewayCallWhereInput = q.callerKey ? callerWhere(q.callerKey) : {};
+    const all: Prisma.GatewayCallWhereInput = { AND: [base, byTool, byCaller] };
+
+    // "at" is a UTC timestamp without zone. Hours: truncate in UTC. Days: local midnight in tz.
+    const bucketExpr = bucket === 'hour'
+      ? Prisma.sql`(date_trunc('hour', "at") AT TIME ZONE 'UTC')`
+      : Prisma.sql`(date_trunc('day', ("at" AT TIME ZONE 'UTC') AT TIME ZONE ${tz}) AT TIME ZONE ${tz})`;
+    const conds: Prisma.Sql[] = [Prisma.sql`"endpointId" = ${endpointId}`, Prisma.sql`"method" = 'tools/call'`, Prisma.sql`"at" >= ${from}`];
+    if (base.decision) conds.push(Prisma.sql`"decision" = ${base.decision as string}`);
+    if (q.tool) conds.push(Prisma.sql`"toolName" = ${q.tool}`);
+    if (q.callerKey) {
+      const [type, id, user] = splitCallerKey(q.callerKey);
+      conds.push(Prisma.sql`"principalType" = ${type}`);
+      conds.push(id === null ? Prisma.sql`"principalId" IS NULL` : Prisma.sql`"principalId" = ${id}`);
+      if (user) conds.push(Prisma.sql`"userId" = ${user}`);
+    }
+    const [series, byDecision, latencies, toolGroups, toolReasons, callerGroups] = await Promise.all([
+      this.prisma.$queryRaw<{ b: Date; decision: string; n: bigint }[]>(Prisma.sql`
+        SELECT ${bucketExpr} AS b, "decision", count(*) AS n
+        FROM "GatewayCall" WHERE ${Prisma.join(conds, ' AND ')} GROUP BY 1, 2`),
+      this.prisma.gatewayCall.groupBy({ by: ['decision'], where: all, _count: { _all: true } }),
+      this.prisma.gatewayCall.findMany({ where: { AND: [all, { decision: 'allowed', latencyMs: { not: null } }] }, select: { latencyMs: true }, orderBy: { latencyMs: 'asc' }, take: 20000 }),
+      this.prisma.gatewayCall.groupBy({ by: ['toolName', 'decision'], where: { AND: [base, byCaller] }, _count: { _all: true } }),
+      this.prisma.gatewayCall.groupBy({ by: ['toolName', 'denyReason', 'errorText'], where: { AND: [base, byCaller, { decision: { not: 'allowed' } }] }, _count: { _all: true } }),
+      this.prisma.gatewayCall.groupBy({ by: ['principalType', 'principalId', 'userId', 'userEmail', 'clientId'], where: { AND: [base, byTool] }, _count: { _all: true } }),
+    ]);
+
+    // Every bucket in the range, zeros included.
+    const counts = new Map<number, { ok: number; refused: number; failed: number }>();
+    for (const r of series) {
+      const k = new Date(r.b).getTime();
+      const c = counts.get(k) ?? { ok: 0, refused: 0, failed: 0 };
+      const n = Number(r.n);
+      if (r.decision === 'denied') c.refused += n; else if (r.decision === 'error') c.failed += n; else c.ok += n;
+      counts.set(k, c);
+    }
+    const starts = bucketStarts(from, now, bucket, tz);
+    const buckets = starts.map((t) => ({ start: new Date(t).toISOString(), ...(counts.get(t) ?? { ok: 0, refused: 0, failed: 0 }) }));
+
+    const n = (d: string) => byDecision.find((x) => x.decision === d)?._count._all ?? 0;
+    const tools = new Map<string, { name: string; calls: number; refused: number; failed: number; reason: string | null; reasonN: number }>();
+    for (const g of toolGroups) {
+      const name = g.toolName ?? '(unknown)';
+      const t = tools.get(name) ?? { name, calls: 0, refused: 0, failed: 0, reason: null, reasonN: 0 };
+      t.calls += g._count._all;
+      if (g.decision === 'denied') t.refused += g._count._all;
+      if (g.decision === 'error') t.failed += g._count._all;
+      tools.set(name, t);
+    }
+    for (const g of toolReasons) {
+      const t = tools.get(g.toolName ?? '(unknown)');
+      if (t && g._count._all > t.reasonN) { t.reasonN = g._count._all; t.reason = g.denyReason ?? (g.errorText ? g.errorText.slice(0, 120) : null); }
+    }
+
+    const clientIds = [...new Set(callerGroups.map((g) => g.clientId).filter((x): x is string => !!x))];
+    const tokenIds = [...new Set(callerGroups.filter((g) => g.principalType === 'token' && g.principalId).map((g) => g.principalId!))];
+    const [clients, tokens] = await Promise.all([
+      this.prisma.oAuthClient.findMany({ where: { clientId: { in: clientIds } }, select: { clientId: true, name: true } }),
+      this.prisma.apiToken.findMany({ where: { id: { in: tokenIds } }, select: { id: true, name: true } }),
+    ]);
+    const clientName = new Map(clients.map((c) => [c.clientId, c.name]));
+    const tokenName = new Map(tokens.map((t) => [t.id, t.name]));
+    const callers = new Map<string, { key: string; label: string; detail: string; calls: number }>();
+    for (const g of callerGroups) {
+      const key = [g.principalType, g.principalId ?? '', g.principalType === 'oauth' ? (g.userId ?? '') : ''].join(':').replace(/:$/, '');
+      const c = callers.get(key) ?? {
+        key,
+        label:
+          g.principalType === 'oauth' ? clientName.get(g.clientId ?? '') ?? 'OAuth app'
+          : g.principalType === 'token' ? tokenName.get(g.principalId ?? '') ?? 'API token'
+          : g.principalType === 'machine' ? clientName.get(g.principalId ?? '') ?? 'Machine client'
+          : 'Signed-in session',
+        detail: [g.userEmail, g.principalType === 'token' ? 'API token' : g.principalType === 'machine' ? 'machine client' : null].filter(Boolean).join(' · ') || 'unknown',
+        calls: 0,
+      };
+      c.calls += g._count._all;
+      callers.set(key, c);
+    }
+
+    return {
+      range,
+      bucket,
+      from: from.toISOString(),
+      to: now.toISOString(),
+      buckets,
+      totals: {
+        calls: byDecision.reduce((a, x) => a + x._count._all, 0),
+        refused: n('denied'),
+        failed: n('error'),
+        medianMs: latencies.length ? (latencies[Math.floor(latencies.length / 2)].latencyMs ?? null) : null,
+      },
+      tools: [...tools.values()].sort((a, b) => b.calls - a.calls).slice(0, 25).map(({ reasonN: _n, ...t }) => t),
+      callers: [...callers.values()].sort((a, b) => b.calls - a.calls).slice(0, 25),
+      retentionDays: callRetentionDays,
+    };
+  }
+
+  /** CSV of the calls matching the filters, newest first, at most 50,000 rows. */
+  async callsCsv(q: Parameters<GatewayEndpointsService['calls']>[0]): Promise<string> {
+    const head = ['time', 'endpoint', 'method', 'tool', 'upstream_tool', 'outcome', 'reason', 'caller', 'principal_type', 'client_id', 'ip', 'latency_ms', 'bytes_in', 'bytes_out', 'error'];
+    const lines = [head.join(',')];
+    let before: string | undefined = q.before;
+    for (let i = 0; i < 100 && lines.length <= 50_000; i++) {
+      const page = await this.calls({ ...q, before, limit: 500 });
+      for (const c of page.items) {
+        lines.push([c.at, c.endpointSlug, c.method, c.toolName, c.upstreamTool, c.decision, c.denyReason, c.userEmail, c.principalType, c.clientId, c.ip, c.latencyMs, c.reqBytes, c.resBytes, c.errorText].map(csvCell).join(','));
+      }
+      if (!page.nextBefore) break;
+      before = page.nextBefore;
+    }
+    return lines.join('\n') + '\n';
   }
 
   /** The endpoint page's one line of numbers: the last 24 hours. */
@@ -485,6 +640,60 @@ function bindingView(b: BindingRow): GatewayBindingView {
     enabled: b.enabled,
     order: b.order,
   };
+}
+
+/** `<type>:<principalId>[:<userId>]` → its parts ('' principalId = none). */
+function splitCallerKey(key: string): [string, string | null, string | null] {
+  const [type = '', id = '', user = ''] = key.split(':');
+  return [type, id || null, user || null];
+}
+
+function callerWhere(key: string): Prisma.GatewayCallWhereInput {
+  const [type, id, user] = splitCallerKey(key);
+  return { principalType: type, principalId: id, ...(user ? { userId: user } : {}) };
+}
+
+function validTz(tz: string | undefined): boolean {
+  if (!tz || tz.length > 64 || !/^[A-Za-z0-9_+\-/]+$/.test(tz)) return false;
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; }
+}
+
+/** Starts of each hour or local day from `from` to `to` (as epoch ms, matching date_trunc in `tz`). */
+function bucketStarts(from: Date, to: Date, bucket: 'hour' | 'day', tz: string): number[] {
+  const out: number[] = [];
+  if (bucket === 'hour') {
+    const h = 3_600_000;
+    for (let t = Math.floor(from.getTime() / h) * h; t <= to.getTime(); t += h) out.push(t);
+    return out;
+  }
+  // Local midnight in tz for each calendar day touched by the range.
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const seen = new Set<string>();
+  for (let t = from.getTime(); t <= to.getTime() + 86_400_000; t += 3_600_000) {
+    if (t > to.getTime()) break;
+    const d = fmt.format(new Date(t));
+    if (seen.has(d)) continue;
+    seen.add(d);
+    out.push(localMidnight(d, tz));
+  }
+  return out;
+}
+
+/** Epoch ms of 00:00 on calendar day `ymd` (YYYY-MM-DD) in `tz`. */
+function localMidnight(ymd: string, tz: string): number {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const guess = Date.UTC(y, m - 1, d);
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(guess));
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value);
+  const asLocal = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'));
+  return guess - (asLocal - guess);
+}
+
+function csvCell(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  let s = String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; // no formulas when opened in a spreadsheet
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 function callView(c: GatewayCall): GatewayCallView {

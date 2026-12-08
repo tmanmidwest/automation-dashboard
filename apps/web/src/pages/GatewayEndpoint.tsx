@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ChevronLeft, Loader2, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { ChevronLeft, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
   GatewayBindingInput,
   GatewayBindingView,
@@ -19,10 +19,10 @@ import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { ago, panelCls, rowCls, stripCls } from './gateway/ui';
-import { CallRow, RetentionSetting } from './gateway/ActivityTab';
+import { CallRow } from './gateway/ActivityTab';
+import { HistoryPanel } from './gateway/HistoryPanel';
 import { GrantDialog, grantToForm, newGrant } from './gateway/CallersTab';
 import {
   ConnectSection,
@@ -178,7 +178,7 @@ export function GatewayEndpoint() {
         />
       )}
       {tab === 'callers' && <CallersPanel e={e} canManage={canManage} />}
-      {tab === 'activity' && <ActivityPanel e={e} />}
+      {tab === 'activity' && <HistoryPanel e={e} />}
       {tab === 'settings' && (
         <SettingsPanel e={e} canManage={canManage}
           onSaved={(next) => { setE(next); if (next.slug !== slug) navigate(`/gateway/endpoints/${next.slug}?tab=settings`, { replace: true }); }}
@@ -431,106 +431,6 @@ function CallersPanel({ e, canManage }: { e: GatewayEndpointView; canManage: boo
       {callers && (
         <GrantDialog form={form} setForm={setForm} data={callers} endpoints={endpoints} onSaved={() => { setForm(null); void load(); }} />
       )}
-    </div>
-  );
-}
-
-// ── Activity ────────────────────────────────────────────────────────
-
-const RANGES: { id: string; label: string; hours: number | null }[] = [
-  { id: '1h', label: 'Last hour', hours: 1 },
-  { id: '24h', label: 'Last 24 hours', hours: 24 },
-  { id: '7d', label: 'Last 7 days', hours: 24 * 7 },
-  { id: '30d', label: 'Last 30 days', hours: 24 * 30 },
-  { id: 'all', label: 'Everything kept', hours: null },
-];
-const selCls = 'h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
-
-function ActivityPanel({ e }: { e: GatewayEndpointView }) {
-  const [decision, setDecision] = useState('');
-  const [range, setRange] = useState('24h');
-  const [tool, setTool] = useState('');
-  const [caller, setCaller] = useState('');
-  const [live, setLive] = useState(false);
-  const [page, setPage] = useState<GatewayCallPage | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [targets, setTargets] = useState<GatewayTargetView[]>([]);
-  useEffect(() => { api.get<GatewayTargetView[]>('/api/gateway/targets').then(setTargets).catch(() => undefined); }, []);
-
-  const query = useMemo(() => (before?: string) => {
-    const q = new URLSearchParams({ limit: '100', endpointId: e.id });
-    if (decision) q.set('decision', decision);
-    if (tool.trim()) q.set('tool', tool.trim());
-    if (caller.trim()) q.set('caller', caller.trim());
-    const hours = RANGES.find((r) => r.id === range)?.hours;
-    if (hours) q.set('since', new Date(Date.now() - hours * 3_600_000).toISOString());
-    if (before) q.set('before', before);
-    return `/api/gateway/calls?${q.toString()}`;
-  }, [e.id, decision, tool, caller, range]);
-
-  async function load() {
-    setErr(null);
-    try { setPage(await api.get<GatewayCallPage>(query())); }
-    catch (x) { setErr(errText(x, 'Failed to load activity.')); setPage({ items: [], nextBefore: null }); }
-  }
-  async function more() {
-    if (!page?.nextBefore) return;
-    setLoadingMore(true);
-    try {
-      const next = await api.get<GatewayCallPage>(query(page.nextBefore));
-      setPage({ items: [...page.items, ...next.items], nextBefore: next.nextBefore });
-    } finally { setLoadingMore(false); }
-  }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { void load(); }, [decision, range]);
-  useEffect(() => {
-    if (!live) return;
-    const t = setInterval(() => { void load(); }, 5000);
-    return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live, query]);
-
-  return (
-    <div className="space-y-4">
-      <div className={panelCls}>
-        <form onSubmit={(ev) => { ev.preventDefault(); void load(); }}
-          className="flex flex-wrap items-center gap-2 px-5 py-3 bg-surface-strip border-b border-surface-border rounded-t-2xl">
-          <Input className="h-9 flex-1 min-w-[9rem]" value={tool} onChange={(ev) => setTool(ev.target.value)} placeholder="Tool" aria-label="Tool" />
-          <Input className="h-9 flex-1 min-w-[9rem]" value={caller} onChange={(ev) => setCaller(ev.target.value)} placeholder="Caller (email)" aria-label="Caller" />
-          <select className={selCls} value={decision} onChange={(ev) => setDecision(ev.target.value)} aria-label="Outcome">
-            <option value="">Any outcome</option>
-            <option value="allowed">OK</option>
-            <option value="denied">Refused</option>
-            <option value="error">Failed</option>
-          </select>
-          <select className={selCls} value={range} onChange={(ev) => setRange(ev.target.value)} aria-label="Time range">
-            {RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-          </select>
-          <label className="flex items-center gap-1.5 text-sm text-muted-foreground px-1">
-            <input type="checkbox" checked={live} onChange={(ev) => setLive(ev.target.checked)} /> Live
-          </label>
-          <Button type="submit" variant="outline"><RefreshCw className="h-4 w-4" /> Search</Button>
-        </form>
-        {err && <p className="px-5 py-3 text-sm text-destructive">{err}</p>}
-        {page === null ? (
-          <p className="px-5 py-4 text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>
-        ) : page.items.length === 0 ? (
-          <p className="px-5 py-8 text-sm text-muted-foreground text-center">No calls match.</p>
-        ) : (
-          <>
-            <div className="divide-y divide-surface-border/60">
-              {page.items.map((c) => <CallRow key={c.id} c={c} targetName={targets.find((t) => t.id === c.targetId)?.name} />)}
-            </div>
-            <div className="px-5 py-3 border-t border-surface-border flex items-center justify-between text-xs text-muted-foreground">
-              <span>{page.items.length} call{page.items.length === 1 ? '' : 's'} shown · calls are kept <RetentionSetting /></span>
-              {page.nextBefore && (
-                <Button size="sm" variant="outline" onClick={() => void more()} disabled={loadingMore}>{loadingMore && <Loader2 className="h-4 w-4 animate-spin" />} Older calls</Button>
-              )}
-            </div>
-          </>
-        )}
-      </div>
     </div>
   );
 }
