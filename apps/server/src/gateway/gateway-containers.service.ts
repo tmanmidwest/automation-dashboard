@@ -13,7 +13,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 import { ConnectorInstanceService } from '../connectors/connector-instance.service';
 import { DockerStackService } from '../connectors/docker/docker-stack.service';
-import { runSsh } from '../connectors/docker/docker-ssh';
+import { runSsh, shellQuote } from '../connectors/docker/docker-ssh';
 import { dockerTargetFrom, type DockerTarget } from '../app-replicator/docker-target';
 import { slug, toDotenv } from '../app-replicator/deploy-target';
 import { PortAllocatorService } from '../app-replicator/port-allocator.service';
@@ -198,7 +198,7 @@ export class GatewayContainersService {
     const spec = containerSpec(await this.targets.get(id));
     if (!spec) throw new NotFoundException('This target is not a container target.');
     const host = await this.hostFor(spec.dockerInstanceId);
-    const res = await runSsh(this.stacks.withHostPin(host).ssh, `docker logs --tail 300 ${spec.project} 2>&1`);
+    const res = await runSsh(this.stacks.withHostPin(host).ssh, `docker logs --tail 300 ${shellQuote(spec.project)} 2>&1`);
     const lines = (res.stdout || res.stderr || '').slice(-60_000);
     return { lines: res.code === 0 ? lines : `Could not read the logs: ${lines.trim() || `exit ${res.code}`}`, at: new Date().toISOString() };
   }
