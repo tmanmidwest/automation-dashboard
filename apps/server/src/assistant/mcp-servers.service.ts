@@ -479,7 +479,10 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   async startSignIn(id: string, userEmail: string, origin: string): Promise<{ url: string }> {
     const row = await this.get(id);
     if (row.authType !== 'oauth_user') throw new BadRequestException('This target does not use "OAuth: sign in".');
-    const base = (process.env.APP_URL || origin).replace(/\/+$/, '');
+    const raw = process.env.APP_URL || origin;
+    let end = raw.length;
+    while (end > 0 && raw.charCodeAt(end - 1) === 47) end--; // trailing '/', no regex: origin comes from the Host header
+    const base = raw.slice(0, end);
     const redirectUrl = `${base}/api/gateway/targets/oauth/callback`;
     const state = randomBytes(24).toString('base64url');
     let url: URL | null = null;
