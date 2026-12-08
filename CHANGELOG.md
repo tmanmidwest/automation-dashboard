@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **MCP Gateway, part 6: `/mcp` joins the gateway** (docs/mcp-gateway.md). Cerebro's original MCP
+  address now serves the built-in endpoint, so grants, the Activity log, rate limits and the
+  confirm gate apply there too, and machine clients with a grant can use it. Everyone who had an
+  API token or MCP sign-in gets a grant in the upgrade, so existing clients keep working.
+  Migration `0073_gateway_mcp_alias`; `GATEWAY_MCP_ALIAS=off` restores the old `/mcp`.
 - **MCP Gateway, part 5b: run stdio MCP servers in containers** (docs/mcp-gateway.md). Add a
   target with **Run it in a container**, pick a Docker host and give the `npx` / `uvx` command
   and any API keys. Cerebro deploys it behind a bridge on that host, which only Cerebro can call,

@@ -5,6 +5,14 @@ Cursor, scripts), replacing the Saviynt Gateway. You create **endpoints** (virtu
 each with its own URL), attach **targets** (Cerebro's own tools, or upstream MCP servers), choose
 which tools each endpoint exposes, and give **callers** grants on endpoints.
 
+**Quick start.** Every client connects to an endpoint URL, `https://<cerebro>/gw/<slug>/mcp`.
+The built-in `cerebro` endpoint (Cerebro's own tools) is also at the old address,
+`https://<cerebro>/mcp`. Apps that support MCP sign-in (Claude, Claude Code, Gemini CLI) need
+only the URL; anything else uses an API token. In both cases the caller needs a grant on the
+endpoint (MCP Gateway → Callers). To offer another MCP server's tools, add it under Targets
+(by URL, with OAuth sign-in if it needs one, or as a stdio server Cerebro runs in a container),
+approve its tools, and attach it to an endpoint.
+
 Design doc (v1, with the full data model, auth design and six-PR plan):
 https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 
@@ -13,10 +21,34 @@ https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 | 1 | Targets and tool pinning (migration `0068_gateway_targets`) | done (#119) |
 | 2 | Endpoints at `/gw/<slug>/mcp`, routing, per-call log (migration `0069_gateway_endpoints`) | done (#120) |
 | 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover (migration `0070_gateway_callers`) | done (#121) |
-| 4 | Health probes, alerts, Act Now cards (no migration) | #122 |
-| 5a | Upstream OAuth: Cerebro signs in to targets (migration `0071_gateway_upstream_oauth`) | 5a PR |
-| 5b | Stdio servers run in containers as targets (migration `0072_gateway_container_targets`) | this change |
-| 6 | `/mcp` becomes an alias of the built-in endpoint; docs | planned |
+| 4 | Health probes, alerts, Act Now cards (no migration) | done (#122) |
+| 5a | Upstream OAuth: Cerebro signs in to targets (migration `0071_gateway_upstream_oauth`) | done (#123) |
+| 5b | Stdio servers run in containers as targets (migration `0072_gateway_container_targets`) | done (#123) |
+| 6 | `/mcp` becomes an alias of the built-in endpoint; docs (migration `0073_gateway_mcp_alias`) | this change |
+
+## `/mcp` is the built-in endpoint (PR 6)
+
+`/mcp`, Cerebro's original MCP address, is now a second address of the built-in `cerebro`
+endpoint (`/gw/cerebro/mcp`). Both serve the same tools under the same names, through the same
+code, so everything the gateway does applies at `/mcp` too:
+
+- **Grants.** A caller needs a grant on the built-in endpoint, as at any endpoint. Migration
+  `0073` gives a `full` grant to every enabled user who had an active API token or OAuth sign-in
+  and no grant yet, so existing clients keep working after the upgrade. Their token's scopes
+  still decide which tools they get; `full` only means the grant doesn't narrow them further.
+- **Call log and limits.** Calls appear under MCP Gateway → Activity on the built-in endpoint;
+  its rate limit, result size cap, per-tool settings and confirm gate apply.
+- **Sign-in.** Tokens issued for `/mcp` (the old resource) are accepted at both addresses, and
+  the consent screen for a `/mcp` sign-in names the built-in endpoint and the user's grant.
+  `/.well-known/oauth-protected-resource` for `/mcp` is unchanged.
+- **Machine clients** (client_credentials) can now use `/mcp` with a grant that names a user to
+  act as; before, they were refused there.
+- **Turning the built-in endpoint off** turns `/mcp` off as well.
+
+Way back: set `GATEWAY_MCP_ALIAS=off` and restart to serve `/mcp` the old way (the credential's
+scopes only, no grant, no call log). `/gw/cerebro/mcp` is not affected. The old `McpController`
+is gone; `McpServerFactory` stays for that switch.
+
 
 ## Targets (PR 1)
 
@@ -367,3 +399,6 @@ Audit: `gateway.grant_created|updated|revoked`, `gateway.client_approved|denied`
 2. In Claude: Settings → Connectors → Add custom connector, URL
    `https://<cerebro>/gw/cerebro/mcp`, Connect, sign in, **Approve app and allow**.
 3. Check the calls arrive under MCP Gateway → Activity, then remove the Saviynt connector.
+4. Anything else that pointed at Saviynt or at `https://<cerebro>/mcp` keeps working: `/mcp` is
+   the same endpoint (PR 6). Remove the Saviynt Gateway's own Cerebro connection and its API
+   token (Settings → API tokens) once Activity shows nothing arriving through it.

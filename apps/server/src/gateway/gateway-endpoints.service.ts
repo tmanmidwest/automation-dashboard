@@ -84,6 +84,11 @@ export class GatewayEndpointsService {
     return this.prisma.gatewayEndpoint.findUnique({ where: { slug } });
   }
 
+  /** The built-in endpoint (`cerebro`), which `/mcp` is also an address of. */
+  async findBuiltIn(): Promise<GatewayEndpoint | null> {
+    return this.prisma.gatewayEndpoint.findFirst({ where: { builtIn: true }, orderBy: { createdAt: 'asc' } });
+  }
+
   async create(input: GatewayEndpointInput): Promise<GatewayEndpointView> {
     const data = cleanEndpoint(input, true);
     try {

@@ -14,6 +14,7 @@ import { GatewayContainersService } from './gateway-containers.service';
 import { ConnectorsModule } from '../connectors/connectors.module';
 import { AppReplicatorModule } from '../app-replicator/app-replicator.module';
 import { SettingsModule } from '../settings/settings.module';
+import { McpModule } from '../mcp/mcp.module';
 
 /**
  * MCP Gateway (docs/mcp-gateway.md). Targets and tool pinning (PR 1); endpoints, the
@@ -23,7 +24,7 @@ import { SettingsModule } from '../settings/settings.module';
  * LoggingService come from LoggingModule (global).
  */
 @Module({
-  imports: [AssistantModule, AuthModule, ToolsModule, NotificationsModule, ConnectorsModule, AppReplicatorModule, SettingsModule],
+  imports: [AssistantModule, AuthModule, ToolsModule, NotificationsModule, ConnectorsModule, AppReplicatorModule, SettingsModule, McpModule],
   controllers: [GatewayTargetsController, GatewayEndpointsController, GatewayMcpController, GatewayCallersController],
   providers: [GatewayEndpointsService, GatewayAccessService, GatewayHealthService, GatewayContainersService],
   exports: [GatewayEndpointsService, GatewayAccessService],

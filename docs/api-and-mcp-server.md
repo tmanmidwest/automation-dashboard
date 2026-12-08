@@ -86,7 +86,9 @@ permission enforcement downstream is untouched.
   caller holds the required scope. Tool set: `list_connectors`, `get_overview`,
   `get_connector_overview`, `list_resources` (`connectors:read`); `list_monitors`,
   `get_monitor`, `get_monitor_stats` (`monitors:read`). Files: `mcp/mcp.module.ts`,
-  `mcp/mcp.controller.ts` (`@All()`, `@Res()`, stateless transport per request),
+  `mcp/mcp.controller.ts` (`@All()`, `@Res()`, stateless transport per request; since MCP
+  Gateway PR 6, `/mcp` is served by `gateway/gateway-mcp.controller.ts` as the built-in
+  endpoint, see docs/mcp-gateway.md),
   `mcp/mcp-server.factory.ts`. New deps: `@modelcontextprotocol/sdk`, `zod` (server
   `dependencies`). No DB change. Verified via an in-memory client↔server round trip:
   scope-gating (7 tools full vs 3 monitors-only), tool output shapes, and error handling.
@@ -496,7 +498,8 @@ URLs and anything from the Secrets Vault are never included.
 ### Controls
 
 - Machine tokens are confined to `/api/v1/agents*` by the auth guard: any other route returns 403,
-  even ones that only need a signed-in user. `/mcp` rejects them too.
+  even ones that only need a signed-in user. Since MCP Gateway PR 6 they can use `/mcp` and
+  `/gw/<slug>/mcp` with a gateway grant that names a user to act as (docs/mcp-gateway.md).
 - Every request re-checks the client: disabling or deleting it, or changing its IP allowlist,
   takes effect on tokens already issued.
 - **IP allowlist** per machine client (single IPs or CIDRs, up to 100), checked at token issue and

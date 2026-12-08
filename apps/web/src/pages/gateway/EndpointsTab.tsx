@@ -308,6 +308,11 @@ function ConnectSection({ e }: { e: GatewayEndpointView }) {
         <code className="text-xs break-all flex-1">{url}</code>
         <CopyButton text={url} />
       </div>
+      {e.builtIn && (
+        <p className="text-xs text-muted-foreground">
+          Also at <code className="break-all">{window.location.origin}/mcp</code>, Cerebro's original MCP address: same tools, grants and Activity log.
+        </p>
+      )}
       <div className="flex flex-wrap gap-1">
         {(Object.keys(CLIENT_LABEL) as Client[]).map((c) => (
           <button key={c} type="button" onClick={() => setClient(c)}
