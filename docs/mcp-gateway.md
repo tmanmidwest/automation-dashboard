@@ -305,7 +305,7 @@ Every `tools/list` and `tools/call` (and every refused request) writes a `Gatewa
 upstream tool name), outcome (`allowed`, `denied` with a reason, `error` with the message),
 latency and sizes. Results are never stored; arguments only as a 2 KB preview with keys like
 `password`, `token`, `secret`, `apiKey` (and the tool's `redactKeys`) replaced by `[redacted]`.
-Rows older than 30 days are deleted nightly at 3:30. The **Activity** tab filters by endpoint,
+Rows older than the retention setting (default 90 days, 1 to 730, `GET|PUT /api/gateway/settings`, changed with the "change" link on the Activity tab; audit `gateway.settings_update`) are deleted nightly at 3:30. The **Activity** tab filters by endpoint,
 target, outcome and tool; each endpoint shows calls, refusals and failures over 24 hours.
 
 ### API

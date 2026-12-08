@@ -8,6 +8,7 @@ import type {
   GatewayCallDecision,
   GatewayCallPage,
   GatewayEndpointStats,
+  GatewaySettings,
   GatewayCallView,
   GatewayEndpointInput,
   GatewayEndpointView,
@@ -22,12 +23,13 @@ import { PrismaService } from '../prisma/prisma.service';
 import { toParameterSchema } from '../assistant/zod-to-schema';
 import { ToolCatalogService, type CatalogTool } from '../tools/tool-catalog.service';
 import { servedTools } from '../assistant/mcp-servers.service';
-import type { McpToolInfo } from '@cerebro/shared';
+import { GATEWAY_DEFAULT_CALL_RETENTION_DAYS, type McpToolInfo } from '@cerebro/shared';
+import { SettingsService } from '../settings/settings.service';
 import { resolveTools, sanitizeToolName, type CandidateTool, type ResolveBinding } from './tool-resolution';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const ALIAS = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$/;
-const CALL_RETENTION_DAYS = 30;
+const SETTINGS_KEY = 'gateway.settings';
 
 type BindingRow = GatewayEndpointTarget & { target: McpServer | null };
 type EndpointRow = GatewayEndpoint & { bindings: BindingRow[] };
@@ -53,7 +55,7 @@ export interface ResolvedEndpoint {
 
 /**
  * Gateway endpoints: virtual MCP servers at /gw/<slug>/mcp, each a set of bound targets with
- * per-tool exposure (docs/mcp-gateway.md). Also owns the call log (query + 30-day cleanup).
+ * per-tool exposure (docs/mcp-gateway.md). Also owns the call log (query + nightly cleanup after the configured number of days).
  */
 @Injectable()
 export class GatewayEndpointsService {
@@ -62,7 +64,27 @@ export class GatewayEndpointsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly catalog: ToolCatalogService,
+    private readonly settingsStore: SettingsService,
   ) {}
+
+  // ── gateway-wide settings ──────────────────────────────────────
+
+  async getSettings(): Promise<GatewaySettings> {
+    const raw = (await this.settingsStore.get<Partial<GatewaySettings>>(SETTINGS_KEY)) ?? {};
+    const days = Number(raw.callRetentionDays);
+    return { callRetentionDays: Number.isInteger(days) && days >= 1 && days <= 730 ? days : GATEWAY_DEFAULT_CALL_RETENTION_DAYS };
+  }
+
+  async setSettings(input: Partial<GatewaySettings>): Promise<GatewaySettings> {
+    const cur = await this.getSettings();
+    if (input.callRetentionDays !== undefined) {
+      const n = Number(input.callRetentionDays);
+      if (!Number.isInteger(n) || n < 1 || n > 730) throw new BadRequestException('Keep calls for 1 to 730 days.');
+      cur.callRetentionDays = n;
+    }
+    await this.settingsStore.set(SETTINGS_KEY, cur);
+    return cur;
+  }
 
   // ── endpoints ──────────────────────────────────────────────────
 
@@ -355,12 +377,13 @@ export class GatewayEndpointsService {
     };
   }
 
-  /** Nightly: drop call-log rows older than 30 days. */
+  /** Nightly: drop call-log rows older than the configured retention (default 90 days). */
   @Cron('0 30 3 * * *')
   async cleanupCalls(): Promise<number> {
-    const cutoff = new Date(Date.now() - CALL_RETENTION_DAYS * 86_400_000);
+    const { callRetentionDays } = await this.getSettings();
+    const cutoff = new Date(Date.now() - callRetentionDays * 86_400_000);
     const { count } = await this.prisma.gatewayCall.deleteMany({ where: { at: { lt: cutoff } } });
-    if (count) this.logger.log(`Removed ${count} gateway call-log rows older than ${CALL_RETENTION_DAYS} days.`);
+    if (count) this.logger.log(`Removed ${count} gateway call-log rows older than ${callRetentionDays} days.`);
     return count;
   }
 
