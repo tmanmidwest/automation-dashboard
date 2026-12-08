@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **MCP Gateway, part 2: endpoints** (MCP Gateway → **Endpoints**, docs/mcp-gateway.md). Create
+  virtual MCP servers, each with its own URL (`/gw/<name>/mcp`), attach targets to them (Cerebro's
+  own tools and any MCP server from the Targets tab), and pick which tools each one offers, under
+  which names, and which need `confirm: true`. Copy-paste connect snippets for Claude Code, Claude
+  Desktop, Cursor, Gemini CLI and curl. Per-endpoint instructions, rate limit and result size cap.
+  The new **Activity** tab lists every call through the gateway (who, which tool, refused or
+  failed and why), kept 30 days, with secrets removed from the argument preview. A built-in
+  `cerebro` endpoint offers Cerebro's tools like `/mcp` does. For now, connect with an admin
+  account's API token. Migration `0069_gateway_endpoints`.
 - **MCP Gateway, part 1: targets with tool pinning** (new sidebar page **MCP Gateway**,
   docs/mcp-gateway.md). The MCP servers your Computer agents use are now gateway targets. Each
   tool is pinned when you approve it: if a server adds a tool or rewrites one, it waits under

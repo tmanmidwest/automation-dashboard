@@ -153,6 +153,7 @@ model McpServer {
 
   toolRows      GatewayTargetTool[]
   healthSamples GatewayHealthSample[]
+  bindings      GatewayEndpointTarget[]
 }
 
 /// One tool a target advertises. `defHash` is the sha256 of its current definition; it is
@@ -190,6 +191,107 @@ model GatewayHealthSample {
   toolCount Int?
   error     String?
 
+  @@index([targetId, at])
+}
+
+/// A gateway endpoint: a virtual MCP server at `/gw/<slug>/mcp`, built from one or more
+/// targets and the tools chosen from them (docs/mcp-gateway.md). `builtIn` marks the `cerebro`
+/// endpoint that mirrors today's `/mcp`; it can't be deleted.
+model GatewayEndpoint {
+  id             String   @id @default(cuid())
+  slug           String   @unique
+  name           String
+  description    String?
+  enabled        Boolean  @default(true)
+  builtIn        Boolean  @default(false)
+  /// MCP server instructions sent to clients on initialize.
+  instructions   String?
+  /// 'prefixed' (`<alias>__<tool>`) | 'bare' (upstream names; collisions refused)
+  naming         String   @default("prefixed")
+  /// Upstream tools not marked read-only need a `confirm: true` argument.
+  confirmWrites  Boolean  @default(true)
+  /// Calls per minute per caller on this endpoint (0 = no limit).
+  rateLimitPerMin Int     @default(120)
+  /// Longest tool result returned, in bytes; longer results are cut with a note.
+  maxResultBytes Int      @default(200000)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  bindings GatewayEndpointTarget[]
+  tools    GatewayEndpointTool[]
+}
+
+/// A target attached to an endpoint. `kind` 'cerebro' = Cerebro's own tool catalog (no
+/// target row; runs as the caller with the caller's permissions); 'http' = an McpServer target.
+model GatewayEndpointTarget {
+  id         String          @id @default(cuid())
+  endpoint   GatewayEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  endpointId String
+  kind       String          @default("http")
+  target     McpServer?      @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  targetId   String?
+  /// Tool-name prefix in 'prefixed' naming; unique per endpoint.
+  alias      String
+  /// 'all' = every approved tool; 'selected' = only tools with an exposed GatewayEndpointTool row.
+  mode       String          @default("all")
+  enabled    Boolean         @default(true)
+  order      Int             @default(0)
+  createdAt  DateTime        @default(now())
+
+  tools GatewayEndpointTool[]
+
+  @@unique([endpointId, alias])
+  @@index([targetId])
+}
+
+/// Per-tool settings on an endpoint: whether it's exposed (in 'selected' mode, or to hide one
+/// in 'all' mode), a rename, a description override, and a forced confirm.
+model GatewayEndpointTool {
+  id                  String                @id @default(cuid())
+  endpoint            GatewayEndpoint       @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  endpointId          String
+  binding             GatewayEndpointTarget @relation(fields: [bindingId], references: [id], onDelete: Cascade)
+  bindingId           String
+  /// The tool's name on its target.
+  toolName            String
+  exposed             Boolean               @default(true)
+  nameOverride        String?
+  descriptionOverride String?
+  requireConfirm      Boolean               @default(false)
+
+  @@unique([bindingId, toolName])
+  @@index([endpointId])
+}
+
+/// One gateway request (tools/list or tools/call), allowed or not. Kept 30 days. Results are
+/// never stored; arguments only as a redacted preview.
+model GatewayCall {
+  id            String   @id @default(cuid())
+  at            DateTime @default(now())
+  endpointId    String
+  endpointSlug  String
+  targetId      String?
+  method        String
+  toolName      String?
+  upstreamTool  String?
+  principalType String
+  principalId   String?
+  userId        String?
+  userEmail     String?
+  clientId      String?
+  ip            String?
+  userAgent     String?
+  /// 'allowed' | 'denied' | 'error'
+  decision      String
+  denyReason    String?
+  latencyMs     Int?
+  reqBytes      Int?
+  resBytes      Int?
+  argsPreview   Json?
+  errorText     String?
+
+  @@index([at])
+  @@index([endpointId, at])
   @@index([targetId, at])
 }
 

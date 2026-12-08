@@ -1,0 +1,290 @@
+import { All, Controller, Param, Req, Res } from '@nestjs/common';
+import type { Request, Response } from 'express';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import type { GatewayEndpoint } from '@prisma/client';
+import type { SessionUser } from '@cerebro/shared';
+import { AuthService } from '../auth/auth.service';
+import { AuditService } from '../logging/audit.service';
+import { LoggingService } from '../logging/logging.service';
+import { McpServersService } from '../assistant/mcp-servers.service';
+import { GatewayEndpointsService, type RuntimeTool } from './gateway-endpoints.service';
+import { argsPreview, MinuteLimiter } from './tool-resolution';
+
+type ToolResult = { content: { type: string; text?: string; [k: string]: unknown }[]; isError?: boolean; structuredContent?: unknown };
+
+interface CallCtx {
+  endpoint: GatewayEndpoint;
+  user: SessionUser;
+  principalType: string;
+  principalId: string;
+  tokenId?: string;
+  clientId?: string;
+  ip: string | null;
+  userAgent: string | null;
+}
+
+/**
+ * The gateway's MCP endpoints, `/gw/<slug>/mcp` (docs/mcp-gateway.md, "Request path").
+ * Stateless Streamable HTTP: a fresh low-level MCP server per request, listing and calling
+ * the endpoint's resolved tools. Cerebro tools run in-process as the caller; upstream tools
+ * go through McpServersService (pinned definitions only).
+ *
+ * Who may connect (until per-caller grants arrive): the global auth guard has resolved the
+ * caller from a session, API token or OAuth token, and the caller's account role must hold
+ * `gateway:manage`. Cerebro's own tools stay limited to the credential's scopes.
+ */
+@Controller('gw')
+export class GatewayMcpController {
+  private readonly limiter = new MinuteLimiter();
+
+  constructor(
+    private readonly endpoints: GatewayEndpointsService,
+    private readonly targets: McpServersService,
+    private readonly auth: AuthService,
+    private readonly audit: AuditService,
+    private readonly logging: LoggingService,
+  ) {}
+
+  @All(':slug/mcp')
+  async handle(@Param('slug') slug: string, @Req() req: Request, @Res() res: Response): Promise<void> {
+    const user = req.user as SessionUser;
+    const body = req.body as { method?: string; id?: unknown } | undefined;
+    const method = typeof body?.method === 'string' ? body.method : req.method;
+    const ua = req.headers['user-agent'];
+    const endpoint = await this.endpoints.findBySlug(slug);
+
+    const principalId = req.apiTokenId ?? req.oauthClientId ?? user.id;
+    const ctx: CallCtx | null = endpoint
+      ? {
+          endpoint,
+          user,
+          principalType: req.apiTokenId ? 'token' : req.oauthClientId ? 'oauth' : (req.principalType ?? 'session'),
+          principalId,
+          tokenId: req.apiTokenId,
+          clientId: req.oauthClientId,
+          ip: req.ip ?? null,
+          userAgent: typeof ua === 'string' ? ua.slice(0, 200) : null,
+        }
+      : null;
+
+    if (!endpoint || !ctx) {
+      res.status(404).json({ error: `No gateway endpoint "${slug}".` });
+      return;
+    }
+    const deny = async (status: number, reason: string, message: string) => {
+      await this.log(ctx, { method, decision: 'denied', denyReason: reason, errorText: message });
+      this.logging.warn('gateway', `Refused ${method} on /gw/${slug}/mcp: ${message}`, { user: user.email, principal: ctx.principalType });
+      res.status(status).json({ jsonrpc: '2.0', id: body?.id ?? null, error: { code: -32001, message } });
+    };
+    if (!endpoint.enabled) return deny(403, 'endpoint_disabled', `The gateway endpoint "${slug}" is turned off.`);
+
+    // Account-level access: the person behind the credential must be allowed to use the gateway.
+    const account = await this.auth.buildSessionUser(user.id);
+    if (!account?.permissions.includes('gateway:manage')) {
+      return deny(403, 'no_access', 'Your account may not use the MCP gateway.');
+    }
+
+    const server = this.buildServer(ctx);
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on('close', () => {
+      transport.close().catch(() => undefined);
+      server.close().catch(() => undefined);
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  }
+
+  private buildServer(ctx: CallCtx): Server {
+    const { endpoint } = ctx;
+    const server = new Server(
+      { name: `cerebro-gw-${endpoint.slug}`, version: '1.0.0' },
+      { capabilities: { tools: {} }, ...(endpoint.instructions ? { instructions: endpoint.instructions } : {}) },
+    );
+
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const started = Date.now();
+      const { runtime } = await this.endpoints.resolve(endpoint, ctx.user);
+      const tools = [...runtime.entries()].map(([name, t]) => ({
+        name,
+        description: t.resolved.description,
+        inputSchema: t.inputSchema as { type: 'object'; [k: string]: unknown },
+        annotations: { readOnlyHint: t.resolved.readOnly, destructiveHint: t.resolved.destructive },
+      }));
+      await this.log(ctx, { method: 'tools/list', decision: 'allowed', latencyMs: Date.now() - started, resBytes: JSON.stringify(tools).length });
+      return { tools };
+    });
+
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const started = Date.now();
+      const name = request.params.name;
+      const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+      const reqBytes = JSON.stringify(args).length;
+      const base = { method: 'tools/call', toolName: name, reqBytes };
+
+      const refuse = async (reason: string, text: string, extra: Record<string, unknown> = {}): Promise<ToolResult> => {
+        await this.log(ctx, { ...base, ...extra, decision: 'denied', denyReason: reason, errorText: text, latencyMs: Date.now() - started });
+        return { isError: true, content: [{ type: 'text', text }] };
+      };
+
+      if (!this.limiter.allow(`${endpoint.id}:${ctx.principalId}`, endpoint.rateLimitPerMin)) {
+        return refuse('rate_limited', `Refused: more than ${endpoint.rateLimitPerMin} calls a minute on this endpoint. Wait a moment and retry.`);
+      }
+
+      const { runtime } = await this.endpoints.resolve(endpoint, ctx.user);
+      const tool = runtime.get(name);
+      if (!tool) return refuse('unknown_tool', `Unknown tool "${name}" on this endpoint.`);
+
+      const targetId = tool.binding.targetId;
+      const extra = { targetId, upstreamTool: tool.resolved.toolName, argsPreview: argsPreview(args, tool.cerebro?.redactKeys) };
+      const { confirm, ...rest } = args;
+      if (tool.resolved.confirm && confirm !== true) {
+        return refuse('needs_confirm', `Refused: "${name}" changes state. Re-call with confirm: true to proceed. (${tool.resolved.description.slice(0, 300)})`, extra);
+      }
+      // Pass `confirm` upstream only when the upstream tool declares it itself.
+      const upstreamArgs = tool.upstream && hasOwnConfirm(tool.upstream.inputSchema) ? args : rest;
+
+      try {
+        const result = tool.cerebro ? await this.runCerebro(ctx, tool, rest) : await this.runUpstream(ctx, tool, upstreamArgs);
+        const limited = limitResult(result, endpoint.maxResultBytes);
+        const resBytes = JSON.stringify(limited.content).length;
+        const errorText = limited.isError ? firstText(limited).slice(0, 1000) : null;
+        await this.log(ctx, { ...base, ...extra, decision: limited.isError ? 'error' : 'allowed', errorText, latencyMs: Date.now() - started, resBytes });
+        return limited;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await this.log(ctx, { ...base, ...extra, decision: 'error', errorText: message.slice(0, 1000), latencyMs: Date.now() - started });
+        this.logging.warn('gateway', `tool ${name} on /gw/${endpoint.slug}/mcp failed: ${message}`, { user: ctx.user.email });
+        return { isError: true, content: [{ type: 'text', text: `Error: ${message}` }] };
+      }
+    });
+
+    return server;
+  }
+
+  /** A Cerebro catalog tool, validated against its zod shape, run as the caller. */
+  private async runCerebro(ctx: CallCtx, tool: RuntimeTool, args: Record<string, unknown>): Promise<ToolResult> {
+    const t = tool.cerebro!;
+    const parsed = z.object(t.inputSchema).safeParse(args);
+    if (!parsed.success) {
+      return { isError: true, content: [{ type: 'text', text: `Invalid arguments: ${parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}` }] };
+    }
+    const data = await t.run(parsed.data as Record<string, unknown>);
+    if (t.kind === 'action') {
+      const meta: Record<string, unknown> = { ...(parsed.data as Record<string, unknown>) };
+      for (const key of t.redactKeys ?? []) delete meta[key];
+      const target = String(meta.resourceId ?? meta.monitorId ?? meta.ruleId ?? meta.operationId ?? meta.jobId ?? meta.instanceId ?? meta.deploymentId ?? meta.appId ?? '');
+      await this.audit
+        .record({
+          actorId: ctx.user.id,
+          actorEmail: ctx.user.email,
+          action: `mcp.${t.name}`,
+          target: target || null,
+          meta: { ...meta, via: 'gateway', endpoint: ctx.endpoint.slug, tokenId: ctx.tokenId, oauthClientId: ctx.clientId },
+        })
+        .catch(() => undefined);
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+  }
+
+  /** An upstream tool. State-changing calls go to the audit trail (names only, never args). */
+  private async runUpstream(ctx: CallCtx, tool: RuntimeTool, args: Record<string, unknown>): Promise<ToolResult> {
+    const targetId = tool.binding.targetId!;
+    const result = (await this.targets.callToolRaw(targetId, tool.resolved.toolName, args)) as ToolResult;
+    if (!tool.resolved.readOnly) {
+      await this.audit
+        .record({
+          actorId: ctx.user.id,
+          actorEmail: ctx.user.email,
+          action: 'gateway.call',
+          target: targetId,
+          meta: {
+            via: 'gateway',
+            endpoint: ctx.endpoint.slug,
+            tool: tool.resolved.exposedName,
+            upstreamTool: tool.resolved.toolName,
+            isError: result.isError === true,
+            tokenId: ctx.tokenId,
+            oauthClientId: ctx.clientId,
+          },
+        })
+        .catch(() => undefined);
+    }
+    return { content: Array.isArray(result.content) ? result.content : [], isError: result.isError === true, ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}) };
+  }
+
+  private async log(
+    ctx: CallCtx,
+    e: {
+      method: string;
+      decision: 'allowed' | 'denied' | 'error';
+      toolName?: string;
+      upstreamTool?: string;
+      targetId?: string | null;
+      denyReason?: string;
+      errorText?: string | null;
+      latencyMs?: number;
+      reqBytes?: number;
+      resBytes?: number;
+      argsPreview?: unknown;
+    },
+  ): Promise<void> {
+    await this.endpoints.logCall({
+      endpointId: ctx.endpoint.id,
+      endpointSlug: ctx.endpoint.slug,
+      targetId: e.targetId ?? null,
+      method: e.method.slice(0, 64),
+      toolName: e.toolName?.slice(0, 128) ?? null,
+      upstreamTool: e.upstreamTool ?? null,
+      principalType: ctx.principalType,
+      principalId: ctx.principalId,
+      userId: ctx.user.id,
+      userEmail: ctx.user.email,
+      clientId: ctx.clientId ?? null,
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+      decision: e.decision,
+      denyReason: e.denyReason ?? null,
+      latencyMs: e.latencyMs ?? null,
+      reqBytes: e.reqBytes ?? null,
+      resBytes: e.resBytes ?? null,
+      argsPreview: (e.argsPreview ?? undefined) as object | undefined,
+      errorText: e.errorText ?? null,
+    });
+  }
+}
+
+function hasOwnConfirm(schema: Record<string, unknown>): boolean {
+  const props = schema?.properties as Record<string, unknown> | undefined;
+  return !!props && Object.prototype.hasOwnProperty.call(props, 'confirm');
+}
+
+function firstText(r: ToolResult): string {
+  const t = r.content.find((c) => c.type === 'text');
+  return typeof t?.text === 'string' ? t.text : '';
+}
+
+/** Cuts text content so the whole result stays under `max` bytes, with a note saying so. */
+export function limitResult(r: ToolResult, max: number): ToolResult {
+  const size = JSON.stringify(r.content).length + (r.structuredContent !== undefined ? JSON.stringify(r.structuredContent).length : 0);
+  if (size <= max) return r;
+  let budget = max;
+  const content: ToolResult['content'] = [];
+  for (const c of r.content) {
+    if (budget <= 0) break;
+    if (c.type === 'text' && typeof c.text === 'string') {
+      const text = c.text.length > budget ? c.text.slice(0, budget) : c.text;
+      content.push({ ...c, text });
+      budget -= text.length;
+    } else {
+      const s = JSON.stringify(c).length;
+      if (s > budget) continue;
+      content.push(c);
+      budget -= s;
+    }
+  }
+  content.push({ type: 'text', text: `[Result cut to ${max.toLocaleString('en-US')} bytes by the gateway; it was ${size.toLocaleString('en-US')} bytes. Narrow the request to see the rest.]` });
+  return { content, isError: r.isError };
+}
