@@ -12,6 +12,7 @@ import { McpServersService, TargetUnavailableError } from '../assistant/mcp-serv
 import { GatewayEndpointsService, type RuntimeTool } from './gateway-endpoints.service';
 import { argsPreview, grantHides, MinuteLimiter } from './tool-resolution';
 import { GatewayAccessService } from './gateway-access.service';
+import { McpServerFactory } from '../mcp/mcp-server.factory';
 
 type ToolResult = { content: { type: string; text?: string; [k: string]: unknown }[]; isError?: boolean; structuredContent?: unknown };
 
@@ -38,8 +39,12 @@ interface CallCtx {
  * OAuth token or machine client, and the caller needs an active grant on the endpoint
  * (GatewayAccessService). The grant can narrow the tools further; Cerebro's own tools stay
  * limited to the credential's scopes.
+ *
+ * `/mcp` (PR 6) is an alias of the built-in endpoint: same tools, but with grants, the call log,
+ * health and the confirm gate of the gateway. `GATEWAY_MCP_ALIAS=off` puts back the old direct
+ * handler (scopes only, no grant needed) as a way back.
  */
-@Controller('gw')
+@Controller()
 export class GatewayMcpController {
   private readonly limiter = new MinuteLimiter();
 
@@ -49,15 +54,27 @@ export class GatewayMcpController {
     private readonly access: GatewayAccessService,
     private readonly audit: AuditService,
     private readonly logging: LoggingService,
+    private readonly legacy: McpServerFactory,
   ) {}
 
-  @All(':slug/mcp')
+  @All('gw/:slug/mcp')
   async handle(@Param('slug') slug: string, @Req() req: Request, @Res() res: Response): Promise<void> {
+    await this.serve(await this.endpoints.findBySlug(slug), `/gw/${slug}/mcp`, req, res);
+  }
+
+  /** `/mcp`: the built-in endpoint under its old address, so existing clients keep working. */
+  @All('mcp')
+  async handleAlias(@Req() req: Request, @Res() res: Response): Promise<void> {
+    if ((process.env.GATEWAY_MCP_ALIAS ?? '').trim().toLowerCase() === 'off') return this.serveLegacy(req, res);
+    await this.serve(await this.endpoints.findBuiltIn(), '/mcp', req, res);
+  }
+
+  private async serve(endpoint: GatewayEndpoint | null, path: string, req: Request, res: Response): Promise<void> {
     const user = req.user as SessionUser;
     const body = req.body as { method?: string; id?: unknown } | undefined;
     const method = typeof body?.method === 'string' ? body.method : req.method;
     const ua = req.headers['user-agent'];
-    const endpoint = await this.endpoints.findBySlug(slug);
+    const slug = endpoint?.slug ?? path;
 
     const principalId = req.apiTokenId ?? req.oauthClientId ?? user.id;
     const ctx: CallCtx | null = endpoint
@@ -74,15 +91,15 @@ export class GatewayMcpController {
       : null;
 
     if (!endpoint || !ctx) {
-      res.status(404).json({ error: `No gateway endpoint "${slug}".` });
+      res.status(404).json({ error: `No gateway endpoint at ${path}.` });
       return;
     }
     const deny = async (status: number, reason: string, message: string) => {
       await this.log(ctx, { method, decision: 'denied', denyReason: reason, errorText: message });
-      this.logging.warn('gateway', `Refused ${method} on /gw/${slug}/mcp: ${message}`, { user: user.email, principal: ctx.principalType });
+      this.logging.warn('gateway', `Refused ${method} on ${path}: ${message}`, { user: user.email, principal: ctx.principalType });
       res.status(status).json({ jsonrpc: '2.0', id: body?.id ?? null, error: { code: -32001, message } });
     };
-    if (!endpoint.enabled) return deny(403, 'endpoint_disabled', `The gateway endpoint "${slug}" is turned off.`);
+    if (!endpoint.enabled) return deny(403, 'endpoint_disabled', `The gateway endpoint "${slug}" is turned off${path === '/mcp' ? ' (/mcp is its other address)' : ''}.`);
 
     // Deny by default: the caller needs an active grant on this endpoint.
     const found = await this.access.resolveCaller(endpoint, req);
@@ -93,6 +110,27 @@ export class GatewayMcpController {
     ctx.principalId = found.caller.principalId;
 
     const server = this.buildServer(ctx);
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on('close', () => {
+      transport.close().catch(() => undefined);
+      server.close().catch(() => undefined);
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  }
+
+  /** The pre-gateway /mcp handler: Cerebro's tools limited by the credential's scopes, no grant. */
+  private async serveLegacy(req: Request, res: Response): Promise<void> {
+    const user = req.user as SessionUser;
+    if (req.machineClient) {
+      res.status(403).json({ error: 'Machine clients can use /mcp only through the gateway.' });
+      return;
+    }
+    const body = req.body as { method?: string } | undefined;
+    this.logging.info('mcp', `request: ${body?.method ?? req.method}`, {
+      user: user.email, principal: req.principalType, tokenId: req.apiTokenId, clientId: req.oauthClientId,
+    });
+    const server = this.legacy.build(user, { tokenId: req.apiTokenId, oauthClientId: req.oauthClientId });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => {
       transport.close().catch(() => undefined);

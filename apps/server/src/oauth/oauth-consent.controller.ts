@@ -5,7 +5,7 @@ import type { GatewayConsentEndpoint, SessionUser } from '@cerebro/shared';
 import { CurrentUser, SessionOnly } from '../auth/decorators';
 import { AuditService } from '../logging/audit.service';
 import { OAuthFlowService, OAuthFlowError } from './oauth-flow.service';
-import { GATEWAY_RESOURCE_PATH, resourcePath } from '../auth/oauth-token.service';
+import { GATEWAY_RESOURCE_PATH, MCP_RESOURCE_PATH, resourcePath } from '../auth/oauth-token.service';
 import { GatewayEndpointsService } from '../gateway/gateway-endpoints.service';
 import { GatewayAccessService } from '../gateway/gateway-access.service';
 import { grantHides } from '../gateway/tool-resolution';
@@ -72,9 +72,10 @@ export class OAuthConsentController {
   /** The gateway endpoint a resource names, as this user would get it. */
   private async endpointInfo(resource: string | undefined, user: SessionUser): Promise<GatewayConsentEndpoint | null> {
     const path = resourcePath(resource);
-    if (!path || !GATEWAY_RESOURCE_PATH.test(path)) return null;
-    const slug = path.split('/')[2];
-    const endpoint = await this.endpoints.findBySlug(slug);
+    // /mcp is the built-in endpoint's other address (PR 6).
+    const alias = path === MCP_RESOURCE_PATH && (process.env.GATEWAY_MCP_ALIAS ?? '').trim().toLowerCase() !== 'off';
+    if (!path || (!alias && !GATEWAY_RESOURCE_PATH.test(path))) return null;
+    const endpoint = alias ? await this.endpoints.findBuiltIn() : await this.endpoints.findBySlug(path.split('/')[2]);
     if (!endpoint) return null;
     const grant = await this.access.userGrant(endpoint.id, user.id);
     let tools: GatewayConsentEndpoint['tools'] = [];

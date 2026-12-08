@@ -22,6 +22,8 @@ function isCatalogPath(path: string): boolean {
 /** A gateway endpoint (`/gw/<slug>/mcp`): machine clients may call one they hold a grant on
  *  (the gateway checks the grant). */
 const GATEWAY_ENDPOINT = /^\/gw\/[^/]+\/mcp\/?$/;
+/** /mcp, the built-in gateway endpoint's other address (grants apply there too). */
+const MCP_ALIAS = /^\/mcp\/?$/;
 
 @Injectable()
 export class SessionAuthGuard implements CanActivate {
@@ -66,7 +68,7 @@ export class SessionAuthGuard implements CanActivate {
     if (principal) {
       // A machine client has no user behind it: it may only read the agent catalog, so it
       // can't reach routes that check authentication but no particular permission.
-      if (principal.machineClient && !isCatalogPath(req.path) && !GATEWAY_ENDPOINT.test(req.path)) {
+      if (principal.machineClient && !isCatalogPath(req.path) && !GATEWAY_ENDPOINT.test(req.path) && !MCP_ALIAS.test(req.path)) {
         this.logging.warn('auth', `Rejected ${req.method} ${req.path}: machine OAuth clients may only call /api/v1/agents and gateway endpoints.`, requestMeta(req));
         throw new ForbiddenException('This client may only read the agent catalog (/api/v1/agents) or use gateway endpoints it holds a grant on.');
       }
