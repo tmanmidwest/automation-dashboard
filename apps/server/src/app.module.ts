@@ -37,6 +37,7 @@ import { HealthModule } from './health/health.module';
 import { OsUpdatesModule } from './os-updates/os-updates.module';
 import { ToolsModule } from './tools/tools.module';
 import { AssistantModule } from './assistant/assistant.module';
+import { GatewayModule } from './gateway/gateway.module';
 import { TopologyModule } from './topology/topology.module';
 import { ActNowModule } from './act-now/act-now.module';
 
@@ -85,6 +86,7 @@ import { PermissionsGuard } from './auth/permissions.guard';
     OsUpdatesModule,
     ToolsModule,
     AssistantModule,
+    GatewayModule,
     TopologyModule,
     ActNowModule,
   ],

@@ -19,6 +19,7 @@ import {
   HeartPulse,
   ShieldAlert,
   ListChecks,
+  Waypoints,
 } from 'lucide-react';
 import { ACT_NOW_PERMS, TIER_STRIPE, useActNowSummary } from './ActNowTile';
 import type { Permission } from '@cerebro/shared';
@@ -40,6 +41,7 @@ const NAV: NavItem[] = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, code: '01-000' },
   { to: '/act-now', label: 'Act Now', icon: ListChecks, anyPerm: ACT_NOW_PERMS, code: '01-ACT' },
   { to: '/computer', label: 'Computer', icon: Cpu, perm: 'assistant:use', code: '01-CMP' },
+  { to: '/gateway', label: 'MCP Gateway', icon: Waypoints, perm: 'gateway:read', code: '01-MCP' },
   { to: '/connectors', label: 'Connectors', icon: Puzzle, perm: 'connectors:read', code: '02-114' },
   { to: '/map', label: 'Architecture Map', icon: Network, perm: 'connectors:read', code: '02-MAP' },
   { to: '/posture', label: 'Posture', icon: ShieldAlert, perm: 'connectors:read', code: '02-SEC' },

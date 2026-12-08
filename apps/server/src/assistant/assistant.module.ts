@@ -42,6 +42,6 @@ import { ASSISTANT_AUTOMATION_PORT } from './assistant.port';
     // ModuleRef without importing this module (avoids a module cycle).
     { provide: ASSISTANT_AUTOMATION_PORT, useExisting: AssistantService },
   ],
-  exports: [AssistantAgentsService, AssistantConfigService, AssistantService, ASSISTANT_AUTOMATION_PORT],
+  exports: [AssistantAgentsService, AssistantConfigService, AssistantService, McpServersService, ASSISTANT_AUTOMATION_PORT],
 })
 export class AssistantModule {}

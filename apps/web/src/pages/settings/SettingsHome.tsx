@@ -24,7 +24,7 @@ export function SettingsHome() {
     { to: '/settings/backup', icon: DatabaseBackup, title: 'Backup & Restore', desc: 'Full encrypted backup you can move to another machine.', perm: 'settings:write' },
     { to: '/settings/computer', icon: Cpu, title: 'Computer', desc: 'In-app LLM assistant — self-hosted or OpenAI-compatible model backend.', perm: 'settings:write' },
     { to: '/settings/agents', icon: Bot, title: 'Agents', desc: 'Computer agents with their own model, instructions, and tools.', perm: 'agents:manage' },
-    { to: '/settings/mcp-servers', icon: Plug, title: 'MCP Servers', desc: 'External MCP servers your agents can use as tools.', perm: 'agents:manage' },
+    { to: '/gateway', icon: Plug, title: 'MCP Gateway', desc: 'MCP servers your agents call, with each tool approved before use.', perm: 'gateway:read' },
     { to: '/settings/zuma', icon: BadgeCheck, title: 'Saviynt Zuma', desc: 'Register your agents in the Saviynt Zuma agent registry.', perm: 'agents:manage' },
   ];
   const systemSections: SettingsSection[] = [

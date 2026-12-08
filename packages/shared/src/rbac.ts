@@ -46,7 +46,10 @@ export type Permission =
   // The Computer — in-app LLM assistant (session-only; runs tools as the user)
   | 'assistant:use'
   | 'agents:manage' // create / edit Computer agent profiles (model, instructions, tools)
-  | 'agents:read'; // read the external agent catalog (GET /api/v1/agents); grantable to tokens and machine clients
+  | 'agents:read' // read the external agent catalog (GET /api/v1/agents); grantable to tokens and machine clients
+  // MCP Gateway (docs/mcp-gateway.md): targets, endpoints, callers
+  | 'gateway:read' // see targets, endpoints, callers and the call log
+  | 'gateway:manage'; // add targets, approve tools, change endpoints and grants (session-only)
 
 /** The two built-in roles requested for launch: View Only and Full Control. */
 export const BUILTIN_ROLES = {
@@ -65,6 +68,7 @@ export const BUILTIN_ROLES = {
       'backup:read',
       'fabric:read',
       'assistant:use',
+      'gateway:read',
     ] as Permission[],
   },
   admin: {
@@ -100,6 +104,8 @@ export const BUILTIN_ROLES = {
       'assistant:use',
       'agents:manage',
       'agents:read',
+      'gateway:read',
+      'gateway:manage',
     ] as Permission[],
   },
 } as const;

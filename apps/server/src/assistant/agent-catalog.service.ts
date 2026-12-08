@@ -1,14 +1,14 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import type { AssistantAgent, McpServer, Prisma } from '@prisma/client';
+import type { AssistantAgent, GatewayTargetTool, McpServer, Prisma } from '@prisma/client';
 import type {
   AgentCatalogEntry,
   AgentCatalogResponse,
   AgentCatalogStatus,
   AgentGovernance,
-  McpToolInfo,
 } from '@cerebro/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { ZumaService } from './zuma.service';
+import { servedTools } from './mcp-servers.service';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const pkg = require('../../package.json') as { version: string };
@@ -69,12 +69,12 @@ export class AgentCatalogService {
 
   private async context(rows: AssistantAgent[]) {
     const ids = [...new Set(rows.flatMap((r) => r.mcpServerIds))];
-    const servers = ids.length ? await this.prisma.mcpServer.findMany({ where: { id: { in: ids } } }) : [];
+    const servers = ids.length ? await this.prisma.mcpServer.findMany({ where: { id: { in: ids } }, include: { toolRows: true } }) : [];
     const base = (await this.zuma.getConnection()).effectivePublicUrl;
     return { servers: new Map(servers.map((s) => [s.id, s])), base };
   }
 
-  private entry(row: AssistantAgent, ctx: { servers: Map<string, McpServer>; base: string | null }): AgentCatalogEntry {
+  private entry(row: AssistantAgent, ctx: { servers: Map<string, McpServer & { toolRows: GatewayTargetTool[] }>; base: string | null }): AgentCatalogEntry {
     const disabled = new Set(row.mcpDisabledTools);
     const autoApprove = new Set(row.mcpAutoApproveTools);
     const status: AgentCatalogStatus = !row.enabled
@@ -109,7 +109,7 @@ export class AgentCatalogService {
         mcpServers: row.mcpServerIds.flatMap((id) => {
           const s = ctx.servers.get(id);
           if (!s) return [];
-          const tools = (Array.isArray(s.tools) ? (s.tools as unknown as McpToolInfo[]) : [])
+          const tools = servedTools(s.toolRows)
             .filter((t) => !disabled.has(`${s.id}:${t.name}`))
             .map((t) => ({ name: t.name, requiresApproval: t.destructive || !autoApprove.has(`${s.id}:${t.name}`) }));
           return [{ id: s.id, name: s.name, host: hostOf(s.url), enabled: s.enabled, tools }];
