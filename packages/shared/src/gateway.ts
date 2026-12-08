@@ -328,6 +328,13 @@ export interface GatewayCallView {
   errorText: string | null;
 }
 
+/** GET|PUT /api/gateway/settings: gateway-wide settings. */
+export interface GatewaySettings {
+  /** Days the call log keeps each call (1–730). */
+  callRetentionDays: number;
+}
+export const GATEWAY_DEFAULT_CALL_RETENTION_DAYS = 90;
+
 /** GET /api/gateway/endpoints/:id/stats: the last 24 hours. */
 export interface GatewayEndpointStats {
   calls: number;

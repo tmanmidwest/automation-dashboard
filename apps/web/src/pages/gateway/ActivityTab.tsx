@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ChevronDown, ChevronRight, Loader2, RefreshCw } from 'lucide-react';
-import type { GatewayCallPage, GatewayCallView, GatewayEndpointView, GatewayTargetView } from '@cerebro/shared';
+import type { GatewayCallPage, GatewayCallView, GatewayEndpointView, GatewaySettings, GatewayTargetView } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
+import { useAuth } from '@/auth/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
@@ -30,7 +31,7 @@ const REASON: Record<string, string> = {
 
 const selCls = 'h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
-/** Every request through the gateway (tools/list and tools/call), newest first. Kept 30 days. */
+/** Every request through the gateway (tools/list and tools/call), newest first. Kept for the configured number of days (default 90). */
 export function ActivityTab() {
   const [params] = useSearchParams();
   const [endpointId, setEndpointId] = useState(params.get('endpoint') ?? '');
@@ -77,7 +78,7 @@ export function ActivityTab() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Every request through the gateway, kept 30 days. Results are never stored; arguments only as a short preview with secrets removed.
+        Every request through the gateway, kept <RetentionSetting />. Results are never stored; arguments only as a short preview with secrets removed.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <select className={selCls} value={endpointId} onChange={(e) => setEndpointId(e.target.value)} aria-label="Endpoint">
@@ -158,5 +159,44 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
         </dl>
       )}
     </div>
+  );
+}
+
+/** "90 days", with a Change link for people who manage the gateway. Shared with the endpoint page. */
+export function RetentionSetting() {
+  const { can } = useAuth();
+  const [days, setDays] = useState<number | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { api.get<GatewaySettings>('/api/gateway/settings').then((s) => setDays(s.callRetentionDays)).catch(() => undefined); }, []);
+
+  async function save() {
+    if (editing === null) return;
+    setErr(null);
+    try {
+      const s = await api.put<GatewaySettings>('/api/gateway/settings', { callRetentionDays: Number(editing) });
+      setDays(s.callRetentionDays);
+      setEditing(null);
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not save.'); }
+  }
+
+  if (editing !== null) {
+    return (
+      <form className="inline-flex items-center gap-1.5 align-middle" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <Input type="number" min={1} max={730} className="h-7 w-20 text-sm" value={editing} onChange={(e) => setEditing(e.target.value)} aria-label="Days to keep calls" autoFocus />
+        <span>days</span>
+        <Button type="submit" size="sm" className="h-7">Save</Button>
+        <Button type="button" size="sm" variant="outline" className="h-7" onClick={() => { setEditing(null); setErr(null); }}>Cancel</Button>
+        {err && <span className="text-destructive">{err}</span>}
+      </form>
+    );
+  }
+  return (
+    <>
+      {days ?? '…'} days
+      {can('gateway:manage') && days !== null && (
+        <> (<button type="button" className="text-primary hover:underline" onClick={() => setEditing(String(days))}>change</button>)</>
+      )}
+    </>
   );
 }

@@ -4,6 +4,7 @@ import type {
   GatewayCallPage,
   GatewayEndpointInput,
   GatewayEndpointStats,
+  GatewaySettings,
   GatewayEndpointView,
   GatewayResolvedTool,
   GatewayToolSettingInput,
@@ -38,6 +39,20 @@ export class GatewayEndpointsController {
   @RequirePermissions('gateway:read')
   get(@Param('id') id: string): Promise<GatewayEndpointView> {
     return this.endpoints.get(id);
+  }
+
+  @Get('settings')
+  @RequirePermissions('gateway:read')
+  settings(): Promise<GatewaySettings> {
+    return this.endpoints.getSettings();
+  }
+
+  @Put('settings')
+  @RequirePermissions('gateway:manage')
+  async setSettings(@Body() body: Partial<GatewaySettings>, @CurrentUser() user: SessionUser): Promise<GatewaySettings> {
+    const s = await this.endpoints.setSettings(body ?? {});
+    await this.record(user, 'gateway.settings_update', 'gateway', { ...s });
+    return s;
   }
 
   @Get('endpoints/:id/stats')

@@ -22,7 +22,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { ago, panelCls, rowCls, stripCls } from './gateway/ui';
-import { CallRow } from './gateway/ActivityTab';
+import { CallRow, RetentionSetting } from './gateway/ActivityTab';
 import { GrantDialog, grantToForm, newGrant } from './gateway/CallersTab';
 import {
   ConnectSection,
@@ -441,7 +441,8 @@ const RANGES: { id: string; label: string; hours: number | null }[] = [
   { id: '1h', label: 'Last hour', hours: 1 },
   { id: '24h', label: 'Last 24 hours', hours: 24 },
   { id: '7d', label: 'Last 7 days', hours: 24 * 7 },
-  { id: '30d', label: 'Last 30 days', hours: null },
+  { id: '30d', label: 'Last 30 days', hours: 24 * 30 },
+  { id: 'all', label: 'Everything kept', hours: null },
 ];
 const selCls = 'h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -522,7 +523,7 @@ function ActivityPanel({ e }: { e: GatewayEndpointView }) {
               {page.items.map((c) => <CallRow key={c.id} c={c} targetName={targets.find((t) => t.id === c.targetId)?.name} />)}
             </div>
             <div className="px-5 py-3 border-t border-surface-border flex items-center justify-between text-xs text-muted-foreground">
-              <span>{page.items.length} call{page.items.length === 1 ? '' : 's'} shown · kept 30 days</span>
+              <span>{page.items.length} call{page.items.length === 1 ? '' : 's'} shown · calls are kept <RetentionSetting /></span>
               {page.nextBefore && (
                 <Button size="sm" variant="outline" onClick={() => void more()} disabled={loadingMore}>{loadingMore && <Loader2 className="h-4 w-4 animate-spin" />} Older calls</Button>
               )}
