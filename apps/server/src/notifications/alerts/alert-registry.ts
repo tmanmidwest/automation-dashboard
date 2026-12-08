@@ -464,6 +464,38 @@ export const ALERT_TYPES: AlertTypeDef[] = [
     monitorScoped: true,
   },
 
+  // ── MCP Gateway ──────────────────────────────────────────
+  {
+    key: 'gateway.target_down',
+    label: 'MCP target down',
+    description: 'An upstream MCP server behind the gateway failed 3 health checks in a row. Calls to its tools fail fast until it answers again.',
+    category: 'MCP Gateway',
+    defaultSeverity: 'critical',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+  },
+  {
+    key: 'gateway.target_up',
+    label: 'MCP target back up',
+    description: 'A gateway target that was down is answering again.',
+    category: 'MCP Gateway',
+    defaultSeverity: 'info',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+  },
+  {
+    key: 'gateway.tool_drift',
+    label: 'MCP tools changed',
+    description: 'An upstream MCP server added tools or changed a tool\'s description or schema. The change waits for your review; callers keep getting the approved version.',
+    category: 'MCP Gateway',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+  },
+
   // ── Docker ───────────────────────────────────────────────
   {
     key: 'docker.unhealthy',

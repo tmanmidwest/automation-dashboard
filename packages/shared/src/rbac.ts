@@ -151,6 +151,9 @@ export const GRANTABLE_TOKEN_SCOPES: Permission[] = [
   // Read-only agent catalog for external inventories (Saviynt). Also the only scope a
   // machine (client-credentials) OAuth client may hold: MACHINE_CLIENT_SCOPES.
   'agents:read',
+  // MCP Gateway, read-only: target health, endpoints and the call log, for the
+  // list_gateway_targets / list_gateway_calls tools. gateway:manage stays session-only.
+  'gateway:read',
 ];
 
 /**

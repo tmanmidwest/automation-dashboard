@@ -42,6 +42,18 @@ type TargetRow = McpServer & { toolRows: GatewayTargetTool[] };
 
 type Connection = { client: Client; key: string };
 
+/** What a finished check looked like, for the gateway's alerts (gateway-health.service.ts). */
+export interface TargetCheckEvent {
+  target: TargetRow;
+  /** Health before this check. */
+  prevStatus: GatewayHealthStatus;
+  /** Whether the target had any tools before (a first listing is not drift). */
+  hadTools: boolean;
+  summary: PinSummary;
+  ok: boolean;
+  error: string | null;
+}
+
 /**
  * MCP Gateway targets (upstream MCP servers): the registry (CRUD, credential in the vault),
  * tool discovery with definition pinning (`refresh` lists the server's tools and compares each
@@ -56,6 +68,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(McpServersService.name);
   /** Live client sessions, reused across calls and dropped on error or config change. */
   private readonly connections = new Map<string, Connection>();
+  private readonly checkListeners: ((e: TargetCheckEvent) => void | Promise<void>)[] = [];
 
   constructor(
     private readonly prisma: PrismaService,
@@ -83,6 +96,11 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     } catch (err) {
       this.logger.warn(`Could not backfill MCP tool hashes: ${errorText(err)}`);
     }
+  }
+
+  /** Called after every check (background or "Check tools"); used for alerts. */
+  onChecked(fn: (e: TargetCheckEvent) => void | Promise<void>): void {
+    this.checkListeners.push(fn);
   }
 
   async onModuleDestroy() {
@@ -161,9 +179,12 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     const row = await this.get(id);
     const started = Date.now();
     let summary: PinSummary = { added: [], changed: [], removed: [], restored: [] };
+    let ok = false;
+    let error: string | null = null;
+    // A separate session, so a check never cuts off calls in flight on the shared one.
+    let client: Client | null = null;
     try {
-      await this.disconnect(id);
-      const { client } = await this.connect(row);
+      client = await this.openClient(row);
       const listed: GatewayToolDef[] = [];
       let cursor: string | undefined;
       do {
@@ -216,9 +237,10 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         }),
         this.prisma.gatewayHealthSample.create({ data: { targetId: id, at: now, ok: true, latencyMs: latency, toolCount: listed.length } }),
       ]);
+      ok = true;
     } catch (err) {
-      await this.disconnect(id);
       const message = errorText(err);
+      error = message;
       const failures = row.consecutiveFailures + 1;
       const now = new Date();
       await this.prisma.$transaction([
@@ -235,10 +257,27 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         this.prisma.gatewayHealthSample.create({ data: { targetId: id, at: now, ok: false, error: message } }),
       ]);
     }
+    await client?.close().catch(() => undefined);
     await this.prisma.gatewayHealthSample
       .deleteMany({ where: { targetId: id, at: { lt: new Date(Date.now() - SAMPLE_DAYS * 86_400_000) } } })
       .catch(() => undefined);
-    return { target: await this.getTarget(id), ...summary };
+    const after = await this.get(id);
+    const event: TargetCheckEvent = {
+      target: after,
+      prevStatus: row.healthStatus as GatewayHealthStatus,
+      hadTools: row.toolRows.length > 0,
+      summary,
+      ok,
+      error,
+    };
+    for (const fn of this.checkListeners) {
+      try {
+        await fn(event);
+      } catch (err) {
+        this.logger.warn(`Check listener failed for "${row.name}": ${errorText(err)}`);
+      }
+    }
+    return { target: await this.targetView(after), ...summary };
   }
 
   /**
@@ -340,6 +379,11 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   async callToolRaw(serverId: string, tool: string, args: Record<string, unknown>): Promise<Awaited<ReturnType<Client['callTool']>>> {
     const row = await this.get(serverId);
     if (!row.enabled) throw new Error(`The MCP server "${row.name}" is disabled.`);
+    // Circuit breaker: while the background checks say it's down, fail fast instead of waiting
+    // for a timeout. The next successful check (every 30 s while down) closes it again.
+    if (row.healthStatus === 'down') {
+      throw new TargetUnavailableError(`The MCP server "${row.name}" is unavailable (its last ${row.consecutiveFailures} checks failed${row.lastError ? `: ${row.lastError}` : ''}). Cerebro keeps checking it and will use it again as soon as it answers.`);
+    }
     // Defence in depth: only a tool whose definition is approved may be called.
     const pinned = row.toolRows.find((t) => t.name === tool);
     if (!pinned || !isServed(pinned.status as GatewayToolStatus)) {
@@ -368,16 +412,22 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     if (existing?.key === key) return existing;
     if (existing) await this.disconnect(row.id);
 
-    const headers: Record<string, string> = {};
-    if (row.authType === 'bearer' && credential) headers.Authorization = `Bearer ${credential}`;
-    if (row.authType === 'header' && credential && row.authHeader) headers[row.authHeader] = credential;
-
-    const client = new Client({ name: 'cerebro-computer', version: '1.0.0' });
-    const transport = new StreamableHTTPClientTransport(new URL(row.url), { requestInit: { headers } });
-    await client.connect(transport, { timeout: LIST_TIMEOUT_MS });
+    const client = await this.openClient(row, credential);
     const conn = { client, key };
     this.connections.set(row.id, conn);
     return conn;
+  }
+
+  /** A new client session to the server (the caller closes it, or keeps it as the shared one). */
+  private async openClient(row: McpServer, credential?: string | null): Promise<Client> {
+    const cred = credential !== undefined ? credential : row.authType === 'none' ? null : await this.settings.getSecret(secretKey(row.id));
+    const headers: Record<string, string> = {};
+    if (row.authType === 'bearer' && cred) headers.Authorization = `Bearer ${cred}`;
+    if (row.authType === 'header' && cred && row.authHeader) headers[row.authHeader] = cred;
+    const client = new Client({ name: 'cerebro-computer', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(new URL(row.url), { requestInit: { headers } });
+    await client.connect(transport, { timeout: LIST_TIMEOUT_MS });
+    return client;
   }
 
   private async disconnect(id: string): Promise<void> {
@@ -415,12 +465,28 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /** When the current run of failed checks began (null if the last check passed). */
+  async outageStart(targetId: string): Promise<Date | null> {
+    const lastOk = await this.prisma.gatewayHealthSample.findFirst({ where: { targetId, ok: true }, orderBy: { at: 'desc' }, select: { at: true } });
+    const firstFail = await this.prisma.gatewayHealthSample.findFirst({
+      where: { targetId, ok: false, ...(lastOk ? { at: { gt: lastOk.at } } : {}) },
+      orderBy: { at: 'asc' },
+      select: { at: true },
+    });
+    return firstFail?.at ?? null;
+  }
+
   private async targetView(row: TargetRow): Promise<GatewayTargetView> {
     const samples = await this.prisma.gatewayHealthSample.findMany({
       where: { targetId: row.id },
       orderBy: { at: 'desc' },
       take: SAMPLES_SHOWN,
     });
+    const day = await this.prisma.gatewayHealthSample.findMany({
+      where: { targetId: row.id, at: { gte: new Date(Date.now() - 24 * 3_600_000) } },
+      select: { at: true, ok: true },
+    });
+    const { uptime24h, hourly } = healthDay(day, new Date());
     const tools = [...row.toolRows].sort(byReviewThenName).map(toolView);
     return {
       id: row.id,
@@ -442,12 +508,27 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         lastCheckedAt: row.lastCheckedAt?.toISOString() ?? null,
         latencyMs: row.latencyMs,
         consecutiveFailures: row.consecutiveFailures,
+        downSince: row.healthStatus === 'up' || row.healthStatus === 'unknown' ? null : (await this.outageStart(row.id))?.toISOString() ?? null,
       },
+      healthIntervalSec: row.healthIntervalSec,
+      uptime24h,
+      hourly,
       samples: samples.map((x) => ({ at: x.at.toISOString(), ok: x.ok, latencyMs: x.latencyMs, toolCount: x.toolCount, error: x.error })),
       agents: await this.agentNames(row.id),
+      endpoints: await this.endpointsUsing(row.id),
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     };
+  }
+
+  private async endpointsUsing(targetId: string) {
+    const rows = await this.prisma.gatewayEndpointTarget.findMany({
+      where: { targetId },
+      select: { enabled: true, endpoint: { select: { id: true, slug: true, name: true, enabled: true } } },
+    });
+    const seen = new Map<string, { id: string; slug: string; name: string; enabled: boolean }>();
+    for (const r of rows) seen.set(r.endpoint.id, { ...r.endpoint, enabled: r.endpoint.enabled && r.enabled });
+    return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
 }
 
@@ -526,7 +607,14 @@ function errorText(err: unknown): string {
 
 /** Validate and normalize an input; on a create, name and URL are required. */
 function clean(input: Partial<McpServerInput>, creating: boolean) {
-  const out: Partial<Pick<McpServer, 'name' | 'description' | 'enabled' | 'url' | 'authType' | 'authHeader'>> = {};
+  const out: Partial<Pick<McpServer, 'name' | 'description' | 'enabled' | 'url' | 'authType' | 'authHeader' | 'healthIntervalSec'>> = {};
+  if (input.healthIntervalSec !== undefined) {
+    const n = Number(input.healthIntervalSec);
+    if (!Number.isInteger(n) || (n !== 0 && (n < 30 || n > 86_400))) {
+      throw new BadRequestException('Check every must be off (0) or between 30 seconds and a day.');
+    }
+    out.healthIntervalSec = n;
+  }
   if (input.name !== undefined || creating) {
     const name = String(input.name ?? '').trim();
     if (!name) throw new BadRequestException('A name is required.');
@@ -561,4 +649,24 @@ function clean(input: Partial<McpServerInput>, creating: boolean) {
     throw new BadRequestException('Enter the header name for header authentication.');
   }
   return out;
+}
+
+/** Raised by the circuit breaker: the target is down, so the call was not attempted. */
+export class TargetUnavailableError extends Error {}
+
+/** Uptime and the per-hour strip for the last 24 hours (24 entries, oldest first). */
+export function healthDay(samples: { at: Date; ok: boolean }[], now: Date): { uptime24h: number | null; hourly: { hour: string; ok: number; failed: number }[] } {
+  const top = new Date(now);
+  top.setMinutes(0, 0, 0);
+  const start = top.getTime() - 23 * 3_600_000;
+  const hourly = Array.from({ length: 24 }, (_, i) => ({ hour: new Date(start + i * 3_600_000).toISOString(), ok: 0, failed: 0 }));
+  let ok = 0;
+  for (const x of samples) {
+    if (x.ok) ok++;
+    const i = Math.floor((x.at.getTime() - start) / 3_600_000);
+    if (i < 0 || i > 23) continue;
+    if (x.ok) hourly[i].ok++;
+    else hourly[i].failed++;
+  }
+  return { uptime24h: samples.length ? ok / samples.length : null, hourly };
 }

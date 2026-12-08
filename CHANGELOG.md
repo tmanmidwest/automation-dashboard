@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **MCP Gateway, part 4: health and alerts** (docs/mcp-gateway.md). Cerebro now checks every
+  gateway target in the background (every minute by default, every 30 seconds while failing) and
+  marks it down after 3 failed checks. You get one alert when a target goes down, one when it is
+  back, and one when its tools change. While a target is down its tools fail straight away
+  instead of hanging. Down targets and tools waiting for review appear on Act Now. Endpoints show
+  up / degraded / down, and each target shows a 24-hour health strip and uptime. New read-only
+  MCP tools `list_gateway_targets` and `list_gateway_calls`; `gateway:read` can now be put on API
+  tokens. No migration.
 - **MCP Gateway, part 3: callers, grants and direct sign-in** (MCP Gateway → **Callers**,
   docs/mcp-gateway.md). Claude, Claude Code and Gemini CLI can now connect straight to a gateway
   endpoint and sign in to Cerebro, with no Saviynt in between. Apps register themselves and wait

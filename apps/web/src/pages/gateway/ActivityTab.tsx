@@ -20,6 +20,12 @@ const REASON: Record<string, string> = {
   rate_limited: 'over the rate limit',
   endpoint_disabled: 'endpoint off',
   no_access: 'account may not use the gateway',
+  no_grant: 'no grant on this endpoint',
+  grant_denies: 'grant does not allow this tool',
+  wrong_audience: 'signed in for another endpoint',
+  token_not_for_endpoint: 'token limited to other endpoints',
+  no_act_as: 'machine client has no user to act as',
+  target_unavailable: 'target down, not attempted',
 };
 
 const selCls = 'h-9 rounded-md border border-input bg-background/60 px-2 text-sm';

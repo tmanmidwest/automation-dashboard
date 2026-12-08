@@ -46,6 +46,16 @@ export interface GatewayTargetToolView {
   lastSeenAt: string;
 }
 
+/** One hour of health checks: how many passed and failed (both 0 = not checked). */
+export interface GatewayHealthHour {
+  hour: string;
+  ok: number;
+  failed: number;
+}
+
+/** Background check intervals offered in the UI (seconds; 0 = off). */
+export const GATEWAY_HEALTH_INTERVALS = [0, 30, 60, 300, 900, 3600] as const;
+
 export interface GatewayHealthSampleView {
   at: string;
   ok: boolean;
@@ -76,11 +86,21 @@ export interface GatewayTargetView {
     lastCheckedAt: string | null;
     latencyMs: number | null;
     consecutiveFailures: number;
+    /** ISO: start of the current outage (first failed check in a row), when not up. */
+    downSince: string | null;
   };
+  /** Seconds between background checks; 0 = no background checks. */
+  healthIntervalSec: number;
+  /** Share of checks in the last 24 h that succeeded (0–1), or null with no checks. */
+  uptime24h: number | null;
+  /** The last 24 hours, one entry per hour, oldest first. */
+  hourly: GatewayHealthHour[];
   /** Most recent checks, newest first (up to 48). */
   samples: GatewayHealthSampleView[];
   /** Computer agents this target is attached to (names). */
   agents: string[];
+  /** Gateway endpoints this target is attached to. */
+  endpoints: { id: string; slug: string; name: string; enabled: boolean }[];
   createdAt: string;
   updatedAt: string;
 }
@@ -141,6 +161,11 @@ export interface GatewayEndpointView {
   /** Full URL when APP_URL is set, else null (the UI prefixes its own origin). */
   url: string | null;
   bindings: GatewayBindingView[];
+  /**
+   * Rolled up from the enabled upstream targets: 'down' when all are down, 'degraded' when
+   * some are down or slow, 'up' otherwise (Cerebro's own tools are always up).
+   */
+  health: GatewayHealthStatus;
   stats: { calls24h: number; denied24h: number; errors24h: number; lastCallAt: string | null };
   createdAt: string;
   updatedAt: string;

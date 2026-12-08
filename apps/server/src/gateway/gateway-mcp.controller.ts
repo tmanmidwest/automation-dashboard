@@ -8,7 +8,7 @@ import type { GatewayEndpoint, GatewayGrant } from '@prisma/client';
 import type { SessionUser } from '@cerebro/shared';
 import { AuditService } from '../logging/audit.service';
 import { LoggingService } from '../logging/logging.service';
-import { McpServersService } from '../assistant/mcp-servers.service';
+import { McpServersService, TargetUnavailableError } from '../assistant/mcp-servers.service';
 import { GatewayEndpointsService, type RuntimeTool } from './gateway-endpoints.service';
 import { argsPreview, grantHides, MinuteLimiter } from './tool-resolution';
 import { GatewayAccessService } from './gateway-access.service';
@@ -166,8 +166,9 @@ export class GatewayMcpController {
         return limited;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        await this.log(ctx, { ...base, ...extra, decision: 'error', errorText: message.slice(0, 1000), latencyMs: Date.now() - started });
-        this.logging.warn('gateway', `tool ${name} on /gw/${endpoint.slug}/mcp failed: ${message}`, { user: ctx.user.email });
+        const unavailable = err instanceof TargetUnavailableError;
+        await this.log(ctx, { ...base, ...extra, decision: 'error', ...(unavailable ? { denyReason: 'target_unavailable' } : {}), errorText: message.slice(0, 1000), latencyMs: Date.now() - started });
+        if (!unavailable) this.logging.warn('gateway', `tool ${name} on /gw/${endpoint.slug}/mcp failed: ${message}`, { user: ctx.user.email });
         return { isError: true, content: [{ type: 'text', text: `Error: ${message}` }] };
       }
     });
