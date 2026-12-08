@@ -5,6 +5,7 @@
 import type { AutomationRuleInput } from './automations';
 import type { Permission } from './rbac';
 import type { AgentGovernance, ZumaSyncState } from './zuma';
+import type { GatewayContainerInput } from './gateway';
 
 /** Which LLM backend the assistant talks to. */
 export type LlmBackend = 'ollama' | 'openai-compat' | 'anthropic';
@@ -129,7 +130,12 @@ export const DEFAULT_AGENT_MAX_ROUNDS = 6;
 // ── External MCP servers (a Computer tool source) ──
 
 /** How Cerebro authenticates to an MCP server. The credential itself lives in the vault. */
-export type McpAuthType = 'none' | 'bearer' | 'header';
+/**
+ * How Cerebro authenticates to an MCP server. 'oauth_client': OAuth client credentials (the
+ * secret is the credential). 'oauth_user': someone signs in to the server once from the target
+ * panel; Cerebro keeps and refreshes the token in the vault.
+ */
+export type McpAuthType = 'none' | 'bearer' | 'header' | 'oauth_client' | 'oauth_user';
 
 /** One tool discovered on an MCP server (pinned at the last refresh). */
 export interface McpToolInfo {
@@ -153,6 +159,13 @@ export interface McpServerInput {
   authHeader?: string | null;
   /** MCP Gateway: seconds between background health checks (0 = off). Default 60. */
   healthIntervalSec?: number;
+  /** OAuth: client id at the server's authorization server (required for oauth_client; for oauth_user only when the server can't register Cerebro itself). */
+  oauthClientId?: string | null;
+  /** OAuth: scopes to ask for, space-separated (empty = what the server suggests). */
+  oauthScopes?: string | null;
+  /** MCP Gateway: 'container' runs a stdio server in a bridge container on a Docker host (url and auth are then Cerebro's). */
+  kind?: 'http' | 'container';
+  container?: GatewayContainerInput;
 }
 
 export interface McpServerView extends McpServerInput {

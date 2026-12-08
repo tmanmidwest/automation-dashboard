@@ -27,7 +27,63 @@ export interface GatewayToolDef {
  */
 export type GatewayToolStatus = 'approved' | 'pending' | 'changed' | 'removed' | 'blocked';
 
-export type GatewayTargetKind = 'http';
+export type GatewayTargetKind = 'http' | 'container';
+
+/** Which bridge image a container target runs: npx (node), uvx (python) or deno. */
+export type GatewayContainerRuntime = 'node' | 'python' | 'deno';
+export const GATEWAY_CONTAINER_RUNTIMES: GatewayContainerRuntime[] = ['node', 'python', 'deno'];
+export type GatewayContainerState = 'deploying' | 'running' | 'failed' | 'removing';
+
+/** What to run for a container target (create and update). */
+export interface GatewayContainerInput {
+  /** Docker connector instance to run it on (needs SSH, like App Replicator). */
+  dockerInstanceId: string;
+  runtime: GatewayContainerRuntime;
+  /** The stdio server's command line, e.g. `npx -y @modelcontextprotocol/server-everything`. */
+  command: string;
+  /** Plain environment variables. */
+  env?: Record<string, string>;
+  /** Secret environment variables. A null value keeps the stored one (update only). */
+  secretEnv?: Record<string, string | null>;
+  /** Memory cap in MB (64–8192, default 512). */
+  memoryMb?: number;
+}
+
+export interface GatewayContainerView {
+  dockerInstanceId: string;
+  dockerInstanceName: string | null;
+  /** Host it runs on, and the published port of its bridge. */
+  host: string | null;
+  hostPort: number | null;
+  project: string;
+  runtime: GatewayContainerRuntime;
+  image: string;
+  command: string;
+  env: Record<string, string>;
+  /** Names only; values stay in the vault. */
+  secretEnv: string[];
+  memoryMb: number;
+  state: GatewayContainerState;
+  /** Progress while deploying, or why it failed. */
+  phase: string | null;
+  error: string | null;
+  deployedAt: string | null;
+}
+
+/** A Docker host a container target can run on. */
+export interface GatewayDockerHost {
+  id: string;
+  name: string;
+  host: string;
+  /** False when the connector has no SSH set (container targets deploy over SSH). */
+  deployable: boolean;
+}
+
+/** GET /api/gateway/targets/:id/container/logs */
+export interface GatewayContainerLogs {
+  lines: string;
+  at: string;
+}
 export type GatewayHealthStatus = 'unknown' | 'up' | 'degraded' | 'down';
 
 export interface GatewayTargetToolView {
@@ -44,6 +100,22 @@ export interface GatewayTargetToolView {
   approvedBy: string | null;
   firstSeenAt: string;
   lastSeenAt: string;
+}
+
+export interface GatewayTargetOAuthView {
+  clientId: string | null;
+  scopes: string | null;
+  /** 'manual' (client id entered here), 'dynamic' (Cerebro registered itself), or null (not yet). */
+  registration: 'manual' | 'dynamic' | 'metadata' | null;
+  /** A token is stored. */
+  signedIn: boolean;
+  /** A refresh token is stored (the sign-in renews itself). */
+  canRefresh: boolean;
+  /** ISO: when the stored access token expires, when known. */
+  expiresAt: string | null;
+  /** Who signed in, and when (oauth_user). */
+  signedInBy: string | null;
+  signedInAt: string | null;
 }
 
 /** One hour of health checks: how many passed and failed (both 0 = not checked). */
@@ -89,6 +161,10 @@ export interface GatewayTargetView {
     /** ISO: start of the current outage (first failed check in a row), when not up. */
     downSince: string | null;
   };
+  /** OAuth state for oauth_client / oauth_user targets, else null. */
+  oauth: GatewayTargetOAuthView | null;
+  /** The container Cerebro runs this server in (kind 'container'), else null. */
+  container: GatewayContainerView | null;
   /** Seconds between background checks; 0 = no background checks. */
   healthIntervalSec: number;
   /** Share of checks in the last 24 h that succeeded (0–1), or null with no checks. */

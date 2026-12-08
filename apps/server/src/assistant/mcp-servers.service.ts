@@ -6,12 +6,16 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type {
   GatewayHealthStatus,
   GatewayRefreshResult,
+  GatewayTargetOAuthView,
   GatewayTargetToolView,
   GatewayTargetView,
   GatewayToolDef,
   GatewayToolReviewInput,
   GatewayToolStatus,
   McpAuthType,
+  GatewayContainerRuntime,
+  GatewayContainerState,
+  GatewayContainerView,
   McpServerInput,
   McpServerView,
   McpToolInfo,
@@ -20,9 +24,14 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 import type { ActorCtx } from '../secrets/secrets.service';
 import type { CatalogTool } from '../tools/tool-catalog.service';
+import { auth as sdkAuth } from '@modelcontextprotocol/sdk/client/auth.js';
+import { randomBytes } from 'crypto';
+import { SignInNeededError, UpstreamOAuthProvider, type UpstreamOAuthState } from './upstream-oauth';
 import { escalates, hashToolDef, isServed, needsReview, planRefresh, type PinSummary } from '../gateway/tool-pinning';
 
-const AUTH_TYPES: McpAuthType[] = ['none', 'bearer', 'header'];
+const AUTH_TYPES: McpAuthType[] = ['none', 'bearer', 'header', 'oauth_client', 'oauth_user'];
+/** A sign-in started from the target panel must finish within this long. */
+const SIGN_IN_TTL_MS = 10 * 60_000;
 /** Timeouts for talking to a remote server: a slow one must not stall the chat. */
 const LIST_TIMEOUT_MS = 15_000;
 const CALL_TIMEOUT_MS = 60_000;
@@ -68,6 +77,8 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(McpServersService.name);
   /** Live client sessions, reused across calls and dropped on error or config change. */
   private readonly connections = new Map<string, Connection>();
+  /** Sign-ins in progress, by OAuth state. */
+  private readonly signIns = new Map<string, { targetId: string; userEmail: string; redirectUrl: string; expires: number }>();
   private readonly checkListeners: ((e: TargetCheckEvent) => void | Promise<void>)[] = [];
 
   constructor(
@@ -135,7 +146,11 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   }
 
   async create(input: McpServerInput, credential?: string, actor?: ActorCtx): Promise<McpServerView> {
+    if (input.kind && input.kind !== 'http') throw new BadRequestException('Add container targets through the gateway.');
     const data = clean(input, true);
+    if (data.authType === 'oauth_client' && !(data.oauthConfig as { clientId?: string } | undefined)?.clientId) {
+      throw new BadRequestException('Enter the OAuth client id for client credentials.');
+    }
     const created = await this.prisma.mcpServer.create({
       data: { ...data, name: data.name!, url: data.url! },
     });
@@ -143,9 +158,47 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     return this.view(await this.get(created.id));
   }
 
+  /**
+   * Add a container target (kind 'container'). GatewayContainersService owns the container; the
+   * row starts with a placeholder URL until the bridge is up, and Cerebro's own random key as the
+   * bearer credential, which the bridge requires on every request.
+   */
+  async createContainerTarget(input: McpServerInput, spec: StoredContainerSpec, apiKey: string, actor?: ActorCtx): Promise<TargetRow> {
+    const data = clean({ name: input.name, description: input.description, enabled: input.enabled, healthIntervalSec: input.healthIntervalSec }, false);
+    if (!data.name) throw new BadRequestException('A name is required.');
+    const created = await this.prisma.mcpServer.create({
+      data: { ...data, name: data.name, kind: 'container', url: CONTAINER_PENDING_URL, authType: 'bearer', containerSpec: spec as unknown as Prisma.InputJsonValue },
+    });
+    await this.settings.setSecret(secretKey(created.id), apiKey, actor);
+    return this.get(created.id);
+  }
+
+  /** Save a container target's spec (and its URL once the bridge has a port); drops the open session. */
+  async setContainerSpec(id: string, spec: StoredContainerSpec, url?: string): Promise<void> {
+    await this.prisma.mcpServer.update({
+      where: { id },
+      data: { containerSpec: spec as unknown as Prisma.InputJsonValue, ...(url ? { url } : {}) },
+    });
+    await this.disconnect(id);
+  }
+
   async update(id: string, patch: Partial<McpServerInput>, credential?: string, actor?: ActorCtx): Promise<McpServerView> {
-    await this.get(id);
-    await this.prisma.mcpServer.update({ where: { id }, data: clean(patch, false) });
+    const before = await this.get(id);
+    if (before.kind === 'container') {
+      // Cerebro picks the URL and key of a container target; only the basics are editable here.
+      const bad = (['url', 'authType', 'authHeader', 'oauthClientId', 'oauthScopes'] as const).filter((k) => patch[k] !== undefined);
+      if (bad.length || credential !== undefined) throw new BadRequestException('Cerebro sets the address and key of a container target itself.');
+    }
+    const data = clean(patch, false, oauthCfg(before));
+    if ((data.authType ?? before.authType) === 'oauth_client' && !(data.oauthConfig ? (data.oauthConfig as { clientId?: string }).clientId : oauthCfg(before).clientId)) {
+      throw new BadRequestException('Enter the OAuth client id for client credentials.');
+    }
+    await this.prisma.mcpServer.update({ where: { id }, data });
+    // A different server, sign-in method or client makes the stored tokens worthless.
+    const after = await this.get(id);
+    if (after.url !== before.url || after.authType !== before.authType || oauthCfg(after).clientId !== oauthCfg(before).clientId) {
+      if (await this.settings.hasSecret(oauthKey(id))) await this.settings.deleteSecret(oauthKey(id), actor);
+    }
     if (credential !== undefined) {
       if (credential) await this.settings.setSecret(secretKey(id), credential, actor);
       else if (await this.settings.hasSecret(secretKey(id))) await this.settings.deleteSecret(secretKey(id), actor);
@@ -157,6 +210,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   async remove(id: string, actor?: ActorCtx): Promise<void> {
     await this.get(id);
     await this.disconnect(id);
+    if (await this.settings.hasSecret(oauthKey(id))) await this.settings.deleteSecret(oauthKey(id), actor);
     // Detach from every agent, then delete the server and its credential.
     const agents = await this.prisma.assistantAgent.findMany({ where: { mcpServerIds: { has: id } } });
     for (const a of agents) {
@@ -177,6 +231,20 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
    */
   async refresh(id: string): Promise<GatewayRefreshResult> {
     const row = await this.get(id);
+    // Nobody has signed in yet: say so, without counting it as a failed check.
+    if (!(await this.readyToConnect(row))) {
+      const c = containerSpec(row);
+      const why = !c ? 'Not signed in yet. Press Sign in on this target.'
+        : c.state === 'failed' ? `The container did not start: ${c.error ?? 'see its logs'}`
+        : c.state === 'removing' ? 'The container is being removed.'
+        : 'The container is still starting.';
+      const waiting = await this.prisma.mcpServer.update({
+        where: { id },
+        data: { lastError: why, healthStatus: 'unknown', consecutiveFailures: 0 },
+        include: { toolRows: true },
+      });
+      return { target: await this.targetView(waiting), added: [], changed: [], removed: [], restored: [] };
+    }
     const started = Date.now();
     let summary: PinSummary = { added: [], changed: [], removed: [], restored: [] };
     let ok = false;
@@ -401,6 +469,158 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  // ── Upstream OAuth (docs/mcp-gateway.md, "Upstream OAuth") ──────
+
+  /**
+   * Start signing in to an 'oauth_user' target: discover the server's authorization server,
+   * register Cerebro there if no client id was entered, and return the URL to send the browser
+   * to. The callback (`finishSignIn`) must come back within 10 minutes, as the same person.
+   */
+  async startSignIn(id: string, userEmail: string, origin: string): Promise<{ url: string }> {
+    const row = await this.get(id);
+    if (row.authType !== 'oauth_user') throw new BadRequestException('This target does not use "OAuth: sign in".');
+    const raw = process.env.APP_URL || origin;
+    let end = raw.length;
+    while (end > 0 && raw.charCodeAt(end - 1) === 47) end--; // trailing '/', no regex: origin comes from the Host header
+    const base = raw.slice(0, end);
+    const redirectUrl = `${base}/api/gateway/targets/oauth/callback`;
+    const state = randomBytes(24).toString('base64url');
+    let url: URL | null = null;
+    const store = this.oauthStore(id);
+    // A fresh sign-in: drop old tokens and verifier (keep a registered client).
+    const prev = await store.load();
+    await store.save({ client: prev.client, redirectUrl });
+    const provider = this.oauthProvider(row, await this.settings.getSecret(secretKey(id)), { redirectUrl, state, onRedirect: (u) => { url = u; } });
+    try {
+      const result = await sdkAuth(provider, { serverUrl: row.url, ...(oauthCfg(row).scopes ? { scope: oauthCfg(row).scopes! } : {}) });
+      if (result === 'AUTHORIZED') {
+        await store.save({ ...(await store.load()), signedInBy: userEmail, signedInAt: new Date().toISOString() });
+        return { url: '' };
+      }
+    } catch (err) {
+      throw new BadRequestException(`Could not start the sign-in to "${row.name}": ${errorText(err)}`);
+    }
+    if (!url) throw new BadRequestException(`"${row.name}" did not offer a sign-in page.`);
+    this.pruneSignIns();
+    this.signIns.set(state, { targetId: id, userEmail, redirectUrl, expires: Date.now() + SIGN_IN_TTL_MS });
+    return { url: (url as URL).toString() };
+  }
+
+  /** The browser came back from the server's sign-in page: trade the code for tokens. */
+  async finishSignIn(state: string, code: string | undefined, error: string | undefined, userEmail: string): Promise<{ targetId: string | null; error: string | null }> {
+    this.pruneSignIns();
+    const pending = this.signIns.get(state);
+    if (!pending) return { targetId: null, error: 'This sign-in expired or was already used. Start it again from the target.' };
+    if (pending.userEmail !== userEmail) return { targetId: null, error: 'The sign-in was started by someone else.' };
+    this.signIns.delete(state);
+    if (error || !code) return { targetId: pending.targetId, error: error ? `The server refused: ${error}` : 'No authorization code came back.' };
+    const row = await this.get(pending.targetId);
+    const provider = this.oauthProvider(row, await this.settings.getSecret(secretKey(row.id)), { redirectUrl: pending.redirectUrl, state });
+    try {
+      const result = await sdkAuth(provider, { serverUrl: row.url, authorizationCode: code, ...(oauthCfg(row).scopes ? { scope: oauthCfg(row).scopes! } : {}) });
+      if (result !== 'AUTHORIZED') return { targetId: row.id, error: 'The server did not issue a token.' };
+    } catch (err) {
+      return { targetId: row.id, error: `Could not finish the sign-in: ${errorText(err)}` };
+    }
+    const store = this.oauthStore(row.id);
+    const st = await store.load();
+    delete st.verifier;
+    await store.save({ ...st, signedInBy: userEmail, signedInAt: new Date().toISOString() });
+    await this.disconnect(row.id);
+    await this.refresh(row.id).catch(() => undefined);
+    return { targetId: row.id, error: null };
+  }
+
+  /** Forget the stored tokens (the registered client is kept for the next sign-in). */
+  async signOut(id: string): Promise<GatewayTargetView> {
+    const row = await this.get(id);
+    const store = this.oauthStore(id);
+    const st = await store.load();
+    await store.save({ client: st.client, redirectUrl: st.redirectUrl });
+    await this.disconnect(id);
+    return this.targetView(row);
+  }
+
+  private async containerView(row: McpServer): Promise<GatewayContainerView | null> {
+    const c = containerSpec(row);
+    if (!c) return null;
+    const inst = await this.prisma.connectorInstance.findUnique({ where: { id: c.dockerInstanceId }, select: { name: true } }).catch(() => null);
+    return {
+      dockerInstanceId: c.dockerInstanceId,
+      dockerInstanceName: inst?.name ?? null,
+      host: c.host ?? null,
+      hostPort: c.hostPort ?? null,
+      project: c.project,
+      runtime: c.runtime,
+      image: c.image,
+      command: c.command,
+      env: c.env ?? {},
+      secretEnv: c.secretEnv ?? [],
+      memoryMb: c.memoryMb,
+      state: c.state,
+      phase: c.phase ?? null,
+      error: c.error ?? null,
+      deployedAt: c.deployedAt ?? null,
+    };
+  }
+
+  /** Whether a target can connect without someone signing in first. */
+  async readyToConnect(row: Pick<McpServer, 'id' | 'authType'> & Partial<Pick<McpServer, 'kind' | 'containerSpec'>>): Promise<boolean> {
+    // A container target is reachable only once its bridge is up.
+    if (row.kind === 'container') return containerSpec(row)?.state === 'running';
+    if (row.authType !== 'oauth_user') return true;
+    return !!(await this.oauthStore(row.id).load()).tokens;
+  }
+
+  private pruneSignIns() {
+    const now = Date.now();
+    for (const [k, v] of this.signIns) if (v.expires < now) this.signIns.delete(k);
+  }
+
+  private oauthStore(id: string) {
+    const key = oauthKey(id);
+    return {
+      load: async (): Promise<UpstreamOAuthState> => {
+        const raw = await this.settings.getSecret(key);
+        if (!raw) return {};
+        try { return JSON.parse(raw) as UpstreamOAuthState; } catch { return {}; }
+      },
+      save: async (st: UpstreamOAuthState): Promise<void> => {
+        await this.settings.setSecret(key, JSON.stringify(st));
+      },
+    };
+  }
+
+  private oauthProvider(row: McpServer, secret: string | null, interactive?: { redirectUrl: string; state: string; onRedirect?: (u: URL) => void }) {
+    const cfg = oauthCfg(row);
+    return new UpstreamOAuthProvider({
+      mode: row.authType === 'oauth_client' ? 'client' : 'user',
+      targetName: row.name,
+      store: this.oauthStore(row.id),
+      clientId: cfg.clientId,
+      clientSecret: secret,
+      scopes: cfg.scopes,
+      ...(interactive ?? {}),
+    });
+  }
+
+  private async oauthView(row: McpServer): Promise<GatewayTargetOAuthView | null> {
+    if (!isOAuth(row.authType)) return null;
+    const cfg = oauthCfg(row);
+    const st = await this.oauthStore(row.id).load();
+    const expiresIn = st.tokens?.expires_in;
+    return {
+      clientId: cfg.clientId ?? null,
+      scopes: cfg.scopes ?? null,
+      registration: cfg.clientId ? 'manual' : st.client ? (/^https:/.test(st.client.client_id) ? 'metadata' : 'dynamic') : null,
+      signedIn: !!st.tokens,
+      canRefresh: !!st.tokens?.refresh_token,
+      expiresAt: st.tokens && st.tokensAt && expiresIn ? new Date(new Date(st.tokensAt).getTime() + expiresIn * 1000).toISOString() : null,
+      signedInBy: st.signedInBy ?? null,
+      signedInAt: st.signedInAt ?? null,
+    };
+  }
+
   // ── internals ──────────────────────────────────────────────────
 
   private async connect(row: McpServer): Promise<Connection> {
@@ -425,8 +645,14 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     if (row.authType === 'bearer' && cred) headers.Authorization = `Bearer ${cred}`;
     if (row.authType === 'header' && cred && row.authHeader) headers[row.authHeader] = cred;
     const client = new Client({ name: 'cerebro-computer', version: '1.0.0' });
-    const transport = new StreamableHTTPClientTransport(new URL(row.url), { requestInit: { headers } });
-    await client.connect(transport, { timeout: LIST_TIMEOUT_MS });
+    const authProvider = isOAuth(row.authType) ? this.oauthProvider(row, cred) : undefined;
+    const transport = new StreamableHTTPClientTransport(new URL(row.url), { requestInit: { headers }, ...(authProvider ? { authProvider } : {}) });
+    try {
+      await client.connect(transport, { timeout: LIST_TIMEOUT_MS });
+    } catch (err) {
+      await client.close().catch(() => undefined);
+      throw err;
+    }
     return client;
   }
 
@@ -490,7 +716,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     const tools = [...row.toolRows].sort(byReviewThenName).map(toolView);
     return {
       id: row.id,
-      kind: 'http',
+      kind: row.kind === 'container' ? 'container' : 'http',
       name: row.name,
       description: row.description,
       enabled: row.enabled,
@@ -510,6 +736,8 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         consecutiveFailures: row.consecutiveFailures,
         downSince: row.healthStatus === 'up' || row.healthStatus === 'unknown' ? null : (await this.outageStart(row.id))?.toISOString() ?? null,
       },
+      oauth: await this.oauthView(row),
+      container: await this.containerView(row),
       healthIntervalSec: row.healthIntervalSec,
       uptime24h,
       hourly,
@@ -606,8 +834,15 @@ function errorText(err: unknown): string {
 }
 
 /** Validate and normalize an input; on a create, name and URL are required. */
-function clean(input: Partial<McpServerInput>, creating: boolean) {
-  const out: Partial<Pick<McpServer, 'name' | 'description' | 'enabled' | 'url' | 'authType' | 'authHeader' | 'healthIntervalSec'>> = {};
+function clean(input: Partial<McpServerInput>, creating: boolean, prevOAuth: { clientId: string | null; scopes: string | null } = { clientId: null, scopes: null }) {
+  const out: Partial<Pick<McpServer, 'name' | 'description' | 'enabled' | 'url' | 'authType' | 'authHeader' | 'healthIntervalSec'>> & { oauthConfig?: Prisma.InputJsonValue } = {};
+  if (input.oauthClientId !== undefined || input.oauthScopes !== undefined) {
+    const clientId = input.oauthClientId !== undefined ? String(input.oauthClientId ?? '').trim() || null : prevOAuth.clientId;
+    const scopes = input.oauthScopes !== undefined ? String(input.oauthScopes ?? '').trim().replace(/\s+/g, ' ') || null : prevOAuth.scopes;
+    if (clientId && clientId.length > 500) throw new BadRequestException('The OAuth client id is too long.');
+    if (scopes && scopes.length > 1000) throw new BadRequestException('The OAuth scopes are too long.');
+    out.oauthConfig = { ...(clientId ? { clientId } : {}), ...(scopes ? { scopes } : {}) };
+  }
   if (input.healthIntervalSec !== undefined) {
     const n = Number(input.healthIntervalSec);
     if (!Number.isInteger(n) || (n !== 0 && (n < 30 || n > 86_400))) {
@@ -669,4 +904,43 @@ export function healthDay(samples: { at: Date; ok: boolean }[], now: Date): { up
     else hourly[i].failed++;
   }
   return { uptime24h: samples.length ? ok / samples.length : null, hourly };
+}
+
+function isOAuth(t: string): boolean {
+  return t === 'oauth_client' || t === 'oauth_user';
+}
+
+function oauthKey(id: string): string {
+  return `mcp.${id}.oauth`;
+}
+
+function oauthCfg(row: Pick<McpServer, 'oauthConfig'>): { clientId: string | null; scopes: string | null } {
+  const c = (row.oauthConfig ?? {}) as { clientId?: unknown; scopes?: unknown };
+  return { clientId: typeof c.clientId === 'string' && c.clientId ? c.clientId : null, scopes: typeof c.scopes === 'string' && c.scopes ? c.scopes : null };
+}
+
+/** URL of a container target whose bridge has no port yet (never connected to). */
+export const CONTAINER_PENDING_URL = 'http://container.invalid/mcp';
+
+/** What Cerebro stores for a container target (McpServer.containerSpec). */
+export interface StoredContainerSpec {
+  dockerInstanceId: string;
+  project: string;
+  runtime: GatewayContainerRuntime;
+  image: string;
+  command: string;
+  env: Record<string, string>;
+  secretEnv: string[];
+  memoryMb: number;
+  host: string | null;
+  hostPort: number | null;
+  state: GatewayContainerState;
+  phase: string | null;
+  error: string | null;
+  deployedAt: string | null;
+}
+
+export function containerSpec(row: Partial<Pick<McpServer, 'kind' | 'containerSpec'>>): StoredContainerSpec | null {
+  if (row.kind !== 'container' || !row.containerSpec || typeof row.containerSpec !== 'object') return null;
+  return row.containerSpec as unknown as StoredContainerSpec;
 }

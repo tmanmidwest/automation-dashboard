@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, ChevronRight, CircleSlash, Loader2, Pencil, Plus, RefreshCw, ShieldAlert, Trash2, Undo2 } from 'lucide-react';
+import { AlertTriangle, Box, Check, ChevronRight, CircleSlash, Download, Loader2, Pencil, Plus, RefreshCw, ScrollText, ShieldAlert, Trash2, Undo2 } from 'lucide-react';
 import type {
+  GatewayContainerLogs,
+  GatewayContainerRuntime,
+  GatewayDockerHost,
   GatewayHealthStatus,
   GatewayRefreshResult,
   GatewayTargetToolView,
@@ -53,8 +56,16 @@ const STATUS_CHIP: Record<GatewayToolStatus, { label: string; cls: string }> = {
   blocked: { label: 'Blocked', cls: 'bg-red-500/15 text-red-400' },
 };
 
+type EnvRow = { name: string; value: string; secret: boolean; /** A stored secret: blank keeps it. */ isSet: boolean };
+
 type Form = {
   id?: string;
+  kind: 'http' | 'container';
+  dockerInstanceId: string;
+  runtime: GatewayContainerRuntime;
+  command: string;
+  envRows: EnvRow[];
+  memoryMb: number;
   name: string;
   description: string;
   enabled: boolean;
@@ -64,13 +75,57 @@ type Form = {
   credential: string;
   credentialSet: boolean;
   healthIntervalSec: number;
+  oauthClientId: string;
+  oauthScopes: string;
 };
-const EMPTY: Form = { name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false, healthIntervalSec: 60 };
+const EMPTY: Form = { kind: 'http', dockerInstanceId: '', runtime: 'node', command: '', envRows: [], memoryMb: 512, name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false, healthIntervalSec: 60, oauthClientId: '', oauthScopes: '' };
+
+const AUTH_LABEL: Record<McpAuthType, string> = {
+  none: 'none',
+  bearer: 'bearer token',
+  header: 'API key header',
+  oauth_client: 'OAuth client credentials',
+  oauth_user: 'OAuth sign-in',
+};
 
 const INTERVAL_LABEL: Record<number, string> = { 0: 'Off', 30: '30 seconds', 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 3600: '1 hour' };
 const SHORT_INTERVAL: Record<number, string> = { 30: '30 s', 60: 'minute', 300: '5 min', 900: '15 min', 3600: 'hour' };
 const intervalLabel = (sec: number) => INTERVAL_LABEL[sec] ?? `${sec} seconds`;
 const pct = (x: number) => `${(Math.floor(x * 1000) / 10).toFixed(x === 1 ? 0 : 1)}%`;
+
+const RUNTIME_LABEL: Record<GatewayContainerRuntime, string> = {
+  node: 'Node (npx)',
+  python: 'Python (uvx)',
+  deno: 'Deno',
+};
+const COMMAND_EXAMPLE: Record<GatewayContainerRuntime, string> = {
+  node: 'npx -y @modelcontextprotocol/server-everything',
+  python: 'uvx mcp-server-fetch',
+  deno: 'deno run -A jsr:@example/mcp-server',
+};
+const MEMORY_OPTIONS = [128, 256, 512, 1024, 2048, 4096];
+const CONTAINER_STATE: Record<string, { label: string; cls: string }> = {
+  deploying: { label: 'Starting', cls: 'bg-sky-500/15 text-sky-300' },
+  running: { label: 'Running', cls: 'bg-emerald-500/15 text-emerald-400' },
+  failed: { label: 'Did not start', cls: 'bg-red-500/15 text-red-400' },
+  removing: { label: 'Removing', cls: 'bg-muted text-muted-foreground' },
+};
+
+/** The edit form for a target as it is now. */
+function formOf(t: GatewayTargetView): Form {
+  const c = t.container;
+  return {
+    id: t.id, kind: t.kind, name: t.name, description: t.description ?? '', enabled: t.enabled, url: c ? '' : t.url,
+    authType: t.authType, authHeader: t.authHeader ?? '', credential: '', credentialSet: t.credentialSet,
+    healthIntervalSec: t.healthIntervalSec,
+    oauthClientId: t.oauth?.clientId ?? '', oauthScopes: t.oauth?.scopes ?? '',
+    dockerInstanceId: c?.dockerInstanceId ?? '', runtime: c?.runtime ?? 'node', command: c?.command ?? '', memoryMb: c?.memoryMb ?? 512,
+    envRows: c ? [
+      ...Object.entries(c.env).map(([name, value]) => ({ name, value, secret: false, isSet: false })),
+      ...c.secretEnv.map((name) => ({ name, value: '', secret: true, isSet: true })),
+    ] : [],
+  };
+}
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'never');
 
@@ -141,7 +196,13 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
 }) {
   const [targets, setTargets] = useState<GatewayTargetView[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // Back from an upstream sign-in page (?oauth=signed_in or ?oauth_error=…).
+  const [notice, setNotice] = useState<string | null>(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get('oauth_error')) return `Sign-in failed: ${q.get('oauth_error')}`;
+    if (q.get('oauth') === 'signed_in') return 'Signed in. Cerebro listed the server\'s tools; approve the ones you want callers to get.';
+    return null;
+  });
   // ?target=<id> (from Act Now or an alert) opens that target's panel.
   const [params] = useSearchParams();
   const [openId, setOpenId] = useState<string | null>(params.get('target'));
@@ -185,7 +246,7 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
         <p className="text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>
       ) : targets.length === 0 ? (
         <div className={`${panelCls} px-5 py-8 text-sm text-muted-foreground text-center`}>
-          No targets yet. Add an MCP server by its Streamable HTTP URL; its tools arrive waiting for your approval.
+          No targets yet. Add an MCP server by its Streamable HTTP URL, or have Cerebro run a stdio server in a container on one of your Docker hosts. Its tools arrive waiting for your approval.
         </div>
       ) : (
         <div className={panelCls}>
@@ -197,7 +258,11 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
                 <p className="font-medium truncate">
                   {t.name} {!t.enabled && <span className="text-xs font-normal text-amber-400">disabled</span>}
                 </p>
-                <p className="text-xs text-muted-foreground font-mono truncate">{t.url}</p>
+                <p className="text-xs text-muted-foreground font-mono truncate">
+                  {t.container
+                    ? <><Box className="inline h-3 w-3 -mt-0.5 mr-1" />{t.container.command}{t.container.dockerInstanceName ? ` · on ${t.container.dockerInstanceName}` : ''}{t.container.state !== 'running' ? ` · ${CONTAINER_STATE[t.container.state].label.toLowerCase()}` : ''}</>
+                    : t.url}
+                </p>
               </div>
               {t.reviewCount > 0 && (
                 <span className="rounded-full bg-amber-400/15 text-amber-300 px-2.5 py-0.5 text-xs font-medium whitespace-nowrap">
@@ -223,11 +288,7 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
           canManage={canManage}
           onClose={() => setOpenId(null)}
           onChanged={replace}
-          onEdit={() => setForm({
-            id: opened.id, name: opened.name, description: opened.description ?? '', enabled: opened.enabled, url: opened.url,
-            authType: opened.authType, authHeader: opened.authHeader ?? '', credential: '', credentialSet: opened.credentialSet,
-            healthIntervalSec: opened.healthIntervalSec,
-          })}
+          onEdit={() => setForm(formOf(opened))}
           onDeleted={() => { setOpenId(null); void load(); }}
           onNotice={setNotice}
         />
@@ -279,6 +340,18 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
+  const [logs, setLogs] = useState<GatewayContainerLogs | null>(null);
+
+  // While its container starts or goes away, follow it.
+  const moving = t.container?.state === 'deploying' || t.container?.state === 'removing' || !!t.container?.phase;
+  useEffect(() => {
+    if (!moving) return;
+    const h = setInterval(() => {
+      api.get<GatewayTargetView>(`/api/gateway/targets/${t.id}`).then(onChanged).catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [moving, t.id]);
 
   async function run<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
     setBusy(key); setErr(null);
@@ -292,12 +365,26 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
     onChanged(r.target);
     onNotice(summarize(r));
   });
+  const signIn = () => run('signin', async () => {
+    const r = await api.post<{ url: string }>(`/api/gateway/targets/${t.id}/oauth/start`);
+    if (r.url) window.location.assign(r.url);
+    else { onChanged(await api.get<GatewayTargetView>(`/api/gateway/targets/${t.id}`)); onNotice(`Still signed in to ${t.name}.`); }
+  });
+  const signOut = () => {
+    if (!confirm(`Forget the sign-in to "${t.name}"? Its tools stop working until someone signs in again.`)) return;
+    void run('signout', async () => { onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/oauth/signout`)); });
+  };
+  const redeploy = (pull: boolean) => run(pull ? 'pull' : 'redeploy', async () => {
+    onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/container/redeploy`, { pull }));
+  });
+  const showLogs = () => run('logs', async () => { setLogs(await api.get<GatewayContainerLogs>(`/api/gateway/targets/${t.id}/container/logs`)); });
   const review = (body: GatewayToolReviewInput, key: string) => run(key, async () => {
     onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/tools/review`, body));
   });
   const remove = () => {
     const agents = t.agents.length ? ` It is attached to ${t.agents.join(', ')}; they lose its tools.` : '';
-    if (!confirm(`Delete the target "${t.name}" and its credential?${agents}`)) return;
+    const what = t.container ? `Delete the target "${t.name}"? Cerebro stops and removes its container on ${t.container.dockerInstanceName ?? 'the host'} and deletes its secrets.` : `Delete the target "${t.name}" and its credential?`;
+    if (!confirm(`${what}${agents}`)) return;
     void run('delete', async () => { await api.delete(`/api/gateway/targets/${t.id}`); onDeleted(); });
   };
 
@@ -306,7 +393,7 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
   const shownRest = showAll ? rest : rest.slice(0, 12);
 
   return (
-    <Sheet open onClose={onClose} title={t.name} description={t.description ?? t.url}>
+    <Sheet open onClose={onClose} title={t.name} description={t.description ?? (t.container ? t.container.command : t.url)}>
       <div className="space-y-6">
         {err && <p className="text-sm text-destructive">{err}</p>}
 
@@ -324,12 +411,20 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
               Down{t.health.downSince ? ` since ${new Date(t.health.downSince).toLocaleString()}` : ''}. Calls to its tools fail straight away; Cerebro checks it every 30 seconds and uses it again as soon as it answers.
             </p>
           )}
-          <p className="text-xs font-mono break-all text-muted-foreground">{t.url}</p>
+          {t.container && t.container.hostPort == null
+            ? null
+            : <p className="text-xs font-mono break-all text-muted-foreground">{t.url}</p>}
+          {t.container ? (
+            <p className="text-xs text-muted-foreground">Auth: a key only Cerebro holds; the container refuses anything without it.{!t.enabled && ' · disabled'}</p>
+          ) : (
           <p className="text-xs text-muted-foreground">
-            Auth: {t.authType === 'none' ? 'none' : t.authType === 'bearer' ? 'bearer token' : `header ${t.authHeader}`}
-            {t.authType !== 'none' && (t.credentialSet ? ' (credential in the vault)' : ' (no credential set)')}
+            Auth: {t.authType === 'header' ? `header ${t.authHeader}` : AUTH_LABEL[t.authType]}
+            {(t.authType === 'bearer' || t.authType === 'header') && (t.credentialSet ? ' (credential in the vault)' : ' (no credential set)')}
+            {t.authType.startsWith('oauth') && t.oauth && ` · client ${t.oauth.clientId ?? (t.oauth.registration === 'dynamic' ? 'registered by Cerebro' : t.oauth.registration === 'metadata' ? 'metadata document' : 'registered at sign-in')}${t.credentialSet ? ' with secret' : ''}${t.oauth.scopes ? ` · scopes ${t.oauth.scopes}` : ''}`}
             {!t.enabled && ' · disabled'}
           </p>
+          )}
+          {t.oauth && <OAuthStatus t={t} canManage={canManage} busy={busy} onSignIn={signIn} onSignOut={signOut} />}
           {t.lastError && (
             <p className="text-sm text-red-400 flex items-start gap-2"><AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" /> {t.lastError}</p>
           )}
@@ -345,6 +440,66 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
             </div>
           )}
         </section>
+
+        {t.container && (
+          <section className="space-y-2">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex-1">Container</h3>
+              <span className={cn('rounded-full px-2.5 py-0.5 text-xs font-medium', CONTAINER_STATE[t.container.state].cls)}>
+                {t.container.state === 'deploying' && <Loader2 className="inline h-3 w-3 mr-1 -mt-0.5 animate-spin" />}
+                {CONTAINER_STATE[t.container.state].label}
+              </span>
+            </div>
+            {t.container.phase && <p className="text-sm text-muted-foreground">{t.container.phase}</p>}
+            {t.container.state === 'failed' && t.container.error && (
+              <pre className="text-xs text-red-400 whitespace-pre-wrap break-words rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 max-h-48 overflow-auto">{t.container.error}</pre>
+            )}
+            <dl className="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 text-sm">
+              <dt className="text-muted-foreground">Host</dt>
+              <dd>{t.container.dockerInstanceName ?? 'missing Docker connector'}{t.container.host ? <span className="text-muted-foreground"> · {t.container.host}{t.container.hostPort ? `:${t.container.hostPort}` : ''}</span> : null}</dd>
+              <dt className="text-muted-foreground">Runs</dt>
+              <dd className="font-mono text-xs break-all pt-0.5">{t.container.command}</dd>
+              <dt className="text-muted-foreground">Image</dt>
+              <dd className="font-mono text-xs break-all pt-0.5">{t.container.image}</dd>
+              <dt className="text-muted-foreground">Memory</dt>
+              <dd>{t.container.memoryMb} MB</dd>
+              {(Object.keys(t.container.env).length > 0 || t.container.secretEnv.length > 0) && (
+                <>
+                  <dt className="text-muted-foreground">Environment</dt>
+                  <dd className="font-mono text-xs break-all pt-0.5">
+                    {[...Object.keys(t.container.env), ...t.container.secretEnv.map((n) => `${n} (secret)`)].join(', ')}
+                  </dd>
+                </>
+              )}
+              <dt className="text-muted-foreground">Container</dt>
+              <dd className="font-mono text-xs break-all pt-0.5">{t.container.project}</dd>
+              {t.container.deployedAt && (
+                <>
+                  <dt className="text-muted-foreground">Started</dt>
+                  <dd>{when(t.container.deployedAt)}</dd>
+                </>
+              )}
+            </dl>
+            {canManage && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                <Button size="sm" variant="outline" onClick={() => redeploy(false)} disabled={!!busy || moving}>
+                  {busy === 'redeploy' ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Restart
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => redeploy(true)} disabled={!!busy || moving} title="Pull a newer bridge image, then start again">
+                  {busy === 'pull' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />} Update image
+                </Button>
+                <Button size="sm" variant="outline" onClick={showLogs} disabled={!!busy}>
+                  {busy === 'logs' ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScrollText className="h-4 w-4" />} {logs ? 'Reload logs' : 'Logs'}
+                </Button>
+              </div>
+            )}
+            {logs && (
+              <pre className="text-[11px] leading-snug font-mono whitespace-pre-wrap break-words rounded-lg border border-surface-border bg-black/30 px-3 py-2 max-h-72 overflow-auto">
+                {logs.lines.trim() || 'No output yet.'}
+              </pre>
+            )}
+          </section>
+        )}
 
         {toReview.length > 0 && (
           <section className="space-y-3">
@@ -507,6 +662,44 @@ function ReviewCard({ tool, canManage, busy, onApprove, onBlock }: {
   );
 }
 
+/** OAuth targets: whether Cerebro holds a working sign-in, and the Sign in / Sign out buttons. */
+function OAuthStatus({ t, canManage, busy, onSignIn, onSignOut }: {
+  t: GatewayTargetView;
+  canManage: boolean;
+  busy: string | null;
+  onSignIn: () => void;
+  onSignOut: () => void;
+}) {
+  const o = t.oauth!;
+  const user = t.authType === 'oauth_user';
+  const expires = o.expiresAt ? new Date(o.expiresAt) : null;
+  return (
+    <div className={cn('rounded-md border px-3 py-2.5 text-sm space-y-2', o.signedIn ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-amber-400/40 bg-amber-400/5')}>
+      <p>
+        {o.signedIn
+          ? <>
+              <b className="font-medium">{user ? 'Signed in' : 'Token held'}</b>
+              {o.signedInBy && <> by {o.signedInBy}</>}
+              {o.signedInAt && <> on {new Date(o.signedInAt).toLocaleString()}</>}.{' '}
+              <span className="text-muted-foreground">
+                {expires && `Access token ${expires.getTime() > Date.now() ? 'expires' : 'expired'} ${expires.toLocaleString()}; `}
+                {user ? (o.canRefresh ? 'Cerebro renews it on its own.' : 'no refresh token, so someone signs in again when it expires.') : 'Cerebro gets a new one when it expires.'}
+              </span>
+            </>
+          : user
+            ? <><b className="font-medium text-amber-300">Not signed in.</b> <span className="text-muted-foreground">Sign in once and Cerebro keeps the token in the vault; every caller of this target then acts with your access to the server.</span></>
+            : <span className="text-muted-foreground">No token yet; Cerebro asks for one on the first check.</span>}
+      </p>
+      {canManage && user && (
+        <div className="flex gap-2">
+          <Button size="sm" onClick={onSignIn} disabled={!!busy}>{busy === 'signin' && <Loader2 className="h-4 w-4 animate-spin" />}{o.signedIn ? 'Sign in again' : 'Sign in'}</Button>
+          {o.signedIn && <Button size="sm" variant="outline" onClick={onSignOut} disabled={!!busy}>Sign out</Button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** The last 24 hours, one bar per hour: green all passed, amber some failed, red all failed. */
 function DayStrip({ t }: { t: GatewayTargetView }) {
   return (
@@ -552,15 +745,33 @@ function TargetForm({ form, setForm, onSaved }: {
 }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hosts, setHosts] = useState<GatewayDockerHost[] | null>(null);
   useEffect(() => { setError(null); }, [form?.id, form === null]);
+  const isContainer = form?.kind === 'container';
+  useEffect(() => {
+    if (!isContainer || hosts) return;
+    api.get<GatewayDockerHost[]>('/api/gateway/targets/container-hosts').then(setHosts).catch(() => setHosts([]));
+  }, [isContainer, hosts]);
+
+  const setRow = (i: number, patch: Partial<EnvRow>) => form && setForm({ ...form, envRows: form.envRows.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
 
   async function save() {
     if (!form) return;
     setSaving(true); setError(null);
-    const body = {
+    const rows = form.envRows.filter((r) => r.name.trim());
+    const body = form.kind === 'container' ? {
+      kind: 'container' as const,
+      name: form.name, description: form.description || null, enabled: form.enabled, healthIntervalSec: form.healthIntervalSec,
+      container: {
+        dockerInstanceId: form.dockerInstanceId, runtime: form.runtime, command: form.command, memoryMb: form.memoryMb,
+        env: Object.fromEntries(rows.filter((r) => !r.secret).map((r) => [r.name.trim(), r.value])),
+        secretEnv: Object.fromEntries(rows.filter((r) => r.secret).map((r) => [r.name.trim(), r.value === '' && r.isSet ? null : r.value])),
+      },
+    } : {
       name: form.name, description: form.description || null, enabled: form.enabled, url: form.url,
       authType: form.authType, authHeader: form.authType === 'header' ? form.authHeader : null,
       healthIntervalSec: form.healthIntervalSec,
+      ...(form.authType.startsWith('oauth') ? { oauthClientId: form.oauthClientId || null, oauthScopes: form.oauthScopes || null } : {}),
       ...(form.credential ? { credential: form.credential } : {}),
     };
     try {
@@ -578,16 +789,30 @@ function TargetForm({ form, setForm, onSaved }: {
       open={!!form}
       onClose={() => { if (!saving) setForm(null); }}
       title={form?.id ? 'Edit target' : 'Add target'}
-      description="An MCP server reached over Streamable HTTP. The credential is stored encrypted in the Secrets Vault and never shown again."
+      description={isContainer
+        ? 'A stdio MCP server that Cerebro runs in a container on one of your Docker hosts, behind a bridge only Cerebro can call. Secrets are stored encrypted in the Secrets Vault.'
+        : 'An MCP server reached over Streamable HTTP. The credential is stored encrypted in the Secrets Vault and never shown again.'}
       footer={
         <>
           <Button variant="outline" onClick={() => setForm(null)} disabled={saving}>Cancel</Button>
-          <Button onClick={save} disabled={saving}>{saving && <Loader2 className="h-4 w-4 animate-spin" />}{form?.id ? 'Save' : 'Add and list tools'}</Button>
+          <Button onClick={save} disabled={saving}>{saving && <Loader2 className="h-4 w-4 animate-spin" />}{form?.id ? (isContainer ? 'Save and restart' : 'Save') : isContainer ? 'Add and start' : 'Add and list tools'}</Button>
         </>
       }
     >
       {form && (
         <div className="space-y-4">
+          {!form.id && (
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Where the server runs">
+              {([['http', 'Remote server', 'Reach it at a URL'], ['container', 'Run it in a container', 'npx / uvx server, on a Docker host']] as const).map(([k, label, hint]) => (
+                <button key={k} type="button" role="radio" aria-checked={form.kind === k}
+                  onClick={() => setForm({ ...form, kind: k })}
+                  className={cn('rounded-lg border px-3 py-2 text-left transition-colors', form.kind === k ? 'border-primary bg-primary/10' : 'border-surface-border hover:bg-surface-strip/40')}>
+                  <span className="block text-sm font-medium">{label}</span>
+                  <span className="block text-xs text-muted-foreground">{hint}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="space-y-1.5">
             <Label>Name</Label>
             <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Home Assistant" />
@@ -596,6 +821,59 @@ function TargetForm({ form, setForm, onSaved }: {
             <Label>Description</Label>
             <Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Optional" />
           </div>
+          {isContainer && (
+            <>
+              <div className="space-y-1.5">
+                <Label>Docker host</Label>
+                <select className={selectCls} value={form.dockerInstanceId} onChange={(e) => setForm({ ...form, dockerInstanceId: e.target.value })}>
+                  <option value="">{hosts === null ? 'Loading…' : hosts.length ? 'Pick a host' : 'No Docker connectors yet'}</option>
+                  {(hosts ?? []).map((h) => (
+                    <option key={h.id} value={h.id} disabled={!h.deployable}>{h.name}{h.host ? ` (${h.host})` : ''}{h.deployable ? '' : ' · no SSH set'}</option>
+                  ))}
+                </select>
+                <p className="text-xs text-muted-foreground">Deployed over SSH, like App Replicator. Cerebro must be able to reach the host on the port it picks (from 18100 up).</p>
+              </div>
+              <div className="grid grid-cols-[1fr_8rem] gap-3">
+                <div className="space-y-1.5">
+                  <Label>Runtime</Label>
+                  <select className={selectCls} value={form.runtime} onChange={(e) => setForm({ ...form, runtime: e.target.value as GatewayContainerRuntime })}>
+                    {(Object.keys(RUNTIME_LABEL) as GatewayContainerRuntime[]).map((r) => <option key={r} value={r}>{RUNTIME_LABEL[r]}</option>)}
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label>Memory</Label>
+                  <select className={selectCls} value={form.memoryMb} onChange={(e) => setForm({ ...form, memoryMb: Number(e.target.value) })}>
+                    {[...new Set([...MEMORY_OPTIONS, form.memoryMb])].sort((a, b) => a - b).map((m) => <option key={m} value={m}>{m >= 1024 ? `${m / 1024} GB` : `${m} MB`}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Command</Label>
+                <Input className="font-mono text-sm" value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} placeholder={COMMAND_EXAMPLE[form.runtime]} />
+                <p className="text-xs text-muted-foreground">What you would put in a client's <span className="font-mono">command</span> and <span className="font-mono">args</span>, on one line. It runs in the container, never inside Cerebro.</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Environment</Label>
+                {form.envRows.map((r, i) => (
+                  <div key={i} className="grid grid-cols-[10rem_1fr_auto_auto] gap-2 items-center">
+                    <Input className="font-mono text-xs" value={r.name} placeholder="NAME" onChange={(e) => setRow(i, { name: e.target.value })} disabled={r.isSet} />
+                    <Input className="font-mono text-xs" type={r.secret ? 'password' : 'text'} value={r.value}
+                      placeholder={r.isSet ? '•••••••• (set, blank keeps it)' : 'value'} onChange={(e) => setRow(i, { value: e.target.value })} />
+                    <label className="flex items-center gap-1 text-xs text-muted-foreground whitespace-nowrap">
+                      <input type="checkbox" checked={r.secret} disabled={r.isSet} onChange={(e) => setRow(i, { secret: e.target.checked })} /> secret
+                    </label>
+                    <button type="button" className="text-muted-foreground hover:text-red-400" title="Remove"
+                      onClick={() => setForm({ ...form, envRows: form.envRows.filter((_, j) => j !== i) })}><Trash2 className="h-4 w-4" /></button>
+                  </div>
+                ))}
+                <Button size="sm" variant="outline" type="button" onClick={() => setForm({ ...form, envRows: [...form.envRows, { name: '', value: '', secret: true, isSet: false }] })}>
+                  <Plus className="h-4 w-4" /> Add variable
+                </Button>
+                <p className="text-xs text-muted-foreground">API keys the server needs. Secret values go to the vault and to the container, never back to this page.</p>
+              </div>
+            </>
+          )}
+          {!isContainer && (<>
           <div className="space-y-1.5">
             <Label>URL</Label>
             <Input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://mcp.example.com/mcp" />
@@ -605,19 +883,40 @@ function TargetForm({ form, setForm, onSaved }: {
             <select className={selectCls} value={form.authType} onChange={(e) => setForm({ ...form, authType: e.target.value as McpAuthType })}>
               <option value="bearer">Bearer token (Authorization header)</option>
               <option value="header">API key in a custom header</option>
+              <option value="oauth_user">OAuth: sign in once from here</option>
+              <option value="oauth_client">OAuth: client credentials (client id and secret)</option>
               <option value="none">None</option>
             </select>
+            {form.authType === 'oauth_user' && (
+              <p className="text-xs text-muted-foreground">
+                After saving, press <b>Sign in</b> on the target. Cerebro finds the server's sign-in page, registers itself there if it can, and keeps the token in the vault.
+              </p>
+            )}
           </div>
+          {form.authType.startsWith('oauth') && (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label>Client id{form.authType === 'oauth_user' && <span className="text-xs text-muted-foreground font-normal"> (optional)</span>}</Label>
+                <Input value={form.oauthClientId} onChange={(e) => setForm({ ...form, oauthClientId: e.target.value })}
+                  placeholder={form.authType === 'oauth_user' ? 'blank: Cerebro registers itself' : 'from the provider'} />
+              </div>
+              <div className="space-y-1.5">
+                <Label>Scopes <span className="text-xs text-muted-foreground font-normal">(optional)</span></Label>
+                <Input value={form.oauthScopes} onChange={(e) => setForm({ ...form, oauthScopes: e.target.value })} placeholder="e.g. repo read:org" />
+              </div>
+            </div>
+          )}
           {form.authType === 'header' && (
             <div className="space-y-1.5">
               <Label>Header name</Label>
               <Input value={form.authHeader} onChange={(e) => setForm({ ...form, authHeader: e.target.value })} placeholder="X-API-Key" />
             </div>
           )}
-          {form.authType !== 'none' && (
+          {form.authType !== 'none' && !(form.authType === 'oauth_user' && !form.oauthClientId) && (
             <div className="space-y-1.5">
               <Label>
-                {form.authType === 'bearer' ? 'Token' : 'API key'}{' '}
+                {form.authType === 'bearer' ? 'Token' : form.authType === 'header' ? 'API key' : 'Client secret'}
+                {form.authType === 'oauth_user' && <span className="text-xs text-muted-foreground font-normal"> (if the client has one)</span>}{' '}
                 {form.credentialSet && <span className="text-xs text-emerald-500">(set, leave blank to keep)</span>}
               </Label>
               <Input type="password" value={form.credential} onChange={(e) => setForm({ ...form, credential: e.target.value })}
@@ -627,6 +926,7 @@ function TargetForm({ form, setForm, onSaved }: {
               </p>
             </div>
           )}
+          </>)}
           <div className="space-y-1.5">
             <Label>Check health every</Label>
             <select className={selectCls} value={form.healthIntervalSec} onChange={(e) => setForm({ ...form, healthIntervalSec: Number(e.target.value) })}>

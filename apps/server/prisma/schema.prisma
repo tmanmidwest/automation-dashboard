@@ -132,13 +132,21 @@ model McpServer {
   name             String
   description      String?
   enabled          Boolean   @default(true)
-  /// 'http' (Streamable HTTP upstream). 'cerebro' and 'container' arrive in later gateway PRs.
+  /// 'http' (Streamable HTTP upstream) | 'container' (a stdio server Cerebro runs in a bridge
+  /// container on a Docker host; url and bearer key are then Cerebro's own).
   kind             String    @default("http")
+  /// kind 'container': { dockerInstanceId, project, runtime, command, env, secretEnv[], memoryMb,
+  /// hostPort, host, state, phase, error, deployedAt }. Secret env values live in the vault.
+  containerSpec    Json?
   /// Streamable HTTP endpoint, e.g. https://mcp.example.com/mcp
   url              String
   /// 'none' | 'bearer' (Authorization: Bearer <credential>) | 'header' (<authHeader>: <credential>)
+  /// | 'oauth_client' (client_credentials) | 'oauth_user' (someone signs in once from the target panel)
   authType         String    @default("none")
   authHeader       String?
+  /// OAuth to the upstream (authType 'oauth_client' | 'oauth_user'): { clientId?, scopes? }.
+  /// The client secret, tokens and any dynamically registered client live in the vault.
+  oauthConfig      Json?
   toolsRefreshedAt DateTime?
   lastError        String?
   /// Health from the last check (a refresh counts as one): 'unknown' | 'up' | 'degraded' | 'down'.
