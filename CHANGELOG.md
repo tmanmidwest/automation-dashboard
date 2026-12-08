@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **MCP Gateway, part 5b: run stdio MCP servers in containers** (docs/mcp-gateway.md). Add a
+  target with **Run it in a container**, pick a Docker host and give the `npx` / `uvx` command
+  and any API keys. Cerebro deploys it behind a bridge on that host, which only Cerebro can call,
+  then treats it like any other target: tools wait for review, health checks and alerts apply,
+  and endpoints can offer it. Restart, update the image and read its logs from the target panel;
+  deleting the target removes the container. Migration `0072_gateway_container_targets`; new
+  optional settings `GATEWAY_BRIDGE_IMAGE` and `GATEWAY_BRIDGE_VERSION`.
 - **MCP Gateway, part 5a: Cerebro signs in to upstream servers with OAuth** (docs/mcp-gateway.md).
   A target can now use "OAuth: sign in once from here": press **Sign in** on the target, sign in
   to the server in your browser, and Cerebro keeps and refreshes the token for every endpoint

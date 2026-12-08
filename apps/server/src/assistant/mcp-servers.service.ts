@@ -13,6 +13,9 @@ import type {
   GatewayToolReviewInput,
   GatewayToolStatus,
   McpAuthType,
+  GatewayContainerRuntime,
+  GatewayContainerState,
+  GatewayContainerView,
   McpServerInput,
   McpServerView,
   McpToolInfo,
@@ -143,6 +146,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
   }
 
   async create(input: McpServerInput, credential?: string, actor?: ActorCtx): Promise<McpServerView> {
+    if (input.kind && input.kind !== 'http') throw new BadRequestException('Add container targets through the gateway.');
     const data = clean(input, true);
     if (data.authType === 'oauth_client' && !(data.oauthConfig as { clientId?: string } | undefined)?.clientId) {
       throw new BadRequestException('Enter the OAuth client id for client credentials.');
@@ -154,8 +158,37 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     return this.view(await this.get(created.id));
   }
 
+  /**
+   * Add a container target (kind 'container'). GatewayContainersService owns the container; the
+   * row starts with a placeholder URL until the bridge is up, and Cerebro's own random key as the
+   * bearer credential, which the bridge requires on every request.
+   */
+  async createContainerTarget(input: McpServerInput, spec: StoredContainerSpec, apiKey: string, actor?: ActorCtx): Promise<TargetRow> {
+    const data = clean({ name: input.name, description: input.description, enabled: input.enabled, healthIntervalSec: input.healthIntervalSec }, false);
+    if (!data.name) throw new BadRequestException('A name is required.');
+    const created = await this.prisma.mcpServer.create({
+      data: { ...data, name: data.name, kind: 'container', url: CONTAINER_PENDING_URL, authType: 'bearer', containerSpec: spec as unknown as Prisma.InputJsonValue },
+    });
+    await this.settings.setSecret(secretKey(created.id), apiKey, actor);
+    return this.get(created.id);
+  }
+
+  /** Save a container target's spec (and its URL once the bridge has a port); drops the open session. */
+  async setContainerSpec(id: string, spec: StoredContainerSpec, url?: string): Promise<void> {
+    await this.prisma.mcpServer.update({
+      where: { id },
+      data: { containerSpec: spec as unknown as Prisma.InputJsonValue, ...(url ? { url } : {}) },
+    });
+    await this.disconnect(id);
+  }
+
   async update(id: string, patch: Partial<McpServerInput>, credential?: string, actor?: ActorCtx): Promise<McpServerView> {
     const before = await this.get(id);
+    if (before.kind === 'container') {
+      // Cerebro picks the URL and key of a container target; only the basics are editable here.
+      const bad = (['url', 'authType', 'authHeader', 'oauthClientId', 'oauthScopes'] as const).filter((k) => patch[k] !== undefined);
+      if (bad.length || credential !== undefined) throw new BadRequestException('Cerebro sets the address and key of a container target itself.');
+    }
     const data = clean(patch, false, oauthCfg(before));
     if ((data.authType ?? before.authType) === 'oauth_client' && !(data.oauthConfig ? (data.oauthConfig as { clientId?: string }).clientId : oauthCfg(before).clientId)) {
       throw new BadRequestException('Enter the OAuth client id for client credentials.');
@@ -200,9 +233,14 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     const row = await this.get(id);
     // Nobody has signed in yet: say so, without counting it as a failed check.
     if (!(await this.readyToConnect(row))) {
+      const c = containerSpec(row);
+      const why = !c ? 'Not signed in yet. Press Sign in on this target.'
+        : c.state === 'failed' ? `The container did not start: ${c.error ?? 'see its logs'}`
+        : c.state === 'removing' ? 'The container is being removed.'
+        : 'The container is still starting.';
       const waiting = await this.prisma.mcpServer.update({
         where: { id },
-        data: { lastError: 'Not signed in yet. Press Sign in on this target.', healthStatus: 'unknown', consecutiveFailures: 0 },
+        data: { lastError: why, healthStatus: 'unknown', consecutiveFailures: 0 },
         include: { toolRows: true },
       });
       return { target: await this.targetView(waiting), added: [], changed: [], removed: [], restored: [] };
@@ -500,8 +538,33 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     return this.targetView(row);
   }
 
+  private async containerView(row: McpServer): Promise<GatewayContainerView | null> {
+    const c = containerSpec(row);
+    if (!c) return null;
+    const inst = await this.prisma.connectorInstance.findUnique({ where: { id: c.dockerInstanceId }, select: { name: true } }).catch(() => null);
+    return {
+      dockerInstanceId: c.dockerInstanceId,
+      dockerInstanceName: inst?.name ?? null,
+      host: c.host ?? null,
+      hostPort: c.hostPort ?? null,
+      project: c.project,
+      runtime: c.runtime,
+      image: c.image,
+      command: c.command,
+      env: c.env ?? {},
+      secretEnv: c.secretEnv ?? [],
+      memoryMb: c.memoryMb,
+      state: c.state,
+      phase: c.phase ?? null,
+      error: c.error ?? null,
+      deployedAt: c.deployedAt ?? null,
+    };
+  }
+
   /** Whether a target can connect without someone signing in first. */
-  async readyToConnect(row: Pick<McpServer, 'id' | 'authType'>): Promise<boolean> {
+  async readyToConnect(row: Pick<McpServer, 'id' | 'authType'> & Partial<Pick<McpServer, 'kind' | 'containerSpec'>>): Promise<boolean> {
+    // A container target is reachable only once its bridge is up.
+    if (row.kind === 'container') return containerSpec(row)?.state === 'running';
     if (row.authType !== 'oauth_user') return true;
     return !!(await this.oauthStore(row.id).load()).tokens;
   }
@@ -650,7 +713,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     const tools = [...row.toolRows].sort(byReviewThenName).map(toolView);
     return {
       id: row.id,
-      kind: 'http',
+      kind: row.kind === 'container' ? 'container' : 'http',
       name: row.name,
       description: row.description,
       enabled: row.enabled,
@@ -671,6 +734,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         downSince: row.healthStatus === 'up' || row.healthStatus === 'unknown' ? null : (await this.outageStart(row.id))?.toISOString() ?? null,
       },
       oauth: await this.oauthView(row),
+      container: await this.containerView(row),
       healthIntervalSec: row.healthIntervalSec,
       uptime24h,
       hourly,
@@ -850,4 +914,30 @@ function oauthKey(id: string): string {
 function oauthCfg(row: Pick<McpServer, 'oauthConfig'>): { clientId: string | null; scopes: string | null } {
   const c = (row.oauthConfig ?? {}) as { clientId?: unknown; scopes?: unknown };
   return { clientId: typeof c.clientId === 'string' && c.clientId ? c.clientId : null, scopes: typeof c.scopes === 'string' && c.scopes ? c.scopes : null };
+}
+
+/** URL of a container target whose bridge has no port yet (never connected to). */
+export const CONTAINER_PENDING_URL = 'http://container.invalid/mcp';
+
+/** What Cerebro stores for a container target (McpServer.containerSpec). */
+export interface StoredContainerSpec {
+  dockerInstanceId: string;
+  project: string;
+  runtime: GatewayContainerRuntime;
+  image: string;
+  command: string;
+  env: Record<string, string>;
+  secretEnv: string[];
+  memoryMb: number;
+  host: string | null;
+  hostPort: number | null;
+  state: GatewayContainerState;
+  phase: string | null;
+  error: string | null;
+  deployedAt: string | null;
+}
+
+export function containerSpec(row: Partial<Pick<McpServer, 'kind' | 'containerSpec'>>): StoredContainerSpec | null {
+  if (row.kind !== 'container' || !row.containerSpec || typeof row.containerSpec !== 'object') return null;
+  return row.containerSpec as unknown as StoredContainerSpec;
 }

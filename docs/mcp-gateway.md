@@ -14,8 +14,8 @@ https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 | 2 | Endpoints at `/gw/<slug>/mcp`, routing, per-call log (migration `0069_gateway_endpoints`) | done (#120) |
 | 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover (migration `0070_gateway_callers`) | done (#121) |
 | 4 | Health probes, alerts, Act Now cards (no migration) | #122 |
-| 5a | Upstream OAuth: Cerebro signs in to targets (migration `0071_gateway_upstream_oauth`) | this change |
-| 5b | Stdio servers run in containers as targets | planned |
+| 5a | Upstream OAuth: Cerebro signs in to targets (migration `0071_gateway_upstream_oauth`) | 5a PR |
+| 5b | Stdio servers run in containers as targets (migration `0072_gateway_container_targets`) | this change |
 | 6 | `/mcp` becomes an alias of the built-in endpoint; docs | planned |
 
 ## Targets (PR 1)
@@ -158,6 +158,60 @@ API (`gateway:manage`, session only): `POST /api/gateway/targets/:id/oauth/start
 `GET /api/gateway/targets/oauth/callback`, `POST /api/gateway/targets/:id/oauth/signout`. Target
 create and update take `oauthClientId` and `oauthScopes`; the target view adds `oauth`.
 Audit: `gateway.target_signed_in`, `gateway.target_sign_in_failed`, `gateway.target_signed_out`.
+
+## Container targets (PR 5b)
+
+Many MCP servers only speak stdio: a client starts them with `npx` or `uvx` and talks over
+stdin/stdout. A container target runs such a server for you, on one of your Docker hosts, so
+every endpoint can use it like any remote server. Untrusted package code never runs inside
+Cerebro's container.
+
+**Add one.** Targets → **Add target** → **Run it in a container**. Pick a Docker host (any Docker
+connector with SSH set, the same requirement as App Replicator), a runtime, the command line
+(for example `npx -y @modelcontextprotocol/server-everything` or `uvx mcp-server-fetch`), any
+environment variables (mark API keys **secret**), and a memory cap. **Add and start** returns
+at once; the panel follows the deploy, then lists the server's tools, which wait for review
+like any other target's.
+
+**What Cerebro deploys.** A compose stack named `cerebro-mcp-<name>-<4 hex>` in the Docker
+connector's stacks directory, managed like the connector's other stacks (it shows in its stacks
+list, with revisions). One service runs the [supergateway](https://github.com/supercorp-ai/supergateway)
+bridge (`GATEWAY_BRIDGE_IMAGE`, default `supercorp/supergateway`, tag `GATEWAY_BRIDGE_VERSION`,
+default `4.4.0`, plus `-uvx` for Python and `-deno` for Deno). It starts the command over stdio
+and serves it as stateless Streamable HTTP on a host port Cerebro picks from 18100 up, so
+Cerebro must be able to reach that port on the host.
+
+- The bridge requires a random 256-bit key on every request (`SUPERGATEWAY_API_KEY`). Only
+  Cerebro holds it (vault `mcp.<id>.credential`); the target uses it as its bearer token. Anyone
+  else on the network who finds the port gets 401.
+- Memory cap (64 MB to 8 GB, default 512 MB), 512 processes, `no-new-privileges`, no host mounts,
+  `restart: unless-stopped`, label `cerebro.gateway.target=<id>`.
+- Secret variables live in the vault as `mcp.<id>.env.<NAME>`. They reach the container through
+  the stack's `.env` file on the host (as with App Replicator), never the compose file, and never
+  come back to the browser. `SUPERGATEWAY_*` names are reserved.
+- `$` in the command is kept literally.
+
+**Running it.** The container section of the panel shows the host and port, image, command,
+memory, variable names and state (Starting, Running, Did not start), with **Restart**, **Update
+image** (pull a newer bridge image, then restart) and **Logs** (the last 300 lines of the
+bridge and the server's stderr). Health checks, alerts, tool pinning and endpoints work as for
+any target: a stopped container fails its checks and, after 3, the target is down until
+**Restart** brings it back. A target whose container has not started yet is not counted as down.
+
+**Editing** the command, runtime, variables, memory or host saves and restarts it (a new host
+removes it from the old one first). The URL and key can't be edited by hand. A blank secret
+keeps the stored value.
+
+**Deleting** the target stops the container (`docker compose down`, no volumes are kept because
+there are none), removes its folder on the host and its stack record, and deletes its secrets.
+
+API (`gateway:manage`, session only): `POST /api/gateway/targets` with `kind: 'container'` and
+`container: { dockerInstanceId, runtime, command, env, secretEnv, memoryMb }`; `PUT` with
+`container` redeploys (a `secretEnv` value of null keeps the stored secret);
+`POST :id/container/redeploy { pull }`; `GET :id/container/logs`;
+`GET /api/gateway/targets/container-hosts`. Stored in `McpServer.containerSpec`
+(migration `0072`). Audit: `gateway.target_created|updated|deleted` with `kind: 'container'`,
+`gateway.container_redeployed`.
 
 ## Endpoints (PR 2)
 

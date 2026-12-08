@@ -5,6 +5,7 @@
 import type { AutomationRuleInput } from './automations';
 import type { Permission } from './rbac';
 import type { AgentGovernance, ZumaSyncState } from './zuma';
+import type { GatewayContainerInput } from './gateway';
 
 /** Which LLM backend the assistant talks to. */
 export type LlmBackend = 'ollama' | 'openai-compat' | 'anthropic';
@@ -162,6 +163,9 @@ export interface McpServerInput {
   oauthClientId?: string | null;
   /** OAuth: scopes to ask for, space-separated (empty = what the server suggests). */
   oauthScopes?: string | null;
+  /** MCP Gateway: 'container' runs a stdio server in a bridge container on a Docker host (url and auth are then Cerebro's). */
+  kind?: 'http' | 'container';
+  container?: GatewayContainerInput;
 }
 
 export interface McpServerView extends McpServerInput {
