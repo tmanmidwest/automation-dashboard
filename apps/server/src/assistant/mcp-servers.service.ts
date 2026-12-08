@@ -24,9 +24,13 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 import type { ActorCtx } from '../secrets/secrets.service';
 import type { CatalogTool } from '../tools/tool-catalog.service';
-import { auth as sdkAuth } from '@modelcontextprotocol/sdk/client/auth.js';
+import {
+  auth as sdkAuth,
+  discoverAuthorizationServerMetadata,
+  discoverOAuthProtectedResourceMetadata,
+} from '@modelcontextprotocol/sdk/client/auth.js';
 import { randomBytes } from 'crypto';
-import { SignInNeededError, UpstreamOAuthProvider, type UpstreamOAuthState } from './upstream-oauth';
+import { guardTokenRefresh, SignInNeededError, UpstreamOAuthProvider, type UpstreamOAuthState } from './upstream-oauth';
 import { escalates, hashToolDef, isServed, needsReview, planRefresh, type PinSummary } from '../gateway/tool-pinning';
 
 const AUTH_TYPES: McpAuthType[] = ['none', 'bearer', 'header', 'oauth_client', 'oauth_user'];
@@ -491,8 +495,9 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     const prev = await store.load();
     await store.save({ client: prev.client, redirectUrl });
     const provider = this.oauthProvider(row, await this.settings.getSecret(secretKey(id)), { redirectUrl, state, onRedirect: (u) => { url = u; } });
+    const scope = oauthCfg(row).scopes ?? (await signInScope(row.url));
     try {
-      const result = await sdkAuth(provider, { serverUrl: row.url, ...(oauthCfg(row).scopes ? { scope: oauthCfg(row).scopes! } : {}) });
+      const result = await sdkAuth(provider, { serverUrl: row.url, ...(scope ? { scope } : {}) });
       if (result === 'AUTHORIZED') {
         await store.save({ ...(await store.load()), signedInBy: userEmail, signedInAt: new Date().toISOString() });
         return { url: '' };
@@ -597,6 +602,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
       mode: row.authType === 'oauth_client' ? 'client' : 'user',
       targetName: row.name,
       store: this.oauthStore(row.id),
+      key: oauthKey(row.id),
       clientId: cfg.clientId,
       clientSecret: secret,
       scopes: cfg.scopes,
@@ -618,6 +624,8 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
       expiresAt: st.tokens && st.tokensAt && expiresIn ? new Date(new Date(st.tokensAt).getTime() + expiresIn * 1000).toISOString() : null,
       signedInBy: st.signedInBy ?? null,
       signedInAt: st.signedInAt ?? null,
+      lostAt: st.tokens ? null : st.lostAt ?? null,
+      lostReason: st.tokens ? null : st.lostReason ?? null,
     };
   }
 
@@ -646,7 +654,10 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     if (row.authType === 'header' && cred && row.authHeader) headers[row.authHeader] = cred;
     const client = new Client({ name: 'cerebro-computer', version: '1.0.0' });
     const authProvider = isOAuth(row.authType) ? this.oauthProvider(row, cred) : undefined;
-    const transport = new StreamableHTTPClientTransport(new URL(row.url), { requestInit: { headers }, ...(authProvider ? { authProvider } : {}) });
+    const transport = new StreamableHTTPClientTransport(new URL(row.url), {
+      requestInit: { headers },
+      ...(authProvider ? { authProvider, fetch: guardTokenRefresh(oauthKey(row.id), this.oauthStore(row.id)) } : {}),
+    });
     try {
       await client.connect(transport, { timeout: LIST_TIMEOUT_MS });
     } catch (err) {
@@ -904,6 +915,26 @@ export function healthDay(samples: { at: Date; ok: boolean }[], now: Date): { up
     else hourly[i].failed++;
   }
   return { uptime24h: samples.length ? ok / samples.length : null, hourly };
+}
+
+/**
+ * The scope to ask for when none is entered on the target: what the server lists for itself,
+ * plus `offline_access` when its sign-in server offers that. Some servers only issue a refresh
+ * token (the thing that lets Cerebro renew the sign-in on its own) when it is asked for.
+ * Undefined leaves the choice to the SDK, as before.
+ */
+async function signInScope(serverUrl: string): Promise<string | undefined> {
+  try {
+    const prm = await discoverOAuthProtectedResourceMetadata(serverUrl).catch(() => undefined);
+    const asUrl = prm?.authorization_servers?.[0] ?? new URL('/', serverUrl).toString();
+    const meta = await discoverAuthorizationServerMetadata(asUrl);
+    if (!meta?.scopes_supported?.includes('offline_access')) return undefined;
+    const own = prm?.scopes_supported ?? [];
+    if (own.includes('offline_access')) return undefined;
+    return [...own, 'offline_access'].join(' ');
+  } catch {
+    return undefined;
+  }
 }
 
 function isOAuth(t: string): boolean {

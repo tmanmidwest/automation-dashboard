@@ -687,7 +687,9 @@ function OAuthStatus({ t, canManage, busy, onSignIn, onSignOut }: {
               </span>
             </>
           : user
-            ? <><b className="font-medium text-amber-300">Not signed in.</b> <span className="text-muted-foreground">Sign in once and Cerebro keeps the token in the vault; every caller of this target then acts with your access to the server.</span></>
+            ? o.lostAt
+              ? <><b className="font-medium text-amber-300">Sign-in ended {new Date(o.lostAt).toLocaleString()}.</b> <span className="text-muted-foreground">{o.lostReason} Sign in again to reconnect.</span></>
+              : <><b className="font-medium text-amber-300">Not signed in.</b> <span className="text-muted-foreground">Sign in once and Cerebro keeps the token in the vault; every caller of this target then acts with your access to the server.</span></>
             : <span className="text-muted-foreground">No token yet; Cerebro asks for one on the first check.</span>}
       </p>
       {canManage && user && (

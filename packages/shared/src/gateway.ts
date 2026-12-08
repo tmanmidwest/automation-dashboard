@@ -116,6 +116,9 @@ export interface GatewayTargetOAuthView {
   /** Who signed in, and when (oauth_user). */
   signedInBy: string | null;
   signedInAt: string | null;
+  /** When not signed in: when and why the last sign-in stopped working on its own. */
+  lostAt?: string | null;
+  lostReason?: string | null;
 }
 
 /** One hour of health checks: how many passed and failed (both 0 = not checked). */
@@ -326,6 +329,27 @@ export interface GatewayCallView {
   resBytes: number | null;
   argsPreview: unknown;
   errorText: string | null;
+}
+
+/** Time ranges the call history offers. */
+export type GatewayHistoryRange = '24h' | '7d' | '30d' | '90d' | 'all';
+
+/** GET /api/gateway/endpoints/:id/history: tool calls over time, and who and what made them. */
+export interface GatewayHistory {
+  range: GatewayHistoryRange;
+  /** Hours for 24h, days (in the caller's time zone) otherwise. */
+  bucket: 'hour' | 'day';
+  from: string;
+  to: string;
+  /** Every bucket in the range, oldest first, zeros included. */
+  buckets: { start: string; ok: number; refused: number; failed: number }[];
+  totals: { calls: number; refused: number; failed: number; medianMs: number | null };
+  /** Most-called tools, with their refusals and failures and the commonest reason. */
+  tools: { name: string; calls: number; refused: number; failed: number; reason: string | null }[];
+  /** Who called: an OAuth app for a person, an API token, a machine client. `key` filters. */
+  callers: { key: string; label: string; detail: string; calls: number }[];
+  /** Days the log keeps calls. */
+  retentionDays: number;
 }
 
 /** GET|PUT /api/gateway/settings: gateway-wide settings. */
