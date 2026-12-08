@@ -25,11 +25,17 @@ export const GATEWAY_RESOURCE_PATH = /^\/gw\/[a-z0-9][a-z0-9-]{1,39}\/mcp$/;
 export function resourcePath(resource: string | undefined | null): string | null {
   if (!resource) return null;
   try {
-    const p = new URL(resource).pathname.replace(/\/+$/, '');
-    return p || '/';
+    return trimTrailingSlashes(new URL(resource).pathname) || '/';
   } catch {
-    return resource.startsWith('/') ? resource.replace(/\/+$/, '') : null;
+    return resource.startsWith('/') ? trimTrailingSlashes(resource) : null;
   }
+}
+
+/** Drops trailing slashes (a loop, not a regex, so a long run of slashes costs linear time). */
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
 }
 
 /**

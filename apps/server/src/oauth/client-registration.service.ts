@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash, randomBytes } from 'crypto';
-import { promises as dns } from 'dns';
+import { lookup as dnsLookup, type LookupAddress, type LookupAllOptions } from 'dns';
+import * as http from 'http';
+import * as https from 'https';
 import { isIP } from 'net';
 import type { OAuthClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -152,17 +154,8 @@ export class ClientRegistrationService {
   private async fetchMetadata(url: string): Promise<CimdDoc> {
     const u = new URL(url);
     if (u.hash || u.username || u.password) throw new Error('the client_id URL may not carry a fragment or credentials');
-    await assertPublicHost(u.hostname);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), CIMD_TIMEOUT_MS);
-    let text: string;
-    try {
-      const res = await fetch(url, { signal: ctrl.signal, redirect: 'error', headers: { accept: 'application/json' } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      text = await readCapped(res, CIMD_MAX_BYTES);
-    } finally {
-      clearTimeout(timer);
-    }
+    if (u.protocol !== 'https:' && !allowHttpForTests()) throw new Error('the client_id URL must use https');
+    const text = await fetchPublic(u, CIMD_TIMEOUT_MS, CIMD_MAX_BYTES);
     let json: Record<string, unknown>;
     try {
       json = JSON.parse(text) as Record<string, unknown>;
@@ -239,12 +232,49 @@ function cleanRedirectUris(v: unknown): string[] | null {
 }
 
 /** Refuse metadata URLs that resolve to private, loopback or link-local addresses (SSRF). */
-async function assertPublicHost(host: string): Promise<void> {
-  if (allowHttpForTests()) return;
-  const h = host.replace(/^\[|\]$/g, '');
-  const addrs = isIP(h) ? [h] : (await dns.lookup(h, { all: true })).map((a) => a.address);
-  if (!addrs.length) throw new Error('the host does not resolve');
-  for (const a of addrs) if (isPrivateAddress(a)) throw new Error('the host resolves to a private address');
+/**
+ * GETs a client metadata document from a public address. The address check runs inside the
+ * connection's own DNS lookup, so the address that is checked is the one connected to (no gap
+ * for DNS rebinding). Redirects are refused; the body is capped and the whole call times out.
+ */
+function fetchPublic(u: URL, timeoutMs: number, maxBytes: number): Promise<string> {
+  const lookup = (host: string, opts: LookupAllOptions | number, cb: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void) => {
+    const o: LookupAllOptions = typeof opts === 'object' ? { ...opts, all: true } : { all: true };
+    dnsLookup(host, o, (err, addrs: LookupAddress[]) => {
+      if (err) return cb(err, []);
+      if (!addrs.length) return cb(new Error('the host does not resolve'), []);
+      if (!allowHttpForTests() && addrs.some((a) => isPrivateAddress(a.address))) return cb(new Error('the host resolves to a private address'), []);
+      if (typeof opts === 'object' && opts.all) return cb(null, addrs);
+      cb(null, addrs[0].address, addrs[0].family);
+    });
+  };
+  const literal = u.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(literal) && isPrivateAddress(literal) && !allowHttpForTests()) return Promise.reject(new Error('the host is a private address'));
+  const mod = u.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = mod.get(u, { headers: { accept: 'application/json' }, lookup: lookup as never, timeout: timeoutMs }, (res) => {
+      if ((res.statusCode ?? 0) >= 300) {
+        res.resume();
+        return reject(new Error(res.statusCode! < 400 ? 'redirects are not followed' : `HTTP ${res.statusCode}`));
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on('data', (c: Buffer) => {
+        size += c.length;
+        if (size > maxBytes) {
+          req.destroy(new Error(`larger than ${maxBytes} bytes`));
+          return;
+        }
+        chunks.push(c);
+      });
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      res.on('error', reject);
+    });
+    const timer = setTimeout(() => req.destroy(new Error('timed out')), timeoutMs);
+    req.on('close', () => clearTimeout(timer));
+    req.on('timeout', () => req.destroy(new Error('timed out')));
+    req.on('error', reject);
+  });
 }
 
 export function isPrivateAddress(ip: string): boolean {
@@ -266,20 +296,3 @@ export function isPrivateAddress(ip: string): boolean {
   );
 }
 
-async function readCapped(res: Response, max: number): Promise<string> {
-  const reader = res.body?.getReader();
-  if (!reader) return '';
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > max) {
-      await reader.cancel().catch(() => undefined);
-      throw new Error(`larger than ${max} bytes`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString('utf8');
-}
