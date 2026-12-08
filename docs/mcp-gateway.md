@@ -13,8 +13,9 @@ https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 | 1 | Targets and tool pinning (migration `0068_gateway_targets`) | done (#119) |
 | 2 | Endpoints at `/gw/<slug>/mcp`, routing, per-call log (migration `0069_gateway_endpoints`) | done (#120) |
 | 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover (migration `0070_gateway_callers`) | done (#121) |
-| 4 | Health probes, alerts, Act Now cards (no migration) | this change |
-| 5 | Upstream OAuth, stdio servers in containers | planned |
+| 4 | Health probes, alerts, Act Now cards (no migration) | #122 |
+| 5a | Upstream OAuth: Cerebro signs in to targets (migration `0071_gateway_upstream_oauth`) | this change |
+| 5b | Stdio servers run in containers as targets | planned |
 | 6 | `/mcp` becomes an alias of the built-in endpoint; docs | planned |
 
 ## Targets (PR 1)
@@ -115,6 +116,48 @@ are session-only: a token can never approve a tool.
 
 Audit: `gateway.target_created|updated|deleted|refreshed`, `gateway.tool_approved|blocked|unblocked`.
 
+
+## Upstream OAuth (PR 5a)
+
+Targets can now require Cerebro to sign in with OAuth, as most hosted MCP servers do (GitHub,
+Atlassian, Notion, Cerebro itself). Two new auth types:
+
+| Auth type | UI label | Use when |
+| --- | --- | --- |
+| `oauth_user` | OAuth: sign in once from here | the server wants a person to sign in (authorization code + PKCE) |
+| `oauth_client` | OAuth: client credentials | the server issued you a machine client id and secret |
+
+**Sign in once.** Add the target with no client id, then press **Sign in** on its panel. Cerebro
+reads the server's protected-resource and authorization-server metadata, registers itself as
+"Cerebro MCP Gateway" (dynamic client registration) unless you typed a client id, and sends your
+browser to the server's sign-in page with PKCE and the RFC 8707 `resource`. The server sends you
+back to `/api/gateway/targets/oauth/callback`, which stores the tokens and returns you to the
+target. From then on every caller of every endpoint that binds this target uses that one
+sign-in; Cerebro refreshes the access token on its own when the server gave a refresh token.
+The panel shows who signed in, when, whether it can refresh, and when the token expires.
+
+The callback URL is built from `APP_URL` (or the address you opened Cerebro on). If the server
+needs a fixed redirect (no dynamic registration), register `<APP_URL>/api/gateway/targets/oauth/callback`
+there and type the client id (and secret, if any) on the target.
+
+**Client credentials.** Type the client id and put the secret in Client secret. Cerebro fetches a
+token with `grant_type=client_credentials` (plus the scopes, if set) and fetches a new one when
+it expires.
+
+Rules:
+- A sign-in that isn't finished within 10 minutes expires; a callback can be used once.
+- A target that nobody has signed in to yet is not checked and doesn't count as down; its calls
+  fail with "Not signed in… Use Sign in on this target".
+- **Sign out** forgets the tokens but keeps the registered client, so signing in again is quick.
+- Changing the URL, auth type or client id forgets the tokens and the registration; deleting the
+  target deletes them.
+- Tokens, the registered client and the PKCE verifier live in the vault as one secret,
+  `mcp.<id>.oauth`; the non-secret settings (client id, scopes) in `McpServer.oauthConfig`.
+
+API (`gateway:manage`, session only): `POST /api/gateway/targets/:id/oauth/start` → `{ url }`,
+`GET /api/gateway/targets/oauth/callback`, `POST /api/gateway/targets/:id/oauth/signout`. Target
+create and update take `oauthClientId` and `oauthScopes`; the target view adds `oauth`.
+Audit: `gateway.target_signed_in`, `gateway.target_sign_in_failed`, `gateway.target_signed_out`.
 
 ## Endpoints (PR 2)
 

@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Post, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
+import type { Request, Response } from 'express';
 import type {
   GatewayRefreshResult,
   GatewayTargetView,
@@ -72,6 +73,51 @@ export class GatewayTargetsController {
     await this.targets.remove(id, actor(user));
     await this.record(user, 'gateway.target_deleted', view);
     return { ok: true };
+  }
+
+  /**
+   * "Sign in" on an 'oauth_user' target: returns the server's sign-in page to send the browser
+   * to (empty when the stored sign-in still works). The server sends it back to the callback.
+   */
+  @Post(':id/oauth/start')
+  @RequirePermissions('gateway:manage')
+  startSignIn(@CurrentUser() user: SessionUser, @Param('id') id: string, @Req() req: Request): Promise<{ url: string }> {
+    return this.targets.startSignIn(id, user.email, `${req.protocol}://${req.get('host')}`);
+  }
+
+  /** Where the upstream's sign-in page sends the browser back to. Ends on the target panel. */
+  @Get('oauth/callback')
+  @RequirePermissions('gateway:manage')
+  async signInCallback(
+    @CurrentUser() user: SessionUser,
+    @Query('state') state: string | undefined,
+    @Query('code') code: string | undefined,
+    @Query('error') error: string | undefined,
+    @Query('error_description') errorDescription: string | undefined,
+    @Res() res: Response,
+  ): Promise<void> {
+    const out = await this.targets.finishSignIn(
+      typeof state === 'string' ? state : '',
+      typeof code === 'string' ? code : undefined,
+      typeof error === 'string' ? [error, typeof errorDescription === 'string' ? errorDescription : ''].filter(Boolean).join(': ') : undefined,
+      user.email,
+    );
+    if (out.targetId) {
+      await this.audit
+        .record({ ...actor(user), action: out.error ? 'gateway.target_sign_in_failed' : 'gateway.target_signed_in', target: out.targetId, meta: out.error ? { error: out.error } : {} })
+        .catch(() => undefined);
+    }
+    const q = new URLSearchParams({ tab: 'targets', ...(out.targetId ? { target: out.targetId } : {}), ...(out.error ? { oauth_error: out.error.slice(0, 300) } : { oauth: 'signed_in' }) });
+    res.redirect(302, `/gateway?${q.toString()}`);
+  }
+
+  /** Forget the stored sign-in (tokens) of an OAuth target. */
+  @Post(':id/oauth/signout')
+  @RequirePermissions('gateway:manage')
+  async signOut(@CurrentUser() user: SessionUser, @Param('id') id: string): Promise<GatewayTargetView> {
+    const t = await this.targets.signOut(id);
+    await this.audit.record({ ...actor(user), action: 'gateway.target_signed_out', target: id }).catch(() => undefined);
+    return t;
   }
 
   /** List the target's tools again and compare them with what was approved. */

@@ -137,8 +137,12 @@ model McpServer {
   /// Streamable HTTP endpoint, e.g. https://mcp.example.com/mcp
   url              String
   /// 'none' | 'bearer' (Authorization: Bearer <credential>) | 'header' (<authHeader>: <credential>)
+  /// | 'oauth_client' (client_credentials) | 'oauth_user' (someone signs in once from the target panel)
   authType         String    @default("none")
   authHeader       String?
+  /// OAuth to the upstream (authType 'oauth_client' | 'oauth_user'): { clientId?, scopes? }.
+  /// The client secret, tokens and any dynamically registered client live in the vault.
+  oauthConfig      Json?
   toolsRefreshedAt DateTime?
   lastError        String?
   /// Health from the last check (a refresh counts as one): 'unknown' | 'up' | 'degraded' | 'down'.

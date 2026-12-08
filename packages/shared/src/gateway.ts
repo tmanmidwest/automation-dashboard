@@ -46,6 +46,22 @@ export interface GatewayTargetToolView {
   lastSeenAt: string;
 }
 
+export interface GatewayTargetOAuthView {
+  clientId: string | null;
+  scopes: string | null;
+  /** 'manual' (client id entered here), 'dynamic' (Cerebro registered itself), or null (not yet). */
+  registration: 'manual' | 'dynamic' | 'metadata' | null;
+  /** A token is stored. */
+  signedIn: boolean;
+  /** A refresh token is stored (the sign-in renews itself). */
+  canRefresh: boolean;
+  /** ISO: when the stored access token expires, when known. */
+  expiresAt: string | null;
+  /** Who signed in, and when (oauth_user). */
+  signedInBy: string | null;
+  signedInAt: string | null;
+}
+
 /** One hour of health checks: how many passed and failed (both 0 = not checked). */
 export interface GatewayHealthHour {
   hour: string;
@@ -89,6 +105,8 @@ export interface GatewayTargetView {
     /** ISO: start of the current outage (first failed check in a row), when not up. */
     downSince: string | null;
   };
+  /** OAuth state for oauth_client / oauth_user targets, else null. */
+  oauth: GatewayTargetOAuthView | null;
   /** Seconds between background checks; 0 = no background checks. */
   healthIntervalSec: number;
   /** Share of checks in the last 24 h that succeeded (0–1), or null with no checks. */

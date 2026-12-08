@@ -64,8 +64,18 @@ type Form = {
   credential: string;
   credentialSet: boolean;
   healthIntervalSec: number;
+  oauthClientId: string;
+  oauthScopes: string;
 };
-const EMPTY: Form = { name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false, healthIntervalSec: 60 };
+const EMPTY: Form = { name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false, healthIntervalSec: 60, oauthClientId: '', oauthScopes: '' };
+
+const AUTH_LABEL: Record<McpAuthType, string> = {
+  none: 'none',
+  bearer: 'bearer token',
+  header: 'API key header',
+  oauth_client: 'OAuth client credentials',
+  oauth_user: 'OAuth sign-in',
+};
 
 const INTERVAL_LABEL: Record<number, string> = { 0: 'Off', 30: '30 seconds', 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 3600: '1 hour' };
 const SHORT_INTERVAL: Record<number, string> = { 30: '30 s', 60: 'minute', 300: '5 min', 900: '15 min', 3600: 'hour' };
@@ -141,7 +151,13 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
 }) {
   const [targets, setTargets] = useState<GatewayTargetView[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // Back from an upstream sign-in page (?oauth=signed_in or ?oauth_error=…).
+  const [notice, setNotice] = useState<string | null>(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get('oauth_error')) return `Sign-in failed: ${q.get('oauth_error')}`;
+    if (q.get('oauth') === 'signed_in') return 'Signed in. Cerebro listed the server\'s tools; approve the ones you want callers to get.';
+    return null;
+  });
   // ?target=<id> (from Act Now or an alert) opens that target's panel.
   const [params] = useSearchParams();
   const [openId, setOpenId] = useState<string | null>(params.get('target'));
@@ -227,6 +243,7 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
             id: opened.id, name: opened.name, description: opened.description ?? '', enabled: opened.enabled, url: opened.url,
             authType: opened.authType, authHeader: opened.authHeader ?? '', credential: '', credentialSet: opened.credentialSet,
             healthIntervalSec: opened.healthIntervalSec,
+            oauthClientId: opened.oauth?.clientId ?? '', oauthScopes: opened.oauth?.scopes ?? '',
           })}
           onDeleted={() => { setOpenId(null); void load(); }}
           onNotice={setNotice}
@@ -292,6 +309,15 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
     onChanged(r.target);
     onNotice(summarize(r));
   });
+  const signIn = () => run('signin', async () => {
+    const r = await api.post<{ url: string }>(`/api/gateway/targets/${t.id}/oauth/start`);
+    if (r.url) window.location.assign(r.url);
+    else { onChanged(await api.get<GatewayTargetView>(`/api/gateway/targets/${t.id}`)); onNotice(`Still signed in to ${t.name}.`); }
+  });
+  const signOut = () => {
+    if (!confirm(`Forget the sign-in to "${t.name}"? Its tools stop working until someone signs in again.`)) return;
+    void run('signout', async () => { onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/oauth/signout`)); });
+  };
   const review = (body: GatewayToolReviewInput, key: string) => run(key, async () => {
     onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/tools/review`, body));
   });
@@ -326,10 +352,12 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
           )}
           <p className="text-xs font-mono break-all text-muted-foreground">{t.url}</p>
           <p className="text-xs text-muted-foreground">
-            Auth: {t.authType === 'none' ? 'none' : t.authType === 'bearer' ? 'bearer token' : `header ${t.authHeader}`}
-            {t.authType !== 'none' && (t.credentialSet ? ' (credential in the vault)' : ' (no credential set)')}
+            Auth: {t.authType === 'header' ? `header ${t.authHeader}` : AUTH_LABEL[t.authType]}
+            {(t.authType === 'bearer' || t.authType === 'header') && (t.credentialSet ? ' (credential in the vault)' : ' (no credential set)')}
+            {t.authType.startsWith('oauth') && t.oauth && ` · client ${t.oauth.clientId ?? (t.oauth.registration === 'dynamic' ? 'registered by Cerebro' : t.oauth.registration === 'metadata' ? 'metadata document' : 'registered at sign-in')}${t.credentialSet ? ' with secret' : ''}${t.oauth.scopes ? ` · scopes ${t.oauth.scopes}` : ''}`}
             {!t.enabled && ' · disabled'}
           </p>
+          {t.oauth && <OAuthStatus t={t} canManage={canManage} busy={busy} onSignIn={signIn} onSignOut={signOut} />}
           {t.lastError && (
             <p className="text-sm text-red-400 flex items-start gap-2"><AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" /> {t.lastError}</p>
           )}
@@ -507,6 +535,44 @@ function ReviewCard({ tool, canManage, busy, onApprove, onBlock }: {
   );
 }
 
+/** OAuth targets: whether Cerebro holds a working sign-in, and the Sign in / Sign out buttons. */
+function OAuthStatus({ t, canManage, busy, onSignIn, onSignOut }: {
+  t: GatewayTargetView;
+  canManage: boolean;
+  busy: string | null;
+  onSignIn: () => void;
+  onSignOut: () => void;
+}) {
+  const o = t.oauth!;
+  const user = t.authType === 'oauth_user';
+  const expires = o.expiresAt ? new Date(o.expiresAt) : null;
+  return (
+    <div className={cn('rounded-md border px-3 py-2.5 text-sm space-y-2', o.signedIn ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-amber-400/40 bg-amber-400/5')}>
+      <p>
+        {o.signedIn
+          ? <>
+              <b className="font-medium">{user ? 'Signed in' : 'Token held'}</b>
+              {o.signedInBy && <> by {o.signedInBy}</>}
+              {o.signedInAt && <> on {new Date(o.signedInAt).toLocaleString()}</>}.{' '}
+              <span className="text-muted-foreground">
+                {expires && `Access token ${expires.getTime() > Date.now() ? 'expires' : 'expired'} ${expires.toLocaleString()}; `}
+                {user ? (o.canRefresh ? 'Cerebro renews it on its own.' : 'no refresh token, so someone signs in again when it expires.') : 'Cerebro gets a new one when it expires.'}
+              </span>
+            </>
+          : user
+            ? <><b className="font-medium text-amber-300">Not signed in.</b> <span className="text-muted-foreground">Sign in once and Cerebro keeps the token in the vault; every caller of this target then acts with your access to the server.</span></>
+            : <span className="text-muted-foreground">No token yet; Cerebro asks for one on the first check.</span>}
+      </p>
+      {canManage && user && (
+        <div className="flex gap-2">
+          <Button size="sm" onClick={onSignIn} disabled={!!busy}>{busy === 'signin' && <Loader2 className="h-4 w-4 animate-spin" />}{o.signedIn ? 'Sign in again' : 'Sign in'}</Button>
+          {o.signedIn && <Button size="sm" variant="outline" onClick={onSignOut} disabled={!!busy}>Sign out</Button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** The last 24 hours, one bar per hour: green all passed, amber some failed, red all failed. */
 function DayStrip({ t }: { t: GatewayTargetView }) {
   return (
@@ -561,6 +627,7 @@ function TargetForm({ form, setForm, onSaved }: {
       name: form.name, description: form.description || null, enabled: form.enabled, url: form.url,
       authType: form.authType, authHeader: form.authType === 'header' ? form.authHeader : null,
       healthIntervalSec: form.healthIntervalSec,
+      ...(form.authType.startsWith('oauth') ? { oauthClientId: form.oauthClientId || null, oauthScopes: form.oauthScopes || null } : {}),
       ...(form.credential ? { credential: form.credential } : {}),
     };
     try {
@@ -605,19 +672,40 @@ function TargetForm({ form, setForm, onSaved }: {
             <select className={selectCls} value={form.authType} onChange={(e) => setForm({ ...form, authType: e.target.value as McpAuthType })}>
               <option value="bearer">Bearer token (Authorization header)</option>
               <option value="header">API key in a custom header</option>
+              <option value="oauth_user">OAuth: sign in once from here</option>
+              <option value="oauth_client">OAuth: client credentials (client id and secret)</option>
               <option value="none">None</option>
             </select>
+            {form.authType === 'oauth_user' && (
+              <p className="text-xs text-muted-foreground">
+                After saving, press <b>Sign in</b> on the target. Cerebro finds the server's sign-in page, registers itself there if it can, and keeps the token in the vault.
+              </p>
+            )}
           </div>
+          {form.authType.startsWith('oauth') && (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label>Client id{form.authType === 'oauth_user' && <span className="text-xs text-muted-foreground font-normal"> (optional)</span>}</Label>
+                <Input value={form.oauthClientId} onChange={(e) => setForm({ ...form, oauthClientId: e.target.value })}
+                  placeholder={form.authType === 'oauth_user' ? 'blank: Cerebro registers itself' : 'from the provider'} />
+              </div>
+              <div className="space-y-1.5">
+                <Label>Scopes <span className="text-xs text-muted-foreground font-normal">(optional)</span></Label>
+                <Input value={form.oauthScopes} onChange={(e) => setForm({ ...form, oauthScopes: e.target.value })} placeholder="e.g. repo read:org" />
+              </div>
+            </div>
+          )}
           {form.authType === 'header' && (
             <div className="space-y-1.5">
               <Label>Header name</Label>
               <Input value={form.authHeader} onChange={(e) => setForm({ ...form, authHeader: e.target.value })} placeholder="X-API-Key" />
             </div>
           )}
-          {form.authType !== 'none' && (
+          {form.authType !== 'none' && !(form.authType === 'oauth_user' && !form.oauthClientId) && (
             <div className="space-y-1.5">
               <Label>
-                {form.authType === 'bearer' ? 'Token' : 'API key'}{' '}
+                {form.authType === 'bearer' ? 'Token' : form.authType === 'header' ? 'API key' : 'Client secret'}
+                {form.authType === 'oauth_user' && <span className="text-xs text-muted-foreground font-normal"> (if the client has one)</span>}{' '}
                 {form.credentialSet && <span className="text-xs text-emerald-500">(set, leave blank to keep)</span>}
               </Label>
               <Input type="password" value={form.credential} onChange={(e) => setForm({ ...form, credential: e.target.value })}

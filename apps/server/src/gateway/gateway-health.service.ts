@@ -51,11 +51,11 @@ export class GatewayHealthService implements OnModuleInit, OnModuleDestroy {
 
   /** Start the checks that are due. Exposed for tests. */
   async tick(now = Date.now()): Promise<void> {
-    let rows: { id: string; healthIntervalSec: number; lastCheckedAt: Date | null; consecutiveFailures: number }[];
+    let rows: { id: string; authType: string; healthIntervalSec: number; lastCheckedAt: Date | null; consecutiveFailures: number }[];
     try {
       rows = await this.prisma.mcpServer.findMany({
         where: { enabled: true, healthIntervalSec: { gt: 0 } },
-        select: { id: true, healthIntervalSec: true, lastCheckedAt: true, consecutiveFailures: true },
+        select: { id: true, authType: true, healthIntervalSec: true, lastCheckedAt: true, consecutiveFailures: true },
       });
     } catch (err) {
       this.logger.warn(`Could not read targets: ${err instanceof Error ? err.message : err}`);
@@ -66,6 +66,8 @@ export class GatewayHealthService implements OnModuleInit, OnModuleDestroy {
       .sort((a, b) => (a.lastCheckedAt?.getTime() ?? 0) - (b.lastCheckedAt?.getTime() ?? 0));
     for (const r of due) {
       if (this.inFlight.size >= MAX_PARALLEL) break;
+      // A target nobody has signed in to yet isn't failing; it's waiting.
+      if (!(await this.targets.readyToConnect(r))) continue;
       this.inFlight.add(r.id);
       void this.targets
         .refresh(r.id)
