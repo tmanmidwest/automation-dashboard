@@ -327,6 +327,17 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
 
   /** Call one tool, reconnecting once if the session dropped. Returns the result as text. */
   async callTool(serverId: string, tool: string, args: Record<string, unknown>): Promise<string> {
+    const result = await this.callToolRaw(serverId, tool, args);
+    const text = resultText(result);
+    if (result.isError) throw new Error(text || 'The MCP tool reported an error.');
+    return text;
+  }
+
+  /**
+   * Call one tool and return the upstream result as is (content blocks, structuredContent,
+   * isError), for the gateway to pass through. Refuses tools that aren't approved.
+   */
+  async callToolRaw(serverId: string, tool: string, args: Record<string, unknown>): Promise<Awaited<ReturnType<Client['callTool']>>> {
     const row = await this.get(serverId);
     if (!row.enabled) throw new Error(`The MCP server "${row.name}" is disabled.`);
     // Defence in depth: only a tool whose definition is approved may be called.
@@ -338,10 +349,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     for (;;) {
       try {
         const { client } = await this.connect(row);
-        const result = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: CALL_TIMEOUT_MS });
-        const text = resultText(result);
-        if (result.isError) throw new Error(text || 'The MCP tool reported an error.');
-        return text;
+        return await client.callTool({ name: tool, arguments: args }, undefined, { timeout: CALL_TIMEOUT_MS });
       } catch (err) {
         await this.disconnect(serverId);
         if (attempt++ > 0 || !isTransportError(err)) throw new Error(`MCP server "${row.name}": ${errorText(err)}`);

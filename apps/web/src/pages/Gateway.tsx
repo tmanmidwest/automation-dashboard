@@ -19,19 +19,20 @@ import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
 import { Sheet } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
+import { useSearchParams } from 'react-router-dom';
+import { panelCls, rowCls, selectCls, stripCls } from './gateway/ui';
+import { EndpointsTab } from './gateway/EndpointsTab';
+import { ActivityTab } from './gateway/ActivityTab';
 
 /**
- * MCP Gateway (docs/mcp-gateway.md). PR 1 ships the Targets tab: upstream MCP servers, their
- * tools with definition pinning (new and changed tools wait for review), and health. Endpoints,
- * Callers and Activity tabs arrive in the next gateway PRs.
+ * MCP Gateway (docs/mcp-gateway.md). Endpoints: the virtual MCP servers callers connect to,
+ * each a set of targets with per-tool exposure. Targets: upstream MCP servers, their tools with
+ * definition pinning (new and changed tools wait for review), and health. Activity: every call.
  */
 
-const panelCls = 'rounded-2xl border border-surface-border bg-surface shadow-panel';
-const stripCls = 'px-5 py-2.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground bg-surface-strip border-b border-surface-border first:rounded-t-2xl';
-const rowCls = 'flex items-center gap-4 px-5 py-3 border-b border-surface-border/60 last:border-b-0';
-const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
-
-type TabId = 'targets';
+type TabId = 'endpoints' | 'targets' | 'activity';
+const TABS: TabId[] = ['endpoints', 'targets', 'activity'];
+const TAB_LABEL: Record<TabId, string> = { endpoints: 'Endpoints', targets: 'Targets', activity: 'Activity' };
 
 const HEALTH_DOT: Record<GatewayHealthStatus, string> = {
   up: 'bg-emerald-500',
@@ -67,12 +68,71 @@ const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'ne
 export function Gateway() {
   const { can } = useAuth();
   const canManage = can('gateway:manage');
+  const [params, setParams] = useSearchParams();
+  const tab: TabId = TABS.includes(params.get('tab') as TabId) ? (params.get('tab') as TabId) : 'endpoints';
+  const setTab = (t: TabId) => setParams((p) => { const n = new URLSearchParams(p); n.set('tab', t); n.delete('endpoint'); return n; }, { replace: true });
+  const [addNonce, setAddNonce] = useState(0);
+  const [summary, setSummary] = useState<{ targets?: number; review?: number; endpoints?: number }>({});
+  const onSummary = (s: typeof summary) => setSummary((prev) => ({ ...prev, ...s }));
+
+  // Each tab loads its data; Targets loads once up front so its review badge shows on every tab.
+  useEffect(() => {
+    api.get<GatewayTargetView[]>('/api/gateway/targets')
+      .then((t) => onSummary({ targets: t.length, review: t.reduce((n, x) => n + x.reviewCount, 0) }))
+      .catch(() => undefined);
+    api.get<{ id: string }[]>('/api/gateway/endpoints').then((e) => onSummary({ endpoints: e.length })).catch(() => undefined);
+  }, []);
+
+  const count = (n?: number) => n !== undefined && (
+    <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">{n}</span>
+  );
+
+  return (
+    <div className="space-y-5 max-w-6xl">
+      <PageHeader title="MCP Gateway" />
+
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-surface-border">
+        <div role="tablist" aria-label="MCP Gateway" className="flex flex-wrap gap-1">
+          {TABS.map((t) => (
+            <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
+              className={cn('-mb-px inline-flex items-center gap-2 h-11 px-4 border-b-2 text-sm transition-colors',
+                tab === t ? 'border-primary text-foreground font-semibold' : 'border-transparent text-muted-foreground hover:text-foreground')}>
+              {TAB_LABEL[t]}
+              {t === 'endpoints' && count(summary.endpoints)}
+              {t === 'targets' && count(summary.targets)}
+              {t === 'targets' && (summary.review ?? 0) > 0 && <span className="h-2 w-2 rounded-full bg-amber-400" aria-label="Tools waiting for review" />}
+            </button>
+          ))}
+        </div>
+        <div className="pb-2 min-h-[3.25rem]">
+          {canManage && tab === 'targets' && <Button onClick={() => setAddNonce((n) => n + 1)}><Plus className="h-4 w-4" /> Add target</Button>}
+          {canManage && tab === 'endpoints' && <Button onClick={() => setAddNonce((n) => n + 1)}><Plus className="h-4 w-4" /> New endpoint</Button>}
+        </div>
+      </div>
+
+      {tab === 'endpoints' && <EndpointsTab canManage={canManage} addNonce={addNonce} onSummary={onSummary} />}
+      {tab === 'targets' && <TargetsTab canManage={canManage} addNonce={addNonce} onSummary={onSummary} />}
+      {tab === 'activity' && <ActivityTab />}
+    </div>
+  );
+}
+
+function TargetsTab({ canManage, addNonce, onSummary }: {
+  canManage: boolean;
+  addNonce: number;
+  onSummary: (s: { targets?: number; review?: number }) => void;
+}) {
   const [targets, setTargets] = useState<GatewayTargetView[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [form, setForm] = useState<Form | null>(null);
-  const [tab] = useState<TabId>('targets');
+  const [seenNonce] = useState(addNonce);
+  useEffect(() => { if (addNonce !== seenNonce) setForm(EMPTY); }, [addNonce, seenNonce]);
+  useEffect(() => {
+    if (targets) onSummary({ targets: targets.length, review: targets.reduce((n, t) => n + t.reviewCount, 0) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targets]);
 
   async function load() {
     try { setTargets(await api.get<GatewayTargetView[]>('/api/gateway/targets')); }
@@ -88,23 +148,7 @@ export function Gateway() {
   const opened = openId ? targets?.find((t) => t.id === openId) ?? null : null;
 
   return (
-    <div className="space-y-5 max-w-6xl">
-      <PageHeader title="MCP Gateway" />
-
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-surface-border">
-        <div role="tablist" aria-label="MCP Gateway" className="flex flex-wrap gap-1">
-          <button type="button" role="tab" aria-selected={tab === 'targets'}
-            className="-mb-px inline-flex items-center gap-2 h-11 px-4 border-b-2 text-sm border-primary text-foreground font-semibold">
-            Targets
-            {targets && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">{targets.length}</span>}
-            {reviewTotal > 0 && <span className="h-2 w-2 rounded-full bg-amber-400" aria-label="Tools waiting for review" />}
-          </button>
-        </div>
-        <div className="pb-2 min-h-[3.25rem]">
-          {canManage && <Button onClick={() => setForm(EMPTY)}><Plus className="h-4 w-4" /> Add target</Button>}
-        </div>
-      </div>
-
+    <div className="space-y-5">
       <p className="text-sm text-muted-foreground">
         {reviewTotal > 0
           ? `MCP servers Cerebro calls on your behalf. ${reviewTotal} tool${reviewTotal === 1 ? ' is' : 's are'} waiting for your review before any agent can use ${reviewTotal === 1 ? 'it' : 'them'}.`
