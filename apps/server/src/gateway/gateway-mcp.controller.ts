@@ -240,7 +240,7 @@ export class GatewayMcpController {
         })
         .catch(() => undefined);
     }
-    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(data) }] };
   }
 
   /** An upstream tool. State-changing calls go to the audit trail (names only, never args). */
