@@ -19,6 +19,10 @@ function isCatalogPath(path: string): boolean {
   return path === CATALOG_PATH || path.startsWith(`${CATALOG_PATH}/`);
 }
 
+/** A gateway endpoint (`/gw/<slug>/mcp`): machine clients may call one they hold a grant on
+ *  (the gateway checks the grant). */
+const GATEWAY_ENDPOINT = /^\/gw\/[^/]+\/mcp\/?$/;
+
 @Injectable()
 export class SessionAuthGuard implements CanActivate {
   constructor(
@@ -62,9 +66,9 @@ export class SessionAuthGuard implements CanActivate {
     if (principal) {
       // A machine client has no user behind it: it may only read the agent catalog, so it
       // can't reach routes that check authentication but no particular permission.
-      if (principal.machineClient && !isCatalogPath(req.path)) {
-        this.logging.warn('auth', `Rejected ${req.method} ${req.path}: machine OAuth clients may only call /api/v1/agents.`, requestMeta(req));
-        throw new ForbiddenException('This client may only read the agent catalog (/api/v1/agents).');
+      if (principal.machineClient && !isCatalogPath(req.path) && !GATEWAY_ENDPOINT.test(req.path)) {
+        this.logging.warn('auth', `Rejected ${req.method} ${req.path}: machine OAuth clients may only call /api/v1/agents and gateway endpoints.`, requestMeta(req));
+        throw new ForbiddenException('This client may only read the agent catalog (/api/v1/agents) or use gateway endpoints it holds a grant on.');
       }
       if (sessionOnly) {
         this.logging.warn('auth', `Rejected ${req.method} ${req.path}: this route requires an interactive session, not a bearer token.`, requestMeta(req));
@@ -74,6 +78,8 @@ export class SessionAuthGuard implements CanActivate {
       req.principalType = 'token';
       req.apiTokenId = principal.tokenId;
       req.oauthClientId = principal.oauthClientId;
+      req.machineClient = !!principal.machineClient;
+      req.oauthAudience = principal.audience ?? null;
       return true;
     }
 
@@ -95,9 +101,12 @@ export class SessionAuthGuard implements CanActivate {
     const res = context.switchToHttp().getResponse<{ setHeader?: (k: string, v: string) => void }>();
     if (typeof res.setHeader !== 'function') return;
     const base = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    // A gateway endpoint names its own metadata document (RFC 9728 path form), so the client
+    // asks for a token bound to that endpoint.
+    const gw = GATEWAY_ENDPOINT.test(req.path) ? req.path.replace(/\/$/, '') : '';
     res.setHeader(
       'WWW-Authenticate',
-      `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
+      `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource${gw}"`,
     );
   }
 }

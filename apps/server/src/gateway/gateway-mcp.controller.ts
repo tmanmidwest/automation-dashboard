@@ -4,14 +4,14 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { GatewayEndpoint } from '@prisma/client';
+import type { GatewayEndpoint, GatewayGrant } from '@prisma/client';
 import type { SessionUser } from '@cerebro/shared';
-import { AuthService } from '../auth/auth.service';
 import { AuditService } from '../logging/audit.service';
 import { LoggingService } from '../logging/logging.service';
 import { McpServersService } from '../assistant/mcp-servers.service';
 import { GatewayEndpointsService, type RuntimeTool } from './gateway-endpoints.service';
-import { argsPreview, MinuteLimiter } from './tool-resolution';
+import { argsPreview, grantHides, MinuteLimiter } from './tool-resolution';
+import { GatewayAccessService } from './gateway-access.service';
 
 type ToolResult = { content: { type: string; text?: string; [k: string]: unknown }[]; isError?: boolean; structuredContent?: unknown };
 
@@ -24,6 +24,8 @@ interface CallCtx {
   clientId?: string;
   ip: string | null;
   userAgent: string | null;
+  /** The caller's grant on the endpoint, once found. */
+  grant?: GatewayGrant;
 }
 
 /**
@@ -32,9 +34,10 @@ interface CallCtx {
  * the endpoint's resolved tools. Cerebro tools run in-process as the caller; upstream tools
  * go through McpServersService (pinned definitions only).
  *
- * Who may connect (until per-caller grants arrive): the global auth guard has resolved the
- * caller from a session, API token or OAuth token, and the caller's account role must hold
- * `gateway:manage`. Cerebro's own tools stay limited to the credential's scopes.
+ * Who may connect: the global auth guard has resolved the caller from a session, API token,
+ * OAuth token or machine client, and the caller needs an active grant on the endpoint
+ * (GatewayAccessService). The grant can narrow the tools further; Cerebro's own tools stay
+ * limited to the credential's scopes.
  */
 @Controller('gw')
 export class GatewayMcpController {
@@ -43,7 +46,7 @@ export class GatewayMcpController {
   constructor(
     private readonly endpoints: GatewayEndpointsService,
     private readonly targets: McpServersService,
-    private readonly auth: AuthService,
+    private readonly access: GatewayAccessService,
     private readonly audit: AuditService,
     private readonly logging: LoggingService,
   ) {}
@@ -61,7 +64,7 @@ export class GatewayMcpController {
       ? {
           endpoint,
           user,
-          principalType: req.apiTokenId ? 'token' : req.oauthClientId ? 'oauth' : (req.principalType ?? 'session'),
+          principalType: req.machineClient ? 'machine' : req.apiTokenId ? 'token' : req.oauthClientId ? 'oauth' : (req.principalType ?? 'session'),
           principalId,
           tokenId: req.apiTokenId,
           clientId: req.oauthClientId,
@@ -81,11 +84,13 @@ export class GatewayMcpController {
     };
     if (!endpoint.enabled) return deny(403, 'endpoint_disabled', `The gateway endpoint "${slug}" is turned off.`);
 
-    // Account-level access: the person behind the credential must be allowed to use the gateway.
-    const account = await this.auth.buildSessionUser(user.id);
-    if (!account?.permissions.includes('gateway:manage')) {
-      return deny(403, 'no_access', 'Your account may not use the MCP gateway.');
-    }
+    // Deny by default: the caller needs an active grant on this endpoint.
+    const found = await this.access.resolveCaller(endpoint, req);
+    if (!found.ok) return deny(403, found.reason, found.message);
+    ctx.user = found.caller.user;
+    ctx.grant = found.caller.grant;
+    ctx.principalType = found.caller.principalType;
+    ctx.principalId = found.caller.principalId;
 
     const server = this.buildServer(ctx);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -107,7 +112,7 @@ export class GatewayMcpController {
     server.setRequestHandler(ListToolsRequestSchema, async () => {
       const started = Date.now();
       const { runtime } = await this.endpoints.resolve(endpoint, ctx.user);
-      const tools = [...runtime.entries()].map(([name, t]) => ({
+      const tools = [...runtime.entries()].filter(([, t]) => !this.hiddenByGrant(ctx, t)).map(([name, t]) => ({
         name,
         description: t.resolved.description,
         inputSchema: t.inputSchema as { type: 'object'; [k: string]: unknown },
@@ -129,13 +134,19 @@ export class GatewayMcpController {
         return { isError: true, content: [{ type: 'text', text }] };
       };
 
-      if (!this.limiter.allow(`${endpoint.id}:${ctx.principalId}`, endpoint.rateLimitPerMin)) {
-        return refuse('rate_limited', `Refused: more than ${endpoint.rateLimitPerMin} calls a minute on this endpoint. Wait a moment and retry.`);
+      const limit = ctx.grant?.rateLimitPerMin ?? endpoint.rateLimitPerMin;
+      if (!this.limiter.allow(`${endpoint.id}:${ctx.principalType}:${ctx.principalId}`, limit)) {
+        return refuse('rate_limited', `Refused: more than ${limit} calls a minute on this endpoint. Wait a moment and retry.`);
       }
 
       const { runtime } = await this.endpoints.resolve(endpoint, ctx.user);
       const tool = runtime.get(name);
       if (!tool) return refuse('unknown_tool', `Unknown tool "${name}" on this endpoint.`);
+      const hidden = this.hiddenByGrant(ctx, tool);
+      if (hidden) {
+        const why = hidden === 'read_only_grant' ? 'your access to this endpoint is read-only' : 'your grant on this endpoint does not include it';
+        return refuse('grant_denies', `Refused: "${name}" is not available to you (${why}).`, { targetId: tool.binding.targetId, upstreamTool: tool.resolved.toolName });
+      }
 
       const targetId = tool.binding.targetId;
       const extra = { targetId, upstreamTool: tool.resolved.toolName, argsPreview: argsPreview(args, tool.cerebro?.redactKeys) };
@@ -162,6 +173,10 @@ export class GatewayMcpController {
     });
 
     return server;
+  }
+
+  private hiddenByGrant(ctx: CallCtx, t: RuntimeTool) {
+    return ctx.grant ? grantHides(ctx.grant, { exposedName: t.resolved.exposedName, readOnly: t.resolved.readOnly }) : null;
   }
 
   /** A Cerebro catalog tool, validated against its zod shape, run as the caller. */

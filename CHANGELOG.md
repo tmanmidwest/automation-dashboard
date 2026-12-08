@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **MCP Gateway, part 3: callers, grants and direct sign-in** (MCP Gateway → **Callers**,
+  docs/mcp-gateway.md). Claude, Claude Code and Gemini CLI can now connect straight to a gateway
+  endpoint and sign in to Cerebro, with no Saviynt in between. Apps register themselves and wait
+  for your approval (one click on the sign-in screen or under Callers). Access is now deny by
+  default: each person, API token or machine client needs a grant on an endpoint, optionally
+  read-only, limited to some tools, rate-limited or expiring. Sign-in tokens are bound to one
+  endpoint. Existing admins keep full access to existing endpoints. Migration
+  `0070_gateway_callers`; new optional settings `OAUTH_TRUSTED_CLIENT_DOMAINS` and `OAUTH_CIMD_HOSTS`.
 - **MCP Gateway, part 2: endpoints** (MCP Gateway → **Endpoints**, docs/mcp-gateway.md). Create
   virtual MCP servers, each with its own URL (`/gw/<name>/mcp`), attach targets to them (Cerebro's
   own tools and any MCP server from the Targets tab), and pick which tools each one offers, under

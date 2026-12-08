@@ -42,7 +42,7 @@ export class OAuthTokenController {
           result = await this.flow.refreshTokens({ clientId, clientSecret, refreshToken: body.refresh_token });
           break;
         case 'client_credentials': {
-          const { clientName, ...issued } = await this.flow.clientCredentials({ clientId, clientSecret, scope: body.scope, ip: req.ip });
+          const { clientName, ...issued } = await this.flow.clientCredentials({ clientId, clientSecret, scope: body.scope, ip: req.ip, resource: body.resource, requestOrigin: `${req.protocol}://${req.get('host')}` });
           await this.audit
             .record({
               actorId: `oauth-client:${clientId}`,

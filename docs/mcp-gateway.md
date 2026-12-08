@@ -11,8 +11,8 @@ https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 | PR | Scope | Status |
 | --- | --- | --- |
 | 1 | Targets and tool pinning (migration `0068_gateway_targets`) | done (#119) |
-| 2 | Endpoints at `/gw/<slug>/mcp`, routing, per-call log (migration `0069_gateway_endpoints`) | this change |
-| 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover | planned |
+| 2 | Endpoints at `/gw/<slug>/mcp`, routing, per-call log (migration `0069_gateway_endpoints`) | done (#120) |
+| 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover (migration `0070_gateway_callers`) | this change |
 | 4 | Health probes, alerts, Act Now cards | planned |
 | 5 | Upstream OAuth, stdio servers in containers | planned |
 | 6 | `/mcp` becomes an alias of the built-in endpoint; docs | planned |
@@ -115,8 +115,8 @@ per endpoint); kind `http` is a target from PR 1 (each target at most once per e
 
 1. The global auth guard resolves the caller (session, `cbro_` API token, or Cerebro OAuth token).
    No credential: 401 with the RFC 9728 `resource_metadata` challenge.
-2. Unknown slug: 404. Endpoint off: 403. The caller's **account role** must hold
-   `gateway:manage` (403 otherwise). Per-caller grants replace this check in PR 3.
+2. Unknown slug: 404. Endpoint off: 403. The caller needs an active **grant** on the endpoint
+   (403 otherwise; see "Callers and grants").
 3. A fresh low-level MCP `Server` per request answers `tools/list` and `tools/call` from the
    resolved tools, with the endpoint's `instructions`.
 4. `tools/call`: per-caller rate limit (in memory, per minute, `rateLimitPerMin`, 0 = off), the
@@ -149,13 +149,82 @@ target, outcome and tool; each endpoint shows calls, refusals and failures over 
 All session-only. Audit: `gateway.endpoint_create|update|delete`,
 `gateway.endpoint_target_add|update|remove`, `gateway.endpoint_tools`.
 
-### Connecting a client (until PR 3)
+### Connecting a client
 
-Use an API token of an admin account in the `Authorization: Bearer` header. Cerebro's own tools
-are limited to the token's scopes; upstream tools are not (they act with the target's own
-credential). For example:
+Apps that support MCP sign-in (Claude, Claude Code, Gemini CLI) need only the endpoint URL; see
+"Signing in" below. Clients that take a static header use an API token (`Authorization: Bearer
+cbro_…`) whose owner, or the token itself, has a grant. Cerebro's own tools are limited to the
+caller's permissions; upstream tools are not (they act with the target's own credential).
 
-```
-claude mcp add --transport http cerebro-home https://cerebro.example.com/gw/home/mcp \
-  --header "Authorization: Bearer cbro_…"
-```
+## Callers and grants (PR 3)
+
+Deny by default: a caller can use an endpoint only with an active `GatewayGrant` on it.
+
+| principalType | Covers | Cerebro's own tools run as |
+| --- | --- | --- |
+| `user` | the person's sessions, OAuth sign-ins and API tokens | the person (token scopes ∩ role) |
+| `api_token` | one API token; wins over its owner's own grant | the token's owner (scopes ∩ role) |
+| `oauth_client` | a machine client (client_credentials) | `actAsUserId`, a named user (required) |
+
+A grant has `access` (`full`, or `read`: only tools marked read-only), `toolAllow` / `toolDeny`
+(exposed tool names, `*` wildcards; empty allow = all), its own `rateLimitPerMin` (else the
+endpoint's), `expiresAt` and a note. Revoking sets `revokedAt` (kept for the record). A grant
+hides tools from `tools/list`; calling one anyway is refused (`grant_denies`) and logged.
+
+Before the grant lookup the gateway checks the credential is meant for this endpoint:
+
+- an OAuth token whose `aud` names another endpoint is refused (`wrong_audience`). A token for
+  `/mcp` is accepted on the built-in endpoint; a token with no `aud` is accepted anywhere;
+- an API token with `endpointIds` set is refused elsewhere (`token_not_for_endpoint`).
+
+Migration `0070_gateway_callers` grants every admin full access to every existing endpoint, so
+nothing in use stops working. Creating an endpoint grants its creator full access. Machine
+clients may now call `/gw/*/mcp` (the guard still keeps them off everything else but the agent
+catalog); ask for a token with `resource=<endpoint URL>` to bind it.
+
+### Signing in (Cerebro as the identity provider)
+
+What failed before: Cerebro accepted only clients an admin had registered by hand (no dynamic
+registration), refused authorization requests that named no Cerebro scope (MCP clients usually
+send none), and checked a token's audience against `APP_URL`'s exact host, which differs from
+the public hostname behind the Cloudflare tunnel. All three are fixed here:
+
+- **Per-endpoint discovery.** A 401 from `/gw/<slug>/mcp` points at
+  `/.well-known/oauth-protected-resource/gw/<slug>/mcp` (RFC 9728 path form), whose `resource`
+  is the endpoint URL, so the client asks for a token bound to that endpoint.
+- **Self-registration into an approval queue.** Client ID Metadata Documents (the `client_id`
+  is an HTTPS URL that Cerebro fetches; only from hosts in `OAUTH_CIMD_HOSTS`, default
+  `claude.ai`, exact host match, https, no redirects, 5 s timeout, 64 KB cap, private addresses
+  refused at connect time, and the document's `client_id` must equal the URL; other hosts are
+  refused without any fetch, so such apps use registration instead) and RFC 7591 registration at
+  `POST /oauth/register` (10 per address per hour, at most 100 waiting). New clients are
+  `pending`: an admin approves one on the consent screen ("Approve app and allow") or under
+  **Callers**; a non-admin is told to ask one. Hosts in `OAUTH_TRUSTED_CLIENT_DOMAINS` are
+  approved on first sight (metadata documents only). Denying a client revokes its sign-ins.
+- **Scopes.** A request with no known Cerebro scope gets every grantable scope the user holds;
+  on the gateway the grant decides the tools, and scopes only bound Cerebro's own tools.
+- **Audience.** `resource` must name this server (APP_URL's host or the host the request came
+  in on) and a known path (`/mcp`, the agent catalog or `/gw/<slug>/mcp`); verification compares
+  the path only, since every token is signed with this server's key.
+- **RFC 9207.** With `APP_URL` set, every authorization response carries `iss`.
+- **Consent** names the endpoint and lists the tools the person will get (writes in amber,
+  destructive in red), or warns that they have no grant there.
+
+### API
+
+- `GET /api/gateway/callers` (grants, OAuth clients, users and tokens for the pickers),
+  `GET /api/gateway/grants?endpointId` (`gateway:read`)
+- `POST /api/gateway/grants`, `PUT|DELETE /api/gateway/grants/:id`,
+  `POST /api/gateway/clients/:id/approve|deny`, `PUT /api/gateway/tokens/:id/endpoints`
+  (`gateway:manage`). Session-only.
+
+Audit: `gateway.grant_created|updated|revoked`, `gateway.client_approved|denied`,
+`gateway.token_endpoints`, `oauth.client_registered`.
+
+### Switching off Saviynt
+
+1. Make sure `/gw/*`, `/oauth/*` and `/.well-known/*` reach Cerebro on its public hostname
+   without a Cloudflare Access login in front (OAuth does the gating there).
+2. In Claude: Settings → Connectors → Add custom connector, URL
+   `https://<cerebro>/gw/cerebro/mcp`, Connect, sign in, **Approve app and allow**.
+3. Check the calls arrive under MCP Gateway → Activity, then remove the Saviynt connector.

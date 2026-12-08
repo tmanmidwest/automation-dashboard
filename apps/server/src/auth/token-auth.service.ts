@@ -5,7 +5,7 @@ import { ipAllowed } from '../common/ip-allowlist';
 import { PrismaService } from '../prisma/prisma.service';
 import { LoggingService } from '../logging/logging.service';
 import { AuthService } from './auth.service';
-import { OAuthTokenService } from './oauth-token.service';
+import { OAuthTokenService, resourcePath } from './oauth-token.service';
 
 /** A resolved bearer principal — a normal SessionUser plus how it authenticated. */
 export interface TokenPrincipal {
@@ -14,8 +14,11 @@ export interface TokenPrincipal {
   tokenId?: string;
   /** Set when authenticated by an OAuth access token. */
   oauthClientId?: string;
-  /** A machine OAuth client (client_credentials): no user behind it, confined to the agent catalog. */
+  /** A machine OAuth client (client_credentials): no user behind it, confined to the agent
+   *  catalog and to gateway endpoints it holds a grant on. */
   machineClient?: boolean;
+  /** OAuth tokens: the resource path the token is bound to (RFC 8707 `aud`), if any. */
+  audience?: string | null;
 }
 
 const TOKEN_PREFIX = 'cbro_';
@@ -133,7 +136,10 @@ export class TokenAuthService {
       return null;
     }
 
-    if (claims.sub_type === 'client') return this.resolveMachineClient(claims.sub, claims.scope, ip);
+    if (claims.sub_type === 'client') {
+      const machine = await this.resolveMachineClient(claims.sub, claims.scope, ip);
+      return machine ? { ...machine, audience: resourcePath(claims.aud) } : null;
+    }
 
     const owner = await this.authService.buildSessionUser(claims.sub);
     if (!owner) {
@@ -144,7 +150,7 @@ export class TokenAuthService {
     const scopes = claims.scope.split(' ').filter(Boolean) as Permission[];
     const permissions = owner.permissions.filter((p) => scopes.includes(p));
 
-    return { user: { ...owner, permissions }, oauthClientId: claims.client_id };
+    return { user: { ...owner, permissions }, oauthClientId: claims.client_id, audience: resourcePath(claims.aud) };
   }
 
   /**

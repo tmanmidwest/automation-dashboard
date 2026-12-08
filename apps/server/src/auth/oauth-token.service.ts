@@ -13,6 +13,60 @@ export const MACHINE_TOKEN_TTL_SEC = 15 * 60;
 /** Resource paths a token's audience may name (RFC 8707), relative to APP_URL. */
 export const MCP_RESOURCE_PATH = '/mcp';
 export const AGENT_CATALOG_RESOURCE_PATH = '/api/v1/agents';
+/** MCP Gateway endpoints are resources too: `/gw/<slug>/mcp`. */
+export const GATEWAY_RESOURCE_PATH = /^\/gw\/[a-z0-9][a-z0-9-]{1,39}\/mcp$/;
+
+/**
+ * The path part of a resource indicator or audience (`https://host/gw/home/mcp` → `/gw/home/mcp`),
+ * without a trailing slash. Only the path is compared: every token is signed with this server's
+ * own key, so the host only names which of this server's addresses the client used (APP_URL and
+ * the public hostname behind a tunnel can differ).
+ */
+export function resourcePath(resource: unknown): string | null {
+  // Query and form values can arrive as arrays (?resource=a&resource=b): only a string counts.
+  if (typeof resource !== 'string' || !resource) return null;
+  try {
+    return trimTrailingSlashes(new URL(resource).pathname) || '/';
+  } catch {
+    return resource.startsWith('/') ? trimTrailingSlashes(resource) : null;
+  }
+}
+
+/** Drops trailing slashes (a loop, not a regex, so a long run of slashes costs linear time). */
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
+}
+
+/**
+ * Whether a resource indicator names this server: its host is APP_URL's or the one the request
+ * came in on (a tunnel's public hostname), and its path is a known resource. Checked when a
+ * token is requested; verification later compares only the path.
+ */
+export function isOwnResource(resource: string, requestOrigin: string | null): boolean {
+  let u: URL;
+  try {
+    u = new URL(resource);
+  } catch {
+    return false;
+  }
+  const hosts = new Set<string>();
+  for (const o of [process.env.APP_URL, requestOrigin]) {
+    try {
+      if (o) hosts.add(new URL(o).host.toLowerCase());
+    } catch {
+      /* ignore */
+    }
+  }
+  return hosts.has(u.host.toLowerCase()) && isKnownResourcePath(resourcePath(resource));
+}
+
+/** Whether a resource path names something on this server a token may be bound to. */
+export function isKnownResourcePath(path: string | null): boolean {
+  if (!path) return false;
+  return path === MCP_RESOURCE_PATH || path === AGENT_CATALOG_RESOURCE_PATH || GATEWAY_RESOURCE_PATH.test(path);
+}
 
 export interface AccessTokenClaims {
   sub: string; // Cerebro user id, or the client_id for a machine client
@@ -102,12 +156,10 @@ export class OAuthTokenService {
       }
       const claims = decoded as jwt.JwtPayload & AccessTokenClaims;
       const aud = typeof claims.aud === 'string' ? claims.aud : undefined;
-      // If the token carries a resource audience (RFC 8707), bind it to a resource on THIS
-      // server — `<APP_URL>/mcp` or the agent catalog. A token minted for a different
-      // resource is rejected. Tokens with no `aud` (no resource requested) are
-      // accepted as before, so this doesn't disturb the common flow.
-      const known = [MCP_RESOURCE_PATH, AGENT_CATALOG_RESOURCE_PATH].map((p) => this.audienceFor(p));
-      if (aud && this.issuer && !known.includes(aud.replace(/\/$/, ''))) {
+      // A token that carries a resource audience (RFC 8707) must name a resource on THIS
+      // server: /mcp, the agent catalog or a gateway endpoint. Which endpoint it may be used
+      // on is checked by the gateway itself. Tokens with no `aud` are accepted as before.
+      if (aud && !isKnownResourcePath(resourcePath(aud))) {
         return null; // token minted for a different resource
       }
       return {

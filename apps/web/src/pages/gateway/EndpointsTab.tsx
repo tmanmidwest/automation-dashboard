@@ -7,6 +7,7 @@ import type {
   GatewayCallPage,
   GatewayEndpointInput,
   GatewayEndpointView,
+  GatewayGrantView,
   GatewayHealthStatus,
   GatewayHiddenReason,
   GatewayNaming,
@@ -159,6 +160,7 @@ function EndpointSheet({ e, canManage, onClose, onChanged, onEdit, onDeleted }: 
   const [tools, setTools] = useState<GatewayResolvedTool[] | null>(null);
   const [targets, setTargets] = useState<GatewayTargetView[]>([]);
   const [calls, setCalls] = useState<GatewayCallPage | null>(null);
+  const [grants, setGrants] = useState<GatewayGrantView[] | null>(null);
 
   async function run<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
     setBusy(key); setErr(null);
@@ -172,6 +174,7 @@ function EndpointSheet({ e, canManage, onClose, onChanged, onEdit, onDeleted }: 
     void loadTools();
     api.get<GatewayTargetView[]>('/api/gateway/targets').then(setTargets).catch(() => undefined);
     api.get<GatewayCallPage>(`/api/gateway/calls?endpointId=${e.id}&limit=8`).then(setCalls).catch(() => undefined);
+    api.get<GatewayGrantView[]>(`/api/gateway/grants?endpointId=${e.id}`).then((g) => setGrants(g.filter((x) => x.active))).catch(() => setGrants([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [e.id]);
 
@@ -198,6 +201,27 @@ function EndpointSheet({ e, canManage, onClose, onChanged, onEdit, onDeleted }: 
         <ConnectSection e={e} />
         <TargetsSection e={e} targets={targets} canManage={canManage} busy={busy} onAdd={addBinding} onUpdate={updateBinding} onRemove={removeBinding} />
         <ToolsSection e={e} tools={tools} canManage={canManage} busy={busy} onSave={saveTools} />
+        <section className="space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className={sectionTitleCls}>Who can use it</h3>
+            <Link to="/gateway?tab=callers" className="text-xs text-primary hover:underline">Manage grants</Link>
+          </div>
+          {grants === null ? (
+            <p className="text-xs text-muted-foreground">Loading…</p>
+          ) : grants.length === 0 ? (
+            <p className="text-sm text-amber-300">Nobody has a grant on this endpoint yet, so nobody can use it.</p>
+          ) : (
+            <div className="rounded-xl border border-surface-border divide-y divide-surface-border/60">
+              {grants.map((g) => (
+                <div key={g.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+                  <span className="min-w-0 flex-1 truncate">{g.principalLabel} <span className="text-xs text-muted-foreground">{g.principalDetail}</span></span>
+                  <span className={cn('rounded px-1.5 py-0.5 text-[11px]', g.access === 'read' ? 'bg-emerald-500/10 text-emerald-300' : 'bg-sky-500/10 text-sky-300')}>{g.access === 'read' ? 'Read-only' : 'Full'}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
         <SettingsSection e={e} />
 
         <section className="space-y-2">
@@ -243,27 +267,35 @@ function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) 
   );
 }
 
-type Client = 'claude-code' | 'json' | 'gemini' | 'curl';
-const CLIENT_LABEL: Record<Client, string> = { 'claude-code': 'Claude Code', json: 'Claude Desktop / Cursor (JSON)', gemini: 'Gemini CLI', curl: 'curl' };
+type Client = 'claude-ai' | 'claude-code' | 'gemini' | 'json' | 'curl';
+const CLIENT_LABEL: Record<Client, string> = {
+  'claude-ai': 'Claude app',
+  'claude-code': 'Claude Code',
+  gemini: 'Gemini CLI',
+  json: 'Cursor / other (token)',
+  curl: 'curl (token)',
+};
 
 function snippet(client: Client, e: GatewayEndpointView): string {
   const url = fullUrl(e);
   const name = `cerebro-${e.slug}`;
   const token = 'cbro_YOUR_TOKEN';
   switch (client) {
+    case 'claude-ai':
+      return `Settings → Connectors → Add custom connector\n  Name: Cerebro ${e.name}\n  URL:  ${url}\nThen Connect and sign in to Cerebro.`;
     case 'claude-code':
-      return `claude mcp add --transport http ${name} ${url} \\\n  --header "Authorization: Bearer ${token}"`;
+      return `claude mcp add --transport http ${name} ${url}\n# then run /mcp in Claude Code and sign in to Cerebro`;
+    case 'gemini':
+      return JSON.stringify({ mcpServers: { [name]: { httpUrl: url } } }, null, 2) + '\n// then, in Gemini CLI: /mcp auth ' + name;
     case 'json':
       return JSON.stringify({ mcpServers: { [name]: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
-    case 'gemini':
-      return JSON.stringify({ mcpServers: { [name]: { httpUrl: url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
     case 'curl':
       return `curl -s ${url} \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
   }
 }
 
 function ConnectSection({ e }: { e: GatewayEndpointView }) {
-  const [client, setClient] = useState<Client>('claude-code');
+  const [client, setClient] = useState<Client>('claude-ai');
   const url = fullUrl(e);
   const text = snippet(client, e);
   return (
@@ -286,9 +318,14 @@ function ConnectSection({ e }: { e: GatewayEndpointView }) {
         <pre className="text-xs px-3 pb-3 pt-1 overflow-x-auto whitespace-pre">{text}</pre>
       </div>
       <p className="text-xs text-muted-foreground">
-        Replace <code>cbro_YOUR_TOKEN</code> with an <Link to="/settings/api-tokens" className="text-primary hover:underline">API token</Link> of
-        an account allowed to manage the gateway. Cerebro&apos;s own tools are limited to the token&apos;s scopes; tools from other targets
-        aren&apos;t. Signing in to Cerebro directly from Claude, without a token, comes in the next gateway update.
+        {client === 'json' || client === 'curl' ? (
+          <>Replace <code>cbro_YOUR_TOKEN</code> with an <Link to="/settings/api-tokens" className="text-primary hover:underline">API token</Link>.
+            Its owner, or the token itself, needs a grant on this endpoint.</>
+        ) : (
+          <>The app signs in to Cerebro on its own. The first time an app connects, you approve it on the sign-in screen (or
+            under Callers), and the person signing in needs a grant on this endpoint.</>
+        )}{' '}
+        Cerebro&apos;s own tools are also limited to the signed-in person&apos;s permissions.
       </p>
     </section>
   );

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ShieldCheck, AlertTriangle } from 'lucide-react';
-import type { Permission } from '@cerebro/shared';
+import type { GatewayConsentEndpoint, Permission } from '@cerebro/shared';
 
 /** A scope that grants write/action access (not read-only). Mirrors shared's isWriteScope;
  *  inlined because the web only imports types from the (CJS-built) shared package. */
@@ -14,6 +14,17 @@ interface ConsentInfo {
   clientId: string;
   clientName: string;
   scopes: Permission[];
+  /** A self-registered app nobody has approved yet. */
+  needsApproval?: boolean;
+  canApprove?: boolean;
+  source?: 'admin' | 'dcr' | 'cimd';
+  metadataUrl?: string | null;
+  clientUri?: string | null;
+  logoUri?: string | null;
+  redirectHost?: string | null;
+  registeredFromIp?: string | null;
+  /** The MCP Gateway endpoint the app asks to use, when it names one. */
+  endpoint?: GatewayConsentEndpoint | null;
 }
 
 const SCOPE_LABELS: Record<string, string> = {
@@ -45,7 +56,8 @@ export function Consent() {
         const data = await api.get<ConsentInfo>(
           `/api/oauth/consent-info?client_id=${encodeURIComponent(params.get('client_id') ?? '')}` +
             `&redirect_uri=${encodeURIComponent(params.get('redirect_uri') ?? '')}` +
-            `&scope=${encodeURIComponent(params.get('scope') ?? '')}`,
+            `&scope=${encodeURIComponent(params.get('scope') ?? '')}` +
+            `&resource=${encodeURIComponent(params.get('resource') ?? '')}`,
         );
         setInfo(data);
       } catch (err) {
@@ -89,16 +101,59 @@ export function Consent() {
             {info && (
               <>
                 <div className="flex items-center gap-3 mb-4">
-                  <div className="h-10 w-10 rounded-lg bg-primary/15 text-primary grid place-items-center shrink-0">
-                    <ShieldCheck className="h-5 w-5" />
-                  </div>
+                  {info.logoUri ? (
+                    <img src={info.logoUri} alt="" className="h-10 w-10 rounded-lg shrink-0 bg-muted" />
+                  ) : (
+                    <div className="h-10 w-10 rounded-lg bg-primary/15 text-primary grid place-items-center shrink-0">
+                      <ShieldCheck className="h-5 w-5" />
+                    </div>
+                  )}
                   <div>
                     <h1 className="text-lg font-semibold leading-tight">Authorize access</h1>
                     <p className="text-sm text-muted-foreground"><span className="font-medium text-foreground">{info.clientName}</span> wants to access Cerebro.</p>
                   </div>
                 </div>
 
-                <p className="text-sm mb-2">It will be able to:</p>
+                {info.needsApproval && (
+                  <div className="mb-4 text-sm rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 space-y-1">
+                    <p className="font-medium text-amber-400">This app is new to Cerebro</p>
+                    <p className="text-xs text-muted-foreground">
+                      It registered itself{info.source === 'cimd' && info.metadataUrl ? <> from <span className="font-mono break-all">{info.metadataUrl}</span></> : null}
+                      {info.registeredFromIp ? <> (from {info.registeredFromIp})</> : null}. After sign-in it sends you back to{' '}
+                      <span className="font-mono">{info.redirectHost ?? 'an unknown address'}</span>.
+                      {info.canApprove
+                        ? ' Allowing also approves the app, so others can sign in with it too. Only allow it if you just started this sign-in.'
+                        : ' An administrator has to approve it before anyone can sign in with it.'}
+                    </p>
+                  </div>
+                )}
+
+                {info.endpoint && (
+                  <div className="mb-4 rounded-md border border-border px-3 py-2">
+                    <p className="text-sm">
+                      MCP endpoint <span className="font-medium">{info.endpoint.name}</span>{' '}
+                      <span className="text-xs text-muted-foreground font-mono">/gw/{info.endpoint.slug}/mcp</span>
+                    </p>
+                    {info.endpoint.hasGrant ? (
+                      <>
+                        <p className="text-xs text-muted-foreground mt-1">
+                          {info.endpoint.tools.length} tool{info.endpoint.tools.length === 1 ? '' : 's'}
+                          {info.endpoint.access === 'read' ? ', read-only access' : ''}
+                          {info.endpoint.tools.some((t) => !t.readOnly) ? `, ${info.endpoint.tools.filter((t) => !t.readOnly).length} of them can change things` : ''}
+                        </p>
+                        <ul className="mt-1.5 max-h-32 overflow-y-auto text-xs font-mono space-y-0.5">
+                          {info.endpoint.tools.map((t) => (
+                            <li key={t.name} className={t.destructive ? 'text-red-400' : t.readOnly ? 'text-muted-foreground' : 'text-amber-500'}>{t.name}</li>
+                          ))}
+                        </ul>
+                      </>
+                    ) : (
+                      <p className="text-xs text-amber-500 mt-1">You have no grant on this endpoint, so the app will be refused there. Ask an administrator for one.</p>
+                    )}
+                  </div>
+                )}
+
+                <p className="text-sm mb-2">{info.endpoint ? "Cerebro's own tools will be limited to:" : 'It will be able to:'}</p>
                 <ul className="mb-4 space-y-1.5">
                   {info.scopes.map((s) => {
                     const write = isWriteScope(s);
@@ -120,7 +175,9 @@ export function Consent() {
 
                 <div className="flex gap-2">
                   <Button variant="outline" className="flex-1" onClick={() => decide(false)} disabled={busy}>Deny</Button>
-                  <Button className="flex-1" onClick={() => decide(true)} disabled={busy}>{busy ? 'Authorizing…' : 'Allow'}</Button>
+                  <Button className="flex-1" onClick={() => decide(true)} disabled={busy || (info.needsApproval && !info.canApprove)}>
+                    {busy ? 'Authorizing…' : info.needsApproval ? 'Approve app and allow' : 'Allow'}
+                  </Button>
                 </div>
                 <p className="mt-3 text-xs text-muted-foreground text-center">You can revoke this later in Settings.</p>
               </>
