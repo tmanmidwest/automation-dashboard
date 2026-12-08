@@ -232,3 +232,99 @@ export interface GatewayCallPage {
   /** Pass as `before` for the next (older) page; null at the end. */
   nextBefore: string | null;
 }
+
+// ── Callers and grants (PR 3) ──────────────────────────────────────
+
+/** Who a grant is for: a person (any of their sign-ins and tokens), one API token, or a
+ *  machine OAuth client (client_credentials), which acts as a named user. */
+export type GatewayPrincipalType = 'user' | 'api_token' | 'oauth_client';
+export type GatewayAccess = 'read' | 'full';
+
+export interface GatewayGrantView {
+  id: string;
+  endpointId: string;
+  endpointSlug: string;
+  endpointName: string;
+  principalType: GatewayPrincipalType;
+  principalId: string;
+  /** e.g. the user's email, the token's name, the client's name. */
+  principalLabel: string;
+  /** e.g. "API token of trevor@…", "Machine client". */
+  principalDetail: string | null;
+  actAsUserId: string | null;
+  actAsEmail: string | null;
+  access: GatewayAccess;
+  toolAllow: string[];
+  toolDeny: string[];
+  rateLimitPerMin: number | null;
+  expiresAt: string | null;
+  note: string | null;
+  createdBy: string | null;
+  createdAt: string;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+  /** Not revoked and not expired. */
+  active: boolean;
+}
+
+/** Body of POST /api/gateway/grants (PUT takes the same fields, minus who and where). */
+export interface GatewayGrantInput {
+  endpointId: string;
+  principalType: GatewayPrincipalType;
+  principalId: string;
+  actAsUserId?: string | null;
+  access?: GatewayAccess;
+  toolAllow?: string[];
+  toolDeny?: string[];
+  rateLimitPerMin?: number | null;
+  expiresAt?: string | null;
+  note?: string | null;
+}
+
+export type GatewayClientSource = 'admin' | 'dcr' | 'cimd';
+export type GatewayClientStatus = 'active' | 'pending' | 'denied';
+
+/** An OAuth client as the gateway's Callers tab shows it. */
+export interface GatewayClientView {
+  id: string;
+  clientId: string;
+  name: string;
+  type: 'public' | 'confidential' | 'machine';
+  source: GatewayClientSource;
+  status: GatewayClientStatus;
+  disabled: boolean;
+  redirectUris: string[];
+  metadataUrl: string | null;
+  logoUri: string | null;
+  clientUri: string | null;
+  registeredFromIp: string | null;
+  approvedAt: string | null;
+  approvedBy: string | null;
+  /** People who have signed in with it (remembered consent). */
+  signedInUsers: number;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface GatewayCallerOptions {
+  users: { id: string; email: string; displayName: string; roleName: string; disabled: boolean }[];
+  tokens: { id: string; name: string; prefix: string; ownerEmail: string; endpointIds: string[]; revoked: boolean; expiresAt: string | null; lastUsedAt: string | null }[];
+}
+
+/** GET /api/gateway/callers */
+export interface GatewayCallersView extends GatewayCallerOptions {
+  grants: GatewayGrantView[];
+  clients: GatewayClientView[];
+}
+
+/** What the consent screen shows about a gateway endpoint the client asks for. */
+export interface GatewayConsentEndpoint {
+  slug: string;
+  name: string;
+  description: string | null;
+  /** The signing-in user has an active grant on it. */
+  hasGrant: boolean;
+  access: GatewayAccess | null;
+  /** Tools the user will get through this client (names, write/destructive flags). */
+  tools: { name: string; readOnly: boolean; destructive: boolean }[];
+}

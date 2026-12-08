@@ -23,16 +23,18 @@ import { useSearchParams } from 'react-router-dom';
 import { panelCls, rowCls, selectCls, stripCls } from './gateway/ui';
 import { EndpointsTab } from './gateway/EndpointsTab';
 import { ActivityTab } from './gateway/ActivityTab';
+import { CallersTab } from './gateway/CallersTab';
 
 /**
  * MCP Gateway (docs/mcp-gateway.md). Endpoints: the virtual MCP servers callers connect to,
  * each a set of targets with per-tool exposure. Targets: upstream MCP servers, their tools with
- * definition pinning (new and changed tools wait for review), and health. Activity: every call.
+ * definition pinning (new and changed tools wait for review), and health. Callers: grants and
+ * apps waiting for approval. Activity: every call.
  */
 
-type TabId = 'endpoints' | 'targets' | 'activity';
-const TABS: TabId[] = ['endpoints', 'targets', 'activity'];
-const TAB_LABEL: Record<TabId, string> = { endpoints: 'Endpoints', targets: 'Targets', activity: 'Activity' };
+type TabId = 'endpoints' | 'targets' | 'callers' | 'activity';
+const TABS: TabId[] = ['endpoints', 'targets', 'callers', 'activity'];
+const TAB_LABEL: Record<TabId, string> = { endpoints: 'Endpoints', targets: 'Targets', callers: 'Callers', activity: 'Activity' };
 
 const HEALTH_DOT: Record<GatewayHealthStatus, string> = {
   up: 'bg-emerald-500',
@@ -72,7 +74,7 @@ export function Gateway() {
   const tab: TabId = TABS.includes(params.get('tab') as TabId) ? (params.get('tab') as TabId) : 'endpoints';
   const setTab = (t: TabId) => setParams((p) => { const n = new URLSearchParams(p); n.set('tab', t); n.delete('endpoint'); return n; }, { replace: true });
   const [addNonce, setAddNonce] = useState(0);
-  const [summary, setSummary] = useState<{ targets?: number; review?: number; endpoints?: number }>({});
+  const [summary, setSummary] = useState<{ targets?: number; review?: number; endpoints?: number; pending?: number }>({});
   const onSummary = (s: typeof summary) => setSummary((prev) => ({ ...prev, ...s }));
 
   // Each tab loads its data; Targets loads once up front so its review badge shows on every tab.
@@ -81,6 +83,9 @@ export function Gateway() {
       .then((t) => onSummary({ targets: t.length, review: t.reduce((n, x) => n + x.reviewCount, 0) }))
       .catch(() => undefined);
     api.get<{ id: string }[]>('/api/gateway/endpoints').then((e) => onSummary({ endpoints: e.length })).catch(() => undefined);
+    api.get<{ clients: { status: string }[] }>('/api/gateway/callers')
+      .then((c) => onSummary({ pending: c.clients.filter((x) => x.status === 'pending').length }))
+      .catch(() => undefined);
   }, []);
 
   const count = (n?: number) => n !== undefined && (
@@ -101,17 +106,22 @@ export function Gateway() {
               {t === 'endpoints' && count(summary.endpoints)}
               {t === 'targets' && count(summary.targets)}
               {t === 'targets' && (summary.review ?? 0) > 0 && <span className="h-2 w-2 rounded-full bg-amber-400" aria-label="Tools waiting for review" />}
+              {t === 'callers' && (summary.pending ?? 0) > 0 && (
+                <span className="rounded-full bg-amber-400/15 text-amber-300 px-2 py-0.5 text-xs font-medium tabular-nums" aria-label="Apps waiting for approval">{summary.pending}</span>
+              )}
             </button>
           ))}
         </div>
         <div className="pb-2 min-h-[3.25rem]">
           {canManage && tab === 'targets' && <Button onClick={() => setAddNonce((n) => n + 1)}><Plus className="h-4 w-4" /> Add target</Button>}
           {canManage && tab === 'endpoints' && <Button onClick={() => setAddNonce((n) => n + 1)}><Plus className="h-4 w-4" /> New endpoint</Button>}
+          {canManage && tab === 'callers' && <Button onClick={() => setAddNonce((n) => n + 1)}><Plus className="h-4 w-4" /> Add grant</Button>}
         </div>
       </div>
 
       {tab === 'endpoints' && <EndpointsTab canManage={canManage} addNonce={addNonce} onSummary={onSummary} />}
       {tab === 'targets' && <TargetsTab canManage={canManage} addNonce={addNonce} onSummary={onSummary} />}
+      {tab === 'callers' && <CallersTab canManage={canManage} addNonce={addNonce} onSummary={onSummary} />}
       {tab === 'activity' && <ActivityTab />}
     </div>
   );

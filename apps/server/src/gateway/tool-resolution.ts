@@ -148,3 +148,21 @@ export class MinuteLimiter {
     return true;
   }
 }
+
+/** `*` wildcard match on a tool name (case-sensitive, whole name). */
+export function nameMatches(pattern: string, name: string): boolean {
+  if (!pattern.includes('*')) return pattern === name;
+  const re = new RegExp(`^${pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+  return re.test(name);
+}
+
+/** Why a caller's grant hides a tool, or null when the grant allows it. */
+export function grantHides(
+  grant: { access: string; toolAllow: string[]; toolDeny: string[] },
+  tool: { exposedName: string; readOnly: boolean },
+): 'read_only_grant' | 'not_allowed' | 'denied_by_grant' | null {
+  if (grant.access === 'read' && !tool.readOnly) return 'read_only_grant';
+  if (grant.toolAllow.length && !grant.toolAllow.some((p) => nameMatches(p, tool.exposedName))) return 'not_allowed';
+  if (grant.toolDeny.some((p) => nameMatches(p, tool.exposedName))) return 'denied_by_grant';
+  return null;
+}

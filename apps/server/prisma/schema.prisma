@@ -219,6 +219,36 @@ model GatewayEndpoint {
 
   bindings GatewayEndpointTarget[]
   tools    GatewayEndpointTool[]
+  grants   GatewayGrant[]
+}
+
+/// "This caller may use this endpoint" (deny by default). principalType 'user' (any of the
+/// user's sessions, API tokens or OAuth sign-ins), 'api_token' (one token) or 'oauth_client'
+/// (a machine client, acting as actAsUserId). access 'read' drops every tool not marked
+/// read-only; toolAllow/toolDeny match exposed tool names, `*` wildcards allowed.
+model GatewayGrant {
+  id              String          @id @default(cuid())
+  endpoint        GatewayEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  endpointId      String
+  principalType   String
+  principalId     String
+  /// Machine clients only: the Cerebro user whose permissions Cerebro's own tools run with.
+  actAsUserId     String?
+  access          String          @default("full")
+  toolAllow       String[]        @default([])
+  toolDeny        String[]        @default([])
+  /// Calls a minute for this caller on this endpoint; null = the endpoint's limit.
+  rateLimitPerMin Int?
+  expiresAt       DateTime?
+  note            String?
+  createdBy       String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  revokedAt       DateTime?
+  lastUsedAt      DateTime?
+
+  @@index([endpointId])
+  @@index([principalType, principalId])
 }
 
 /// A target attached to an endpoint. `kind` 'cerebro' = Cerebro's own tool catalog (no
@@ -372,6 +402,8 @@ model ApiToken {
   expiresAt  DateTime?
   /// Set when revoked; a revoked token is rejected but kept for the audit trail.
   revokedAt  DateTime?
+  /// MCP Gateway endpoints this token may be used on (ids). Empty = any the owner has a grant on.
+  endpointIds String[] @default([])
   createdAt  DateTime  @default(now())
 
   @@index([userId])
@@ -402,6 +434,20 @@ model OAuthClient {
   ipAllowlist      String[] @default([])
   lastUsedAt       DateTime?
   secretRotatedAt  DateTime?
+  /// How the client came to exist: 'admin' (Settings), 'dcr' (RFC 7591 /oauth/register) or
+  /// 'cimd' (client_id is an HTTPS URL to its metadata document). Self-registered clients
+  /// start 'pending' and can't sign anyone in until an admin approves them.
+  source            String    @default("admin")
+  /// 'active' | 'pending' | 'denied'
+  status            String    @default("active")
+  metadataUrl       String?
+  logoUri           String?
+  clientUri         String?
+  metadataFetchedAt DateTime?
+  /// IP that registered it (dcr/cimd), for the approval screen.
+  registeredFromIp  String?
+  approvedAt        DateTime?
+  approvedBy        String?
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 }

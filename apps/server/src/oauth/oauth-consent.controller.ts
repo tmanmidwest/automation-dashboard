@@ -1,9 +1,14 @@
-import { BadRequestException, Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Post, Query, Req } from '@nestjs/common';
+import type { Request } from 'express';
 import { IsBoolean, IsOptional, IsString } from 'class-validator';
-import type { SessionUser } from '@cerebro/shared';
+import type { GatewayConsentEndpoint, SessionUser } from '@cerebro/shared';
 import { CurrentUser, SessionOnly } from '../auth/decorators';
 import { AuditService } from '../logging/audit.service';
 import { OAuthFlowService, OAuthFlowError } from './oauth-flow.service';
+import { GATEWAY_RESOURCE_PATH, resourcePath } from '../auth/oauth-token.service';
+import { GatewayEndpointsService } from '../gateway/gateway-endpoints.service';
+import { GatewayAccessService } from '../gateway/gateway-access.service';
+import { grantHides } from '../gateway/tool-resolution';
 
 class DecisionDto {
   @IsString() client_id!: string;
@@ -28,6 +33,8 @@ export class OAuthConsentController {
   constructor(
     private readonly flow: OAuthFlowService,
     private readonly audit: AuditService,
+    private readonly endpoints: GatewayEndpointsService,
+    private readonly access: GatewayAccessService,
   ) {}
 
   @Get('consent-info')
@@ -35,25 +42,69 @@ export class OAuthConsentController {
     @Query('client_id') clientId: string,
     @Query('redirect_uri') redirectUri: string,
     @Query('scope') scope: string | undefined,
+    @Query('resource') resource: string | undefined,
     @CurrentUser() user: SessionUser,
   ) {
-    const client = await this.flow.getEnabledClient(clientId);
+    const client = await this.flow.getClient(clientId);
     if (!client) throw new BadRequestException('Unknown or disabled client.');
     if (!redirectUri || !this.flow.redirectUriMatches(client.redirectUris, redirectUri)) {
       throw new BadRequestException('redirect_uri is not registered for this client.');
     }
     const scopes = this.flow.effectiveScopes(user.permissions, this.flow.parseScopes(scope));
-    return { clientId: client.clientId, clientName: client.name, scopes };
+    const pending = client.status !== 'active';
+    return {
+      clientId: client.clientId,
+      clientName: client.name,
+      scopes,
+      // A self-registered client the first time anyone signs in with it: an admin approves it here.
+      needsApproval: pending,
+      canApprove: user.permissions.includes('gateway:manage'),
+      source: client.source,
+      metadataUrl: client.metadataUrl,
+      clientUri: client.clientUri,
+      logoUri: client.logoUri,
+      redirectHost: safeHost(redirectUri),
+      registeredFromIp: client.registeredFromIp,
+      endpoint: await this.endpointInfo(resource, user),
+    };
+  }
+
+  /** The gateway endpoint a resource names, as this user would get it. */
+  private async endpointInfo(resource: string | undefined, user: SessionUser): Promise<GatewayConsentEndpoint | null> {
+    const path = resourcePath(resource);
+    if (!path || !GATEWAY_RESOURCE_PATH.test(path)) return null;
+    const slug = path.split('/')[2];
+    const endpoint = await this.endpoints.findBySlug(slug);
+    if (!endpoint) return null;
+    const grant = await this.access.userGrant(endpoint.id, user.id);
+    let tools: GatewayConsentEndpoint['tools'] = [];
+    if (grant) {
+      const { tools: resolved } = await this.endpoints.resolve(endpoint, user);
+      tools = resolved
+        .filter((t) => t.exposed && !grantHides(grant, { exposedName: t.exposedName, readOnly: t.readOnly }))
+        .map((t) => ({ name: t.exposedName, readOnly: t.readOnly, destructive: t.destructive }));
+    }
+    return { slug: endpoint.slug, name: endpoint.name, description: endpoint.description, hasGrant: !!grant, access: grant ? (grant.access === 'read' ? 'read' : 'full') : null, tools };
   }
 
   @Post('authorize/decision')
-  async decide(@Body() dto: DecisionDto, @CurrentUser() user: SessionUser) {
+  async decide(@Body() dto: DecisionDto, @CurrentUser() user: SessionUser, @Req() req: Request) {
     let redirectUri: string;
     try {
-      ({ redirectUri } = await this.flow.validateAuthorize(dto));
+      ({ redirectUri } = await this.flow.validateAuthorize(dto, `${req.protocol}://${req.get('host')}`));
     } catch (err) {
       const message = err instanceof OAuthFlowError ? err.description : 'Invalid request.';
       throw new BadRequestException(message);
+    }
+
+    const client = await this.flow.getClient(dto.client_id);
+    if (dto.approve && client && client.status !== 'active') {
+      // First sign-in with a self-registered client: approving the sign-in approves the client.
+      if (!user.permissions.includes('gateway:manage')) {
+        throw new ForbiddenException('This app is waiting for an administrator to approve it. Ask an admin to approve it under MCP Gateway → Callers, then try again.');
+      }
+      await this.flow.approveClient(client.clientId, user.email);
+      await this.audit.record({ actorId: user.id, actorEmail: user.email, action: 'gateway.client_approved', target: client.clientId, meta: { name: client.name, source: client.source, via: 'consent' } });
     }
 
     if (!dto.approve) {
@@ -83,5 +134,13 @@ export class OAuthConsentController {
       meta: { scopes },
     });
     return { redirectTo: this.flow.buildRedirect(redirectUri, { code, state: dto.state }) };
+  }
+}
+
+function safeHost(uri: string): string | null {
+  try {
+    return new URL(uri).host;
+  } catch {
+    return null;
   }
 }

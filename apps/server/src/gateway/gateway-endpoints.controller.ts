@@ -11,6 +11,7 @@ import type {
 import { CurrentUser, RequirePermissions, SessionOnly } from '../auth/decorators';
 import { AuditService } from '../logging/audit.service';
 import { GatewayEndpointsService } from './gateway-endpoints.service';
+import { GatewayAccessService } from './gateway-access.service';
 
 /**
  * MCP Gateway endpoints (virtual MCP servers), their bound targets and per-tool settings,
@@ -22,6 +23,7 @@ import { GatewayEndpointsService } from './gateway-endpoints.service';
 export class GatewayEndpointsController {
   constructor(
     private readonly endpoints: GatewayEndpointsService,
+    private readonly access: GatewayAccessService,
     private readonly audit: AuditService,
   ) {}
 
@@ -49,6 +51,9 @@ export class GatewayEndpointsController {
   async create(@Body() body: GatewayEndpointInput, @CurrentUser() user: SessionUser): Promise<GatewayEndpointView> {
     const ep = await this.endpoints.create(body);
     await this.record(user, 'gateway.endpoint_create', ep.id, { slug: ep.slug, name: ep.name });
+    // Deny by default would lock out the person who just made it: grant them full access.
+    const g = await this.access.createGrant({ endpointId: ep.id, principalType: 'user', principalId: user.id, access: 'full', note: 'Created the endpoint.' }, user);
+    await this.record(user, 'gateway.grant_created', g.id, { endpoint: ep.slug, principalType: 'user', principal: user.email, access: 'full' });
     return ep;
   }
 

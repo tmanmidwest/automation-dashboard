@@ -4,6 +4,7 @@ import type { Permission } from '@cerebro/shared';
 import { Public } from '../auth/decorators';
 import { AuthService } from '../auth/auth.service';
 import { OAuthFlowService, OAuthFlowError } from './oauth-flow.service';
+import { ClientRegistrationService } from './client-registration.service';
 
 interface AuthorizeQuery {
   client_id?: string;
@@ -28,13 +29,20 @@ export class OAuthAuthorizeController {
   constructor(
     private readonly flow: OAuthFlowService,
     private readonly auth: AuthService,
+    private readonly registration: ClientRegistrationService,
   ) {}
 
   @Get('authorize')
   async authorize(@Query() q: AuthorizeQuery, @Req() req: Request, @Res() res: Response): Promise<void> {
     let redirectUri: string;
+    let pending = false;
     try {
-      ({ redirectUri } = await this.flow.validateAuthorize(q));
+      // A client_id that is an HTTPS URL is a Client ID Metadata Document: create or refresh
+      // the client from it (new ones wait for an admin's approval on the consent screen).
+      await this.registration.ensureMetadataClient(q.client_id ?? '', req.ip);
+      const v = await this.flow.validateAuthorize(q, `${req.protocol}://${req.get('host')}`);
+      redirectUri = v.redirectUri;
+      pending = v.client.status !== 'active';
     } catch (err) {
       if (err instanceof OAuthFlowError && err.redirectable && q.redirect_uri) {
         return void res.redirect(this.flow.buildRedirect(q.redirect_uri, { error: err.code, error_description: err.description, state: q.state }));
@@ -57,8 +65,9 @@ export class OAuthAuthorizeController {
       return void res.redirect(this.flow.buildRedirect(redirectUri, { error: 'invalid_scope', error_description: 'None of the requested scopes are available to you.', state: q.state }));
     }
 
-    // Remembered consent → skip the screen and issue a code immediately.
-    if (await this.flow.hasRememberedGrant(user.id, q.client_id!, scopes)) {
+    // Remembered consent → skip the screen and issue a code immediately (never for a client
+    // still waiting for approval: the consent screen is where it gets approved).
+    if (!pending && await this.flow.hasRememberedGrant(user.id, q.client_id!, scopes)) {
       return void (await this.redirectWithCode(res, { clientId: q.client_id!, userId: user.id, scopes, redirectUri, codeChallenge: q.code_challenge!, resource: q.resource, state: q.state }));
     }
 

@@ -6,16 +6,20 @@ import { GatewayTargetsController } from './gateway-targets.controller';
 import { GatewayEndpointsController } from './gateway-endpoints.controller';
 import { GatewayEndpointsService } from './gateway-endpoints.service';
 import { GatewayMcpController } from './gateway-mcp.controller';
+import { GatewayAccessService } from './gateway-access.service';
+import { GatewayCallersController } from './gateway-callers.controller';
 
 /**
  * MCP Gateway (docs/mcp-gateway.md). Targets and tool pinning (PR 1); endpoints, the
  * /gw/<slug>/mcp runtime and the call log (PR 2). The target registry and MCP client live in
- * McpServersService (assistant module), which Computer agents also use. AuditService and
+ * McpServersService (assistant module), which Computer agents also use. Callers and grants
+ * (PR 3): GatewayAccessService; the OAuth module imports this one for the consent screen. AuditService and
  * LoggingService come from LoggingModule (global).
  */
 @Module({
   imports: [AssistantModule, AuthModule, ToolsModule],
-  controllers: [GatewayTargetsController, GatewayEndpointsController, GatewayMcpController],
-  providers: [GatewayEndpointsService],
+  controllers: [GatewayTargetsController, GatewayEndpointsController, GatewayMcpController, GatewayCallersController],
+  providers: [GatewayEndpointsService, GatewayAccessService],
+  exports: [GatewayEndpointsService, GatewayAccessService],
 })
 export class GatewayModule {}

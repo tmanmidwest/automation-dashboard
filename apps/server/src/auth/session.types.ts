@@ -38,5 +38,9 @@ declare module 'express' {
     apiTokenId?: string;
     /** The OAuth client_id, when the request was authenticated by an OAuth access token. */
     oauthClientId?: string;
+    /** A machine OAuth client (client_credentials): `user` is a stand-in, not a person. */
+    machineClient?: boolean;
+    /** OAuth tokens: the resource path the token is bound to (RFC 8707), if any. */
+    oauthAudience?: string | null;
   }
 }

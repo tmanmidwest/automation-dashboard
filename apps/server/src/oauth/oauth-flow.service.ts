@@ -7,7 +7,7 @@ import { GRANTABLE_TOKEN_SCOPES, MACHINE_CLIENT_SCOPES } from '@cerebro/shared';
 import { ipAllowed } from '../common/ip-allowlist';
 import { RateLimiter } from '../common/rate-limiter';
 import { PrismaService } from '../prisma/prisma.service';
-import { AGENT_CATALOG_RESOURCE_PATH, MACHINE_TOKEN_TTL_SEC, OAuthTokenService } from '../auth/oauth-token.service';
+import { AGENT_CATALOG_RESOURCE_PATH, MACHINE_TOKEN_TTL_SEC, OAuthTokenService, isKnownResourcePath, isOwnResource, resourcePath } from '../auth/oauth-token.service';
 
 /** OAuth error carrying a spec error code. `redirectable` = safe to report via redirect_uri. */
 export class OAuthFlowError extends Error {
@@ -61,11 +61,26 @@ export class OAuthFlowService {
 
   // ── Clients ──────────────────────────────────────────────
 
+  /** A client that may sign users in and exchange tokens: not disabled, and approved. */
   async getEnabledClient(clientId: string): Promise<OAuthClient | null> {
+    const client = await this.getClient(clientId);
+    return client && client.status === 'active' ? client : null;
+  }
+
+  /**
+   * A client that may at least reach the consent screen: active, or self-registered and
+   * waiting for an admin's approval there. Disabled and denied clients are unknown.
+   */
+  async getClient(clientId: string): Promise<OAuthClient | null> {
     if (!clientId) return null;
     const client = await this.prisma.oAuthClient.findUnique({ where: { clientId } });
-    if (!client || client.disabled) return null;
+    if (!client || client.disabled || client.status === 'denied') return null;
     return client;
+  }
+
+  /** Approve a self-registered client (status pending → active). */
+  async approveClient(clientId: string, by: string): Promise<OAuthClient> {
+    return this.prisma.oAuthClient.update({ where: { clientId }, data: { status: 'active', approvedAt: new Date(), approvedBy: by } });
   }
 
   /** Registered loopback URIs (localhost/127.0.0.1/::1) match any port; others match exactly. */
@@ -109,11 +124,18 @@ export class OAuthFlowService {
     return [...new Set((scope ?? '').split(/\s+/).filter(Boolean))] as Permission[];
   }
 
-  /** Requested ∩ user's permissions ∩ grantable catalog. Empty means nothing grantable. */
+  /**
+   * Requested ∩ user's permissions ∩ grantable catalog. A request that names no Cerebro scope
+   * (MCP clients often send none, or only their own) gets every grantable scope the user holds:
+   * on a gateway endpoint the grant decides which tools the caller gets, and these scopes only
+   * bound what Cerebro's own tools may do. Empty means nothing grantable.
+   */
   effectiveScopes(userPermissions: Permission[], requested: Permission[]): Permission[] {
     const owned = new Set<string>(userPermissions);
     const grantable = new Set<string>(GRANTABLE_TOKEN_SCOPES);
-    return requested.filter((s) => grantable.has(s) && owned.has(s));
+    const known = requested.filter((s) => grantable.has(s));
+    const wanted = known.length ? known : (GRANTABLE_TOKEN_SCOPES as Permission[]);
+    return wanted.filter((s) => grantable.has(s) && owned.has(s));
   }
 
   // ── Authorize-request validation ─────────────────────────
@@ -128,8 +150,9 @@ export class OAuthFlowService {
     response_type?: string;
     code_challenge?: string;
     code_challenge_method?: string;
-  }): Promise<{ client: OAuthClient; redirectUri: string }> {
-    const client = await this.getEnabledClient(q.client_id ?? '');
+    resource?: string;
+  }, requestOrigin: string | null = null): Promise<{ client: OAuthClient; redirectUri: string }> {
+    const client = await this.getClient(q.client_id ?? '');
     if (!client) throw new OAuthFlowError('invalid_client', 'Unknown or disabled client.', false);
     if (client.type === 'machine') {
       throw new OAuthFlowError('unauthorized_client', 'Machine clients use the client_credentials grant only.', false);
@@ -149,6 +172,9 @@ export class OAuthFlowService {
     }
     if ((q.code_challenge_method ?? 'plain') !== 'S256') {
       throw new OAuthFlowError('invalid_request', 'Only code_challenge_method=S256 is supported.');
+    }
+    if (q.resource && !isOwnResource(q.resource, requestOrigin)) {
+      throw new OAuthFlowError('invalid_target', 'The requested resource is not served by Cerebro.');
     }
     return { client, redirectUri };
   }
@@ -208,6 +234,9 @@ export class OAuthFlowService {
   buildRedirect(redirectUri: string, params: Record<string, string | undefined>): string {
     const url = new URL(redirectUri);
     for (const [k, v] of Object.entries(params)) if (v !== undefined) url.searchParams.set(k, v);
+    // RFC 9207: say which authorization server answered (needs a fixed issuer, i.e. APP_URL).
+    const iss = process.env.APP_URL?.replace(/\/$/, '');
+    if (iss && !url.searchParams.has('iss')) url.searchParams.set('iss', iss);
     return url.toString();
   }
 
@@ -416,6 +445,9 @@ export class OAuthFlowService {
     clientSecret?: string;
     scope?: string;
     ip?: string;
+    /** RFC 8707: a gateway endpoint the token is for (default: the agent catalog). */
+    resource?: string;
+    requestOrigin?: string | null;
   }): Promise<TokenResponse & { clientName: string }> {
     const client = await this.getEnabledClient(input.clientId ?? '');
     if (!client) throw new OAuthFlowError('invalid_client', 'Unknown or disabled client.', false);
@@ -448,10 +480,18 @@ export class OAuthFlowService {
       scopes,
       machine: true,
       ttlSec: MACHINE_TOKEN_TTL_SEC,
-      resource: this.tokens.audienceFor(AGENT_CATALOG_RESOURCE_PATH),
+      resource: this.machineResource(input.resource, input.requestOrigin ?? null),
     });
     await this.prisma.oAuthClient.update({ where: { id: client.id }, data: { lastUsedAt: new Date() } }).catch(() => undefined);
     return { access_token: token, token_type: 'Bearer', expires_in: expiresInSec, scope: scopes.join(' '), clientName: client.name };
+  }
+
+  /** The audience of a machine token: a gateway endpoint the client asked for, else the catalog. */
+  private machineResource(resource: string | undefined, requestOrigin: string | null): string | undefined {
+    if (!resource) return this.tokens.audienceFor(AGENT_CATALOG_RESOURCE_PATH);
+    if (!isOwnResource(resource, requestOrigin)) throw new OAuthFlowError('invalid_target', 'The requested resource is not served by Cerebro.', false);
+    const path = resourcePath(resource)!;
+    return this.tokens.audienceFor(path) ?? resource;
   }
 
   /** Mint an access-token JWT + a stored refresh token for the given grant. */
