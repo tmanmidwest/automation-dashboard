@@ -116,6 +116,9 @@ export interface GatewayTargetOAuthView {
   /** Who signed in, and when (oauth_user). */
   signedInBy: string | null;
   signedInAt: string | null;
+  /** When not signed in: when and why the last sign-in stopped working on its own. */
+  lostAt?: string | null;
+  lostReason?: string | null;
 }
 
 /** One hour of health checks: how many passed and failed (both 0 = not checked). */

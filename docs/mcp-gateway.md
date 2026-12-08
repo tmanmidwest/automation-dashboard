@@ -168,6 +168,17 @@ target. From then on every caller of every endpoint that binds this target uses 
 sign-in; Cerebro refreshes the access token on its own when the server gave a refresh token.
 The panel shows who signed in, when, whether it can refresh, and when the token expires.
 
+Renewal is safe with servers that rotate refresh tokens (each one works once). Every session to
+a target (the shared one that serves calls, each health check, Check tools) reads the tokens from
+the vault on each request, and renewals go one at a time per target (`guardTokenRefresh` in
+`upstream-oauth.ts`): a renewal that carries a refresh token another session already replaced is
+answered with the tokens that replaced it, so it never reaches the server. The stored sign-in is
+dropped only when the server refuses the refresh token Cerebro currently holds; the panel then
+says when and why the sign-in ended. A renewal that fails for a passing reason (server down,
+network) keeps the sign-in and is tried again on the next call. When no scopes are entered,
+the sign-in asks for the server's own scopes plus `offline_access` if its sign-in server lists
+it, since some servers only issue a refresh token when asked.
+
 The callback URL is built from `APP_URL` (or the address you opened Cerebro on). If the server
 needs a fixed redirect (no dynamic registration), register `<APP_URL>/api/gateway/targets/oauth/callback`
 there and type the client id (and secret, if any) on the target.
