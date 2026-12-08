@@ -122,27 +122,75 @@ model AssistantAgent {
   updatedAt     DateTime @updatedAt
 }
 
-/// An external MCP server the Computer can call as a tool source (docs/assistant-computer.md,
-/// "External MCP servers"). Registered once, attached to agents by id. The credential lives in
-/// the vault (`mcp.<id>.credential`), never here. `tools` is the pinned tool list from the last
-/// refresh: only those tools are offered, so a server that changes its tools needs a manager to
-/// refresh (re-approve) them.
+/// An MCP Gateway target (docs/mcp-gateway.md): an upstream MCP server Cerebro calls as a tool
+/// source, for Computer agents now and gateway endpoints later. The model keeps its original
+/// name (it began as the Computer's "MCP servers" registry) so agents' `mcpServerIds` and the
+/// vault credential (`mcp.<id>.credential`) carry over. Its tools live in `GatewayTargetTool`,
+/// each pinned by a hash of its definition: only approved tools are ever offered.
 model McpServer {
   id               String    @id @default(cuid())
   name             String
   description      String?
   enabled          Boolean   @default(true)
+  /// 'http' (Streamable HTTP upstream). 'cerebro' and 'container' arrive in later gateway PRs.
+  kind             String    @default("http")
   /// Streamable HTTP endpoint, e.g. https://mcp.example.com/mcp
   url              String
   /// 'none' | 'bearer' (Authorization: Bearer <credential>) | 'header' (<authHeader>: <credential>)
   authType         String    @default("none")
   authHeader       String?
-  /// Pinned tool list from the last refresh: [{ name, description, inputSchema, destructive }].
-  tools            Json      @default("[]")
   toolsRefreshedAt DateTime?
   lastError        String?
+  /// Health from the last check (a refresh counts as one): 'unknown' | 'up' | 'degraded' | 'down'.
+  healthStatus        String    @default("unknown")
+  lastCheckedAt       DateTime?
+  latencyMs           Int?
+  consecutiveFailures Int       @default(0)
+  /// Seconds between background health checks (used once the gateway prober lands).
+  healthIntervalSec   Int       @default(60)
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
+
+  toolRows      GatewayTargetTool[]
+  healthSamples GatewayHealthSample[]
+}
+
+/// One tool a target advertises. `defHash` is the sha256 of its current definition; it is
+/// offered only while `status` is 'approved' (or 'changed', which keeps serving the
+/// `approvedDef` until someone reviews the new one). New tools arrive 'pending'.
+model GatewayTargetTool {
+  id           String    @id @default(cuid())
+  target       McpServer @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  targetId     String
+  name         String
+  /// The definition as last listed: { name, description, inputSchema, destructive, readOnly }.
+  currentDef   Json
+  defHash      String
+  /// 'approved' | 'pending' | 'changed' | 'removed' | 'blocked'
+  status       String    @default("pending")
+  approvedDef  Json?
+  approvedHash String?
+  approvedAt   DateTime?
+  approvedBy   String?
+  firstSeenAt  DateTime  @default(now())
+  lastSeenAt   DateTime  @default(now())
+
+  @@unique([targetId, name])
+  @@index([status])
+}
+
+/// One health check of a target (kept 7 days): did it connect and list tools, and how fast.
+model GatewayHealthSample {
+  id        String    @id @default(cuid())
+  target    McpServer @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  targetId  String
+  at        DateTime  @default(now())
+  ok        Boolean
+  latencyMs Int?
+  toolCount Int?
+  error     String?
+
+  @@index([targetId, at])
 }
 
 /// One single-use TOTP recovery code. Only the bcrypt hash is stored; consumed codes are

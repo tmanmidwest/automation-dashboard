@@ -1,0 +1,536 @@
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Check, ChevronRight, CircleSlash, Loader2, Pencil, Plus, RefreshCw, ShieldAlert, Trash2, Undo2 } from 'lucide-react';
+import type {
+  GatewayHealthStatus,
+  GatewayRefreshResult,
+  GatewayTargetToolView,
+  GatewayTargetView,
+  GatewayToolDef,
+  GatewayToolReviewInput,
+  GatewayToolStatus,
+  McpAuthType,
+} from '@cerebro/shared';
+import { api, ApiError } from '@/lib/api';
+import { useAuth } from '@/auth/AuthContext';
+import { PageHeader } from '@/components/PageHeader';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Dialog } from '@/components/ui/dialog';
+import { Sheet } from '@/components/ui/sheet';
+import { cn } from '@/lib/utils';
+
+/**
+ * MCP Gateway (docs/mcp-gateway.md). PR 1 ships the Targets tab: upstream MCP servers, their
+ * tools with definition pinning (new and changed tools wait for review), and health. Endpoints,
+ * Callers and Activity tabs arrive in the next gateway PRs.
+ */
+
+const panelCls = 'rounded-2xl border border-surface-border bg-surface shadow-panel';
+const stripCls = 'px-5 py-2.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground bg-surface-strip border-b border-surface-border first:rounded-t-2xl';
+const rowCls = 'flex items-center gap-4 px-5 py-3 border-b border-surface-border/60 last:border-b-0';
+const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
+
+type TabId = 'targets';
+
+const HEALTH_DOT: Record<GatewayHealthStatus, string> = {
+  up: 'bg-emerald-500',
+  degraded: 'bg-amber-400',
+  down: 'bg-red-500',
+  unknown: 'bg-muted-foreground/40',
+};
+const HEALTH_LABEL: Record<GatewayHealthStatus, string> = { up: 'Up', degraded: 'Degraded', down: 'Down', unknown: 'Not checked' };
+
+const STATUS_CHIP: Record<GatewayToolStatus, { label: string; cls: string }> = {
+  approved: { label: 'Approved', cls: 'bg-emerald-500/15 text-emerald-400' },
+  pending: { label: 'New, not approved', cls: 'bg-amber-400/15 text-amber-300' },
+  changed: { label: 'Changed', cls: 'bg-orange-500/15 text-orange-300' },
+  removed: { label: 'Gone from server', cls: 'bg-muted text-muted-foreground' },
+  blocked: { label: 'Blocked', cls: 'bg-red-500/15 text-red-400' },
+};
+
+type Form = {
+  id?: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  url: string;
+  authType: McpAuthType;
+  authHeader: string;
+  credential: string;
+  credentialSet: boolean;
+};
+const EMPTY: Form = { name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false };
+
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'never');
+
+export function Gateway() {
+  const { can } = useAuth();
+  const canManage = can('gateway:manage');
+  const [targets, setTargets] = useState<GatewayTargetView[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [form, setForm] = useState<Form | null>(null);
+  const [tab] = useState<TabId>('targets');
+
+  async function load() {
+    try { setTargets(await api.get<GatewayTargetView[]>('/api/gateway/targets')); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'Failed to load targets.'); setTargets([]); }
+  }
+  useEffect(() => { void load(); }, []);
+
+  const replace = (t: GatewayTargetView) => setTargets((list) => (list ?? []).map((x) => (x.id === t.id ? t : x)));
+
+  // Problems first: down, then tools to review, then the rest by name.
+  const sorted = useMemo(() => [...(targets ?? [])].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)), [targets]);
+  const reviewTotal = (targets ?? []).reduce((n, t) => n + t.reviewCount, 0);
+  const opened = openId ? targets?.find((t) => t.id === openId) ?? null : null;
+
+  return (
+    <div className="space-y-5 max-w-6xl">
+      <PageHeader title="MCP Gateway" />
+
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-surface-border">
+        <div role="tablist" aria-label="MCP Gateway" className="flex flex-wrap gap-1">
+          <button type="button" role="tab" aria-selected={tab === 'targets'}
+            className="-mb-px inline-flex items-center gap-2 h-11 px-4 border-b-2 text-sm border-primary text-foreground font-semibold">
+            Targets
+            {targets && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">{targets.length}</span>}
+            {reviewTotal > 0 && <span className="h-2 w-2 rounded-full bg-amber-400" aria-label="Tools waiting for review" />}
+          </button>
+        </div>
+        <div className="pb-2 min-h-[3.25rem]">
+          {canManage && <Button onClick={() => setForm(EMPTY)}><Plus className="h-4 w-4" /> Add target</Button>}
+        </div>
+      </div>
+
+      <p className="text-sm text-muted-foreground">
+        {reviewTotal > 0
+          ? `MCP servers Cerebro calls on your behalf. ${reviewTotal} tool${reviewTotal === 1 ? ' is' : 's are'} waiting for your review before any agent can use ${reviewTotal === 1 ? 'it' : 'them'}.`
+          : 'MCP servers Cerebro calls on your behalf. Each tool is pinned when you approve it: if the server adds or rewrites a tool, it waits here for review.'}
+      </p>
+      {err && <p className="text-sm text-destructive">{err}</p>}
+      {notice && (
+        <div className={`${panelCls} px-5 py-3 text-sm flex items-start justify-between gap-3`}>
+          <span>{notice}</span>
+          <button type="button" className="text-xs text-muted-foreground underline" onClick={() => setNotice(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {targets === null ? (
+        <p className="text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>
+      ) : targets.length === 0 ? (
+        <div className={`${panelCls} px-5 py-8 text-sm text-muted-foreground text-center`}>
+          No targets yet. Add an MCP server by its Streamable HTTP URL; its tools arrive waiting for your approval.
+        </div>
+      ) : (
+        <div className={panelCls}>
+          <div className={stripCls}>Targets</div>
+          {sorted.map((t) => (
+            <button key={t.id} type="button" onClick={() => setOpenId(t.id)} className={cn(rowCls, 'w-full text-left hover:bg-surface-strip/40 transition-colors')}>
+              <span className={cn('h-2.5 w-2.5 rounded-full shrink-0', HEALTH_DOT[t.health.status])} title={HEALTH_LABEL[t.health.status]} />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium truncate">
+                  {t.name} {!t.enabled && <span className="text-xs font-normal text-amber-400">disabled</span>}
+                </p>
+                <p className="text-xs text-muted-foreground font-mono truncate">{t.url}</p>
+              </div>
+              {t.reviewCount > 0 && (
+                <span className="rounded-full bg-amber-400/15 text-amber-300 px-2.5 py-0.5 text-xs font-medium whitespace-nowrap">
+                  {t.reviewCount} to review
+                </span>
+              )}
+              <span className="text-xs text-muted-foreground whitespace-nowrap tabular-nums w-24 text-right">{t.servedCount} tool{t.servedCount === 1 ? '' : 's'} live</span>
+              <span className="text-xs text-muted-foreground whitespace-nowrap tabular-nums w-20 text-right">{t.health.latencyMs != null ? `${t.health.latencyMs} ms` : HEALTH_LABEL[t.health.status]}</span>
+              <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+            </button>
+          ))}
+        </div>
+      )}
+
+      {opened && (
+        <TargetSheet
+          t={opened}
+          canManage={canManage}
+          onClose={() => setOpenId(null)}
+          onChanged={replace}
+          onEdit={() => setForm({
+            id: opened.id, name: opened.name, description: opened.description ?? '', enabled: opened.enabled, url: opened.url,
+            authType: opened.authType, authHeader: opened.authHeader ?? '', credential: '', credentialSet: opened.credentialSet,
+          })}
+          onDeleted={() => { setOpenId(null); void load(); }}
+          onNotice={setNotice}
+        />
+      )}
+
+      <TargetForm
+        form={form}
+        setForm={setForm}
+        onSaved={(t, created) => {
+          setForm(null);
+          if (created) {
+            setTargets((list) => [...(list ?? []), t]);
+            setOpenId(t.id);
+          } else replace(t);
+        }}
+      />
+    </div>
+  );
+}
+
+function rank(t: GatewayTargetView): number {
+  if (t.health.status === 'down') return 0;
+  if (t.reviewCount > 0) return 1;
+  if (t.health.status === 'degraded') return 2;
+  return 3;
+}
+
+function summarize(r: GatewayRefreshResult): string {
+  const parts: string[] = [];
+  if (r.added.length) parts.push(`${r.added.length} new`);
+  if (r.changed.length) parts.push(`${r.changed.length} changed`);
+  if (r.removed.length) parts.push(`${r.removed.length} gone`);
+  if (r.restored.length) parts.push(`${r.restored.length} back to approved`);
+  if (r.target.lastError) return `Could not reach ${r.target.name}: ${r.target.lastError}`;
+  return parts.length ? `${r.target.name}: ${parts.join(', ')}.` : `${r.target.name}: no tool changes.`;
+}
+
+// ── Side panel ──────────────────────────────────────────────────────
+
+function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNotice }: {
+  t: GatewayTargetView;
+  canManage: boolean;
+  onClose: () => void;
+  onChanged: (t: GatewayTargetView) => void;
+  onEdit: () => void;
+  onDeleted: () => void;
+  onNotice: (s: string) => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+
+  async function run<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
+    setBusy(key); setErr(null);
+    try { return await fn(); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'That did not work.'); return undefined; }
+    finally { setBusy(null); }
+  }
+
+  const refresh = () => run('refresh', async () => {
+    const r = await api.post<GatewayRefreshResult>(`/api/gateway/targets/${t.id}/refresh`);
+    onChanged(r.target);
+    onNotice(summarize(r));
+  });
+  const review = (body: GatewayToolReviewInput, key: string) => run(key, async () => {
+    onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/tools/review`, body));
+  });
+  const remove = () => {
+    const agents = t.agents.length ? ` It is attached to ${t.agents.join(', ')}; they lose its tools.` : '';
+    if (!confirm(`Delete the target "${t.name}" and its credential?${agents}`)) return;
+    void run('delete', async () => { await api.delete(`/api/gateway/targets/${t.id}`); onDeleted(); });
+  };
+
+  const toReview = t.tools.filter((x) => x.status === 'pending' || x.status === 'changed');
+  const rest = t.tools.filter((x) => x.status !== 'pending' && x.status !== 'changed');
+  const shownRest = showAll ? rest : rest.slice(0, 12);
+
+  return (
+    <Sheet open onClose={onClose} title={t.name} description={t.description ?? t.url}>
+      <div className="space-y-6">
+        {err && <p className="text-sm text-destructive">{err}</p>}
+
+        <section className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Connection</h3>
+          <div className="flex items-center gap-2 text-sm">
+            <span className={cn('h-2.5 w-2.5 rounded-full', HEALTH_DOT[t.health.status])} />
+            <span className="font-medium">{HEALTH_LABEL[t.health.status]}</span>
+            <span className="text-muted-foreground">
+              {t.health.latencyMs != null && `· ${t.health.latencyMs} ms `}· checked {when(t.health.lastCheckedAt)}
+            </span>
+          </div>
+          <p className="text-xs font-mono break-all text-muted-foreground">{t.url}</p>
+          <p className="text-xs text-muted-foreground">
+            Auth: {t.authType === 'none' ? 'none' : t.authType === 'bearer' ? 'bearer token' : `header ${t.authHeader}`}
+            {t.authType !== 'none' && (t.credentialSet ? ' (credential in the vault)' : ' (no credential set)')}
+            {!t.enabled && ' · disabled'}
+          </p>
+          {t.lastError && (
+            <p className="text-sm text-red-400 flex items-start gap-2"><AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" /> {t.lastError}</p>
+          )}
+          <HealthStrip t={t} />
+          {canManage && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              <Button size="sm" onClick={refresh} disabled={!!busy}>
+                {busy === 'refresh' ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Check tools
+              </Button>
+              <Button size="sm" variant="outline" onClick={onEdit} disabled={!!busy}><Pencil className="h-4 w-4" /> Edit</Button>
+              <Button size="sm" variant="outline" onClick={remove} disabled={!!busy}><Trash2 className="h-4 w-4" /> Delete</Button>
+            </div>
+          )}
+        </section>
+
+        {toReview.length > 0 && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-300">Waiting for review ({toReview.length})</h3>
+              {canManage && toReview.length > 1 && (
+                <Button size="sm" variant="outline" disabled={!!busy} onClick={() => {
+                  if (confirm(`Approve all ${toReview.length} tools as the server lists them now? Read each changed one first.`)) void review({ all: true, decision: 'approve' }, 'all');
+                }}>
+                  <Check className="h-4 w-4" /> Approve all
+                </Button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Agents can't see new tools until you approve them. A changed tool keeps working with its old, approved description until you approve the change.
+            </p>
+            {toReview.map((x) => (
+              <ReviewCard key={x.id} tool={x} canManage={canManage} busy={busy}
+                onApprove={() => review({ toolIds: [x.id], decision: 'approve' }, x.id)}
+                onBlock={() => review({ toolIds: [x.id], decision: 'block' }, x.id)} />
+            ))}
+          </section>
+        )}
+
+        <section className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Tools ({rest.length})</h3>
+          {rest.length === 0 && <p className="text-sm text-muted-foreground">None yet. Check tools to list them.</p>}
+          <ul className="space-y-1.5">
+            {shownRest.map((x) => (
+              <li key={x.id} className="rounded-lg border border-surface-border px-3 py-2 text-sm">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs truncate flex-1">{x.name}</span>
+                  <Hints def={x.approved ?? x.current} />
+                  <StatusChip status={x.status} />
+                  {canManage && x.status === 'approved' && (
+                    <button type="button" title="Block this tool" className="text-muted-foreground hover:text-red-400" disabled={!!busy}
+                      onClick={() => review({ toolIds: [x.id], decision: 'block' }, x.id)}>
+                      <CircleSlash className="h-4 w-4" />
+                    </button>
+                  )}
+                  {canManage && x.status === 'blocked' && (
+                    <button type="button" title="Unblock" className="text-muted-foreground hover:text-foreground" disabled={!!busy}
+                      onClick={() => review({ toolIds: [x.id], decision: 'unblock' }, x.id)}>
+                      <Undo2 className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+                {(x.approved ?? x.current).description && (
+                  <p className="text-xs text-muted-foreground line-clamp-2 mt-0.5">{(x.approved ?? x.current).description}</p>
+                )}
+              </li>
+            ))}
+          </ul>
+          {rest.length > shownRest.length && (
+            <button type="button" className="text-xs underline text-muted-foreground" onClick={() => setShowAll(true)}>Show all {rest.length}</button>
+          )}
+        </section>
+
+        <section className="space-y-1">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Used by</h3>
+          <p className="text-sm text-muted-foreground">
+            {t.agents.length ? `Computer agents: ${t.agents.join(', ')}.` : 'No Computer agents yet. Attach it in Settings → Agents.'} Gateway endpoints arrive in the next update.
+          </p>
+        </section>
+      </div>
+    </Sheet>
+  );
+}
+
+function StatusChip({ status }: { status: GatewayToolStatus }) {
+  const c = STATUS_CHIP[status];
+  return <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap', c.cls)}>{c.label}</span>;
+}
+
+function Hints({ def }: { def: GatewayToolDef }) {
+  if (def.destructive) return <span className="text-[10px] uppercase text-red-400">destructive</span>;
+  if (def.readOnly) return <span className="text-[10px] uppercase text-muted-foreground">read-only</span>;
+  return <span className="text-[10px] uppercase text-amber-400">writes</span>;
+}
+
+/** One tool waiting for review. A changed tool shows what changed next to what was approved. */
+function ReviewCard({ tool, canManage, busy, onApprove, onBlock }: {
+  tool: GatewayTargetToolView;
+  canManage: boolean;
+  busy: string | null;
+  onApprove: () => void;
+  onBlock: () => void;
+}) {
+  const [schemaOpen, setSchemaOpen] = useState(false);
+  const { current, approved } = tool;
+  const descChanged = !!approved && approved.description !== current.description;
+  const schemaChanged = !!approved && JSON.stringify(approved.inputSchema) !== JSON.stringify(current.inputSchema);
+  const hintsChanged = !!approved && (approved.destructive !== current.destructive || approved.readOnly !== current.readOnly);
+
+  return (
+    <div className={cn('rounded-xl border px-3 py-3 space-y-2 text-sm', tool.escalates ? 'border-red-500/60 bg-red-500/5' : 'border-surface-border bg-surface-strip/30')}>
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-xs truncate flex-1">{tool.name}</span>
+        <Hints def={current} />
+        <StatusChip status={tool.status} />
+      </div>
+      {tool.escalates && (
+        <p className="text-xs text-red-400 flex items-start gap-1.5">
+          <ShieldAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+          This change lets the tool {approved?.readOnly && !current.readOnly ? 'write, where it was read-only' : 'destroy things, where it was safe'}.
+        </p>
+      )}
+      {!approved ? (
+        <p className="text-xs text-muted-foreground whitespace-pre-wrap">{current.description || 'No description.'}</p>
+      ) : (
+        <div className="space-y-2">
+          {descChanged ? (
+            <div className="grid gap-2">
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-muted-foreground">Approved description</p>
+                <p className="text-xs whitespace-pre-wrap rounded-md bg-red-500/10 px-2 py-1.5">{approved.description || '(empty)'}</p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-muted-foreground">New description</p>
+                <p className="text-xs whitespace-pre-wrap rounded-md bg-emerald-500/10 px-2 py-1.5">{current.description || '(empty)'}</p>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">Description unchanged.</p>
+          )}
+          {hintsChanged && (
+            <p className="text-xs">
+              Hints: {approved.readOnly ? 'read-only' : approved.destructive ? 'destructive' : 'writes'} → {current.readOnly ? 'read-only' : current.destructive ? 'destructive' : 'writes'}
+            </p>
+          )}
+          {schemaChanged && (
+            <div>
+              <button type="button" className="text-xs underline text-muted-foreground" onClick={() => setSchemaOpen((v) => !v)}>
+                {schemaOpen ? 'Hide' : 'Show'} argument changes
+              </button>
+              {schemaOpen && (
+                <div className="grid gap-2 mt-1">
+                  <pre className="text-[11px] overflow-auto max-h-40 rounded-md bg-red-500/10 p-2">{JSON.stringify(approved.inputSchema, null, 2)}</pre>
+                  <pre className="text-[11px] overflow-auto max-h-40 rounded-md bg-emerald-500/10 p-2">{JSON.stringify(current.inputSchema, null, 2)}</pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {canManage && (
+        <div className="flex gap-2">
+          <Button size="sm" onClick={onApprove} disabled={!!busy}>
+            {busy === tool.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />} {approved ? 'Approve change' : 'Approve'}
+          </Button>
+          <Button size="sm" variant="outline" onClick={onBlock} disabled={!!busy}><CircleSlash className="h-4 w-4" /> Block</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Recent checks, oldest on the left; red for a failed check. */
+function HealthStrip({ t }: { t: GatewayTargetView }) {
+  if (t.samples.length === 0) return null;
+  const samples = [...t.samples].reverse();
+  return (
+    <div className="flex items-end gap-[2px] h-5 pt-1" aria-label="Recent checks">
+      {samples.map((s) => (
+        <span key={s.at} title={`${new Date(s.at).toLocaleString()} · ${s.ok ? `${s.latencyMs ?? '?'} ms, ${s.toolCount ?? 0} tools` : s.error ?? 'failed'}`}
+          className={cn('w-1.5 rounded-sm', s.ok ? ((s.latencyMs ?? 0) > 3000 ? 'bg-amber-400 h-3' : 'bg-emerald-500 h-4') : 'bg-red-500 h-4')} />
+      ))}
+    </div>
+  );
+}
+
+// ── Add / edit ──────────────────────────────────────────────────────
+
+function TargetForm({ form, setForm, onSaved }: {
+  form: Form | null;
+  setForm: (f: Form | null) => void;
+  onSaved: (t: GatewayTargetView, created: boolean) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { setError(null); }, [form?.id, form === null]);
+
+  async function save() {
+    if (!form) return;
+    setSaving(true); setError(null);
+    const body = {
+      name: form.name, description: form.description || null, enabled: form.enabled, url: form.url,
+      authType: form.authType, authHeader: form.authType === 'header' ? form.authHeader : null,
+      ...(form.credential ? { credential: form.credential } : {}),
+    };
+    try {
+      if (form.id) onSaved(await api.put<GatewayTargetView>(`/api/gateway/targets/${form.id}`, body), false);
+      else onSaved((await api.post<GatewayRefreshResult>('/api/gateway/targets', body)).target, true);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Failed to save.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={!!form}
+      onClose={() => { if (!saving) setForm(null); }}
+      title={form?.id ? 'Edit target' : 'Add target'}
+      description="An MCP server reached over Streamable HTTP. The credential is stored encrypted in the Secrets Vault and never shown again."
+      footer={
+        <>
+          <Button variant="outline" onClick={() => setForm(null)} disabled={saving}>Cancel</Button>
+          <Button onClick={save} disabled={saving}>{saving && <Loader2 className="h-4 w-4 animate-spin" />}{form?.id ? 'Save' : 'Add and list tools'}</Button>
+        </>
+      }
+    >
+      {form && (
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <Label>Name</Label>
+            <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Home Assistant" />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Description</Label>
+            <Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Optional" />
+          </div>
+          <div className="space-y-1.5">
+            <Label>URL</Label>
+            <Input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://mcp.example.com/mcp" />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Authentication</Label>
+            <select className={selectCls} value={form.authType} onChange={(e) => setForm({ ...form, authType: e.target.value as McpAuthType })}>
+              <option value="bearer">Bearer token (Authorization header)</option>
+              <option value="header">API key in a custom header</option>
+              <option value="none">None</option>
+            </select>
+          </div>
+          {form.authType === 'header' && (
+            <div className="space-y-1.5">
+              <Label>Header name</Label>
+              <Input value={form.authHeader} onChange={(e) => setForm({ ...form, authHeader: e.target.value })} placeholder="X-API-Key" />
+            </div>
+          )}
+          {form.authType !== 'none' && (
+            <div className="space-y-1.5">
+              <Label>
+                {form.authType === 'bearer' ? 'Token' : 'API key'}{' '}
+                {form.credentialSet && <span className="text-xs text-emerald-500">(set, leave blank to keep)</span>}
+              </Label>
+              <Input type="password" value={form.credential} onChange={(e) => setForm({ ...form, credential: e.target.value })}
+                placeholder={form.credentialSet ? '••••••••' : ''} />
+              <p className="text-xs text-muted-foreground">
+                Every caller of this target acts with this credential. Give it the narrowest scope that works.
+              </p>
+            </div>
+          )}
+          <label className="flex items-center gap-3 text-sm">
+            <input type="checkbox" className="h-4 w-4" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
+            Enabled
+          </label>
+          {error && <p className="text-sm text-red-500">{error}</p>}
+        </div>
+      )}
+    </Dialog>
+  );
+}

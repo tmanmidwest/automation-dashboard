@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **MCP Gateway, part 1: targets with tool pinning** (new sidebar page **MCP Gateway**,
+  docs/mcp-gateway.md). The MCP servers your Computer agents use are now gateway targets. Each
+  tool is pinned when you approve it: if a server adds a tool or rewrites one, it waits under
+  **Waiting for review** with the old and new description side by side, and agents keep getting the
+  approved version until you approve the change. Changes that let a read-only tool write are
+  flagged red. **Check tools** also records the server's health (up, slow, down) with a strip of
+  recent checks. Settings → MCP Servers moved here. New permissions `gateway:read` and
+  `gateway:manage`. Migration `0068_gateway_targets` (existing pinned tools carry over approved).
 - **Adopts carry existing Cloudflare tunnel and NPM routes along** (App Replicator, Import from
   Portainer → Adopt). Cerebro finds routes that already point at the stack's host and ports, points
   them at the new host on a move (and back if it rolls back), and makes the ones you keep ticked the

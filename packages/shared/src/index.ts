@@ -21,3 +21,4 @@ export * from './act-now';
 export * from './image-fix';
 export * from './portainer-import';
 export * from './timezone';
+export * from './gateway';

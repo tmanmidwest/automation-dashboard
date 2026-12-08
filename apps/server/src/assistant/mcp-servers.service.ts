@@ -1,13 +1,26 @@
-import { BadRequestException, Injectable, NotFoundException, OnModuleDestroy } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { createHash } from 'crypto';
-import type { McpServer } from '@prisma/client';
+import type { GatewayTargetTool, McpServer, Prisma } from '@prisma/client';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { McpAuthType, McpServerInput, McpServerView, McpToolInfo } from '@cerebro/shared';
+import type {
+  GatewayHealthStatus,
+  GatewayRefreshResult,
+  GatewayTargetToolView,
+  GatewayTargetView,
+  GatewayToolDef,
+  GatewayToolReviewInput,
+  GatewayToolStatus,
+  McpAuthType,
+  McpServerInput,
+  McpServerView,
+  McpToolInfo,
+} from '@cerebro/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 import type { ActorCtx } from '../secrets/secrets.service';
 import type { CatalogTool } from '../tools/tool-catalog.service';
+import { escalates, hashToolDef, isServed, needsReview, planRefresh, type PinSummary } from '../gateway/tool-pinning';
 
 const AUTH_TYPES: McpAuthType[] = ['none', 'bearer', 'header'];
 /** Timeouts for talking to a remote server: a slow one must not stall the chat. */
@@ -17,18 +30,30 @@ const CALL_TIMEOUT_MS = 60_000;
 const MAX_DESCRIPTION = 1_000;
 const MAX_RESULT = 20_000;
 const MAX_TOOLS = 100;
+/** A check slower than this marks the target degraded. */
+const SLOW_MS = 3_000;
+/** Consecutive failed checks before a target is down. */
+const DOWN_AFTER = 3;
+/** Health samples kept per target. */
+const SAMPLE_DAYS = 7;
+const SAMPLES_SHOWN = 48;
+
+type TargetRow = McpServer & { toolRows: GatewayTargetTool[] };
 
 type Connection = { client: Client; key: string };
 
 /**
- * External MCP servers as a Computer tool source: the registry (CRUD, credential in the
- * vault), tool discovery (`refresh` pins the server's tool list), and the client that calls
- * those tools over Streamable HTTP. Remote tools are untrusted: they are always offered as
- * approval-required actions, never in headless runs, and only the pinned list is offered.
- * See docs/assistant-computer.md.
+ * MCP Gateway targets (upstream MCP servers): the registry (CRUD, credential in the vault),
+ * tool discovery with definition pinning (`refresh` lists the server's tools and compares each
+ * one's hash with the approved one; `review` approves or blocks), and the client that calls
+ * approved tools over Streamable HTTP. Used by Computer agents today and gateway endpoints
+ * next. Remote tools are untrusted: for agents they are always approval-required actions,
+ * never in headless runs, and only approved definitions are ever offered.
+ * See docs/mcp-gateway.md and docs/assistant-computer.md.
  */
 @Injectable()
-export class McpServersService implements OnModuleDestroy {
+export class McpServersService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(McpServersService.name);
   /** Live client sessions, reused across calls and dropped on error or config change. */
   private readonly connections = new Map<string, Connection>();
 
@@ -37,6 +62,29 @@ export class McpServersService implements OnModuleDestroy {
     private readonly settings: SettingsService,
   ) {}
 
+  /**
+   * Tools carried over by migration 0068 have no hash yet (SQL can't reproduce the canonical
+   * JSON hash). Fill them from the stored definition so the first refresh compares correctly.
+   */
+  async onModuleInit() {
+    try {
+      const rows = await this.prisma.gatewayTargetTool.findMany({ where: { defHash: '' } });
+      for (const r of rows) {
+        const hash = hashToolDef(asDef(r.currentDef, r.name));
+        await this.prisma.gatewayTargetTool.update({
+          where: { id: r.id },
+          data: {
+            defHash: hash,
+            ...(r.approvedDef && !r.approvedHash ? { approvedHash: hashToolDef(asDef(r.approvedDef, r.name)) } : {}),
+          },
+        });
+      }
+      if (rows.length) this.logger.log(`Pinned ${rows.length} carried-over MCP tool definition(s).`);
+    } catch (err) {
+      this.logger.warn(`Could not backfill MCP tool hashes: ${errorText(err)}`);
+    }
+  }
+
   async onModuleDestroy() {
     await Promise.all([...this.connections.keys()].map((id) => this.disconnect(id)));
   }
@@ -44,14 +92,24 @@ export class McpServersService implements OnModuleDestroy {
   // ── Registry ───────────────────────────────────────────────────
 
   async list(): Promise<McpServerView[]> {
-    const rows = await this.prisma.mcpServer.findMany({ orderBy: { name: 'asc' } });
+    const rows = await this.prisma.mcpServer.findMany({ orderBy: { name: 'asc' }, include: { toolRows: true } });
     return Promise.all(rows.map((r) => this.view(r)));
   }
 
-  async get(id: string): Promise<McpServer> {
-    const row = await this.prisma.mcpServer.findUnique({ where: { id } });
+  async get(id: string): Promise<TargetRow> {
+    const row = await this.prisma.mcpServer.findUnique({ where: { id }, include: { toolRows: true } });
     if (!row) throw new NotFoundException('MCP server not found.');
     return row;
+  }
+
+  /** Every target in gateway form, with each tool's pinning state and recent health. */
+  async listTargets(): Promise<GatewayTargetView[]> {
+    const rows = await this.prisma.mcpServer.findMany({ orderBy: { name: 'asc' }, include: { toolRows: true } });
+    return Promise.all(rows.map((r) => this.targetView(r)));
+  }
+
+  async getTarget(id: string): Promise<GatewayTargetView> {
+    return this.targetView(await this.get(id));
   }
 
   async getView(id: string): Promise<McpServerView> {
@@ -60,22 +118,22 @@ export class McpServersService implements OnModuleDestroy {
 
   async create(input: McpServerInput, credential?: string, actor?: ActorCtx): Promise<McpServerView> {
     const data = clean(input, true);
-    const row = await this.prisma.mcpServer.create({
+    const created = await this.prisma.mcpServer.create({
       data: { ...data, name: data.name!, url: data.url! },
     });
-    if (credential) await this.settings.setSecret(secretKey(row.id), credential, actor);
-    return this.view(row);
+    if (credential) await this.settings.setSecret(secretKey(created.id), credential, actor);
+    return this.view(await this.get(created.id));
   }
 
   async update(id: string, patch: Partial<McpServerInput>, credential?: string, actor?: ActorCtx): Promise<McpServerView> {
     await this.get(id);
-    const row = await this.prisma.mcpServer.update({ where: { id }, data: clean(patch, false) });
+    await this.prisma.mcpServer.update({ where: { id }, data: clean(patch, false) });
     if (credential !== undefined) {
       if (credential) await this.settings.setSecret(secretKey(id), credential, actor);
       else if (await this.settings.hasSecret(secretKey(id))) await this.settings.deleteSecret(secretKey(id), actor);
     }
     await this.disconnect(id); // URL/auth may have changed
-    return this.view(row);
+    return this.view(await this.get(id));
   }
 
   async remove(id: string, actor?: ActorCtx): Promise<void> {
@@ -94,22 +152,25 @@ export class McpServersService implements OnModuleDestroy {
   }
 
   /**
-   * Connect, list the server's tools, and pin them. This is the approval step: only tools
-   * pinned here are offered to agents, so a server that adds or changes tools needs a
-   * manager to refresh again.
+   * Connect, list the server's tools, and compare each with its pinned definition. New tools
+   * arrive pending and changed ones are held back (the approved definition keeps serving), so
+   * nothing a server adds or rewrites reaches a model until someone approves it with `review`.
+   * Counts as a health check.
    */
-  async refresh(id: string): Promise<McpServerView> {
+  async refresh(id: string): Promise<GatewayRefreshResult> {
     const row = await this.get(id);
+    const started = Date.now();
+    let summary: PinSummary = { added: [], changed: [], removed: [], restored: [] };
     try {
       await this.disconnect(id);
       const { client } = await this.connect(row);
-      const tools: McpToolInfo[] = [];
+      const listed: GatewayToolDef[] = [];
       let cursor: string | undefined;
       do {
         const page = await client.listTools(cursor ? { cursor } : undefined, { timeout: LIST_TIMEOUT_MS });
         for (const t of page.tools) {
-          if (tools.length >= MAX_TOOLS) break;
-          tools.push({
+          if (listed.length >= MAX_TOOLS) break;
+          listed.push({
             name: t.name,
             description: (t.description ?? t.title ?? '').slice(0, MAX_DESCRIPTION),
             inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: 'object', properties: {} },
@@ -117,22 +178,110 @@ export class McpServersService implements OnModuleDestroy {
             readOnly: t.annotations?.readOnlyHint === true,
           });
         }
-        cursor = tools.length < MAX_TOOLS ? page.nextCursor : undefined;
+        cursor = listed.length < MAX_TOOLS ? page.nextCursor : undefined;
       } while (cursor);
-      const updated = await this.prisma.mcpServer.update({
-        where: { id },
-        data: { tools: tools as object[], toolsRefreshedAt: new Date(), lastError: null },
-      });
-      return this.view(updated);
+      const latency = Date.now() - started;
+
+      const plan = planRefresh(
+        row.toolRows.map((r) => ({ id: r.id, name: r.name, status: r.status as GatewayToolStatus, defHash: r.defHash, approvedHash: r.approvedHash })),
+        listed,
+      );
+      summary = plan.summary;
+      const now = new Date();
+      await this.prisma.$transaction([
+        ...plan.ops.map((op) => {
+          if (op.kind === 'create') {
+            return this.prisma.gatewayTargetTool.create({
+              data: { targetId: id, name: op.name, currentDef: op.def as unknown as Prisma.InputJsonValue, defHash: op.hash, status: op.status, firstSeenAt: now, lastSeenAt: now },
+            });
+          }
+          if (op.kind === 'update') {
+            return this.prisma.gatewayTargetTool.update({
+              where: { id: op.id },
+              data: { currentDef: op.def as unknown as Prisma.InputJsonValue, defHash: op.hash, status: op.status, lastSeenAt: now },
+            });
+          }
+          return this.prisma.gatewayTargetTool.update({ where: { id: op.id }, data: { status: 'removed' } });
+        }),
+        this.prisma.mcpServer.update({
+          where: { id },
+          data: {
+            toolsRefreshedAt: now,
+            lastError: null,
+            healthStatus: (latency > SLOW_MS ? 'degraded' : 'up') satisfies GatewayHealthStatus,
+            lastCheckedAt: now,
+            latencyMs: latency,
+            consecutiveFailures: 0,
+          },
+        }),
+        this.prisma.gatewayHealthSample.create({ data: { targetId: id, at: now, ok: true, latencyMs: latency, toolCount: listed.length } }),
+      ]);
     } catch (err) {
       await this.disconnect(id);
       const message = errorText(err);
-      const updated = await this.prisma.mcpServer.update({ where: { id }, data: { lastError: message } });
-      return this.view(updated);
+      const failures = row.consecutiveFailures + 1;
+      const now = new Date();
+      await this.prisma.$transaction([
+        this.prisma.mcpServer.update({
+          where: { id },
+          data: {
+            lastError: message,
+            healthStatus: (failures >= DOWN_AFTER ? 'down' : 'degraded') satisfies GatewayHealthStatus,
+            lastCheckedAt: now,
+            latencyMs: null,
+            consecutiveFailures: failures,
+          },
+        }),
+        this.prisma.gatewayHealthSample.create({ data: { targetId: id, at: now, ok: false, error: message } }),
+      ]);
     }
+    await this.prisma.gatewayHealthSample
+      .deleteMany({ where: { targetId: id, at: { lt: new Date(Date.now() - SAMPLE_DAYS * 86_400_000) } } })
+      .catch(() => undefined);
+    return { target: await this.getTarget(id), ...summary };
   }
 
-  // ── Tools for the agent loop ───────────────────────────────────
+  /**
+   * Approve, block or unblock tools. Approving pins the tool's CURRENT definition (what the
+   * server lists now) as the one callers get. Returns the names acted on.
+   */
+  async review(targetId: string, input: GatewayToolReviewInput, actorEmail: string): Promise<{ target: GatewayTargetView; names: string[] }> {
+    const row = await this.get(targetId);
+    const decision = input?.decision;
+    if (decision !== 'approve' && decision !== 'block' && decision !== 'unblock') {
+      throw new BadRequestException('decision must be approve, block or unblock.');
+    }
+    let tools: GatewayTargetTool[];
+    if (input.all) {
+      tools = row.toolRows.filter((t) => needsReview(t.status as GatewayToolStatus));
+    } else {
+      const ids = new Set(Array.isArray(input.toolIds) ? input.toolIds : []);
+      if (ids.size === 0) throw new BadRequestException('Pick at least one tool.');
+      tools = row.toolRows.filter((t) => ids.has(t.id));
+      if (tools.length !== ids.size) throw new BadRequestException('Some of those tools are not on this target.');
+    }
+    const now = new Date();
+    const acted: string[] = [];
+    for (const t of tools) {
+      const status = t.status as GatewayToolStatus;
+      if (decision === 'approve') {
+        if (status === 'removed') continue; // nothing listed to approve
+        await this.prisma.gatewayTargetTool.update({
+          where: { id: t.id },
+          data: { status: 'approved', approvedDef: t.currentDef as Prisma.InputJsonValue, approvedHash: t.defHash, approvedAt: now, approvedBy: actorEmail },
+        });
+      } else if (decision === 'block') {
+        await this.prisma.gatewayTargetTool.update({ where: { id: t.id }, data: { status: 'blocked' } });
+      } else {
+        if (status !== 'blocked') continue;
+        // Back to where review left it: approved if the listing still matches, else pending/changed.
+        const next: GatewayToolStatus = !t.approvedHash ? 'pending' : t.approvedHash === t.defHash ? 'approved' : 'changed';
+        await this.prisma.gatewayTargetTool.update({ where: { id: t.id }, data: { status: next } });
+      }
+      acted.push(t.name);
+    }
+    return { target: await this.getTarget(targetId), names: acted };
+  }
 
   /**
    * The pinned tools of the given (enabled) servers as catalog tools, minus the agent's
@@ -148,12 +297,12 @@ export class McpServersService implements OnModuleDestroy {
     const disabled = new Set(policy.disabled ?? []);
     const autoApprove = new Set(policy.autoApprove ?? []);
     if (serverIds.length === 0) return [];
-    const rows = await this.prisma.mcpServer.findMany({ where: { id: { in: serverIds }, enabled: true } });
+    const rows = await this.prisma.mcpServer.findMany({ where: { id: { in: serverIds }, enabled: true }, include: { toolRows: true } });
     const out: CatalogTool[] = [];
     const seen = new Set<string>();
     for (const row of rows) {
       const prefix = `mcp_${slug(row.name).slice(0, 16)}_${row.id.slice(-4)}__`;
-      for (const t of toolList(row.tools)) {
+      for (const t of servedTools(row.toolRows)) {
         const key = `${row.id}:${t.name}`;
         if (disabled.has(key)) continue;
         const name = `${prefix}${t.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
@@ -180,6 +329,11 @@ export class McpServersService implements OnModuleDestroy {
   async callTool(serverId: string, tool: string, args: Record<string, unknown>): Promise<string> {
     const row = await this.get(serverId);
     if (!row.enabled) throw new Error(`The MCP server "${row.name}" is disabled.`);
+    // Defence in depth: only a tool whose definition is approved may be called.
+    const pinned = row.toolRows.find((t) => t.name === tool);
+    if (!pinned || !isServed(pinned.status as GatewayToolStatus)) {
+      throw new Error(`The tool "${tool}" on "${row.name}" is not approved.`);
+    }
     let attempt = 0;
     for (;;) {
       try {
@@ -224,12 +378,17 @@ export class McpServersService implements OnModuleDestroy {
     await conn?.client.close().catch(() => undefined);
   }
 
-  private async view(row: McpServer): Promise<McpServerView> {
+  private async agentNames(id: string): Promise<string[]> {
     const agents = await this.prisma.assistantAgent.findMany({
-      where: { mcpServerIds: { has: row.id } },
+      where: { mcpServerIds: { has: id } },
       select: { name: true },
       orderBy: { name: 'asc' },
     });
+    return agents.map((a) => a.name);
+  }
+
+  /** The agent-editor view: only the tools callers get (approved definitions). */
+  private async view(row: TargetRow): Promise<McpServerView> {
     return {
       id: row.id,
       name: row.name,
@@ -239,10 +398,45 @@ export class McpServersService implements OnModuleDestroy {
       authType: row.authType as McpAuthType,
       authHeader: row.authHeader,
       credentialSet: await this.settings.hasSecret(secretKey(row.id)),
-      tools: toolList(row.tools),
+      tools: servedTools(row.toolRows),
       toolsRefreshedAt: row.toolsRefreshedAt?.toISOString() ?? null,
       lastError: row.lastError,
-      agents: agents.map((a) => a.name),
+      agents: await this.agentNames(row.id),
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  }
+
+  private async targetView(row: TargetRow): Promise<GatewayTargetView> {
+    const samples = await this.prisma.gatewayHealthSample.findMany({
+      where: { targetId: row.id },
+      orderBy: { at: 'desc' },
+      take: SAMPLES_SHOWN,
+    });
+    const tools = [...row.toolRows].sort(byReviewThenName).map(toolView);
+    return {
+      id: row.id,
+      kind: 'http',
+      name: row.name,
+      description: row.description,
+      enabled: row.enabled,
+      url: row.url,
+      authType: row.authType as McpAuthType,
+      authHeader: row.authHeader,
+      credentialSet: await this.settings.hasSecret(secretKey(row.id)),
+      tools,
+      reviewCount: tools.filter((t) => needsReview(t.status)).length,
+      servedCount: tools.filter((t) => isServed(t.status)).length,
+      toolsRefreshedAt: row.toolsRefreshedAt?.toISOString() ?? null,
+      lastError: row.lastError,
+      health: {
+        status: row.healthStatus as GatewayHealthStatus,
+        lastCheckedAt: row.lastCheckedAt?.toISOString() ?? null,
+        latencyMs: row.latencyMs,
+        consecutiveFailures: row.consecutiveFailures,
+      },
+      samples: samples.map((x) => ({ at: x.at.toISOString(), ok: x.ok, latencyMs: x.latencyMs, toolCount: x.toolCount, error: x.error })),
+      agents: await this.agentNames(row.id),
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     };
@@ -257,8 +451,47 @@ function slug(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'server';
 }
 
-function toolList(json: unknown): McpToolInfo[] {
-  return Array.isArray(json) ? (json as McpToolInfo[]) : [];
+/** Read a stored definition defensively (JSON from the database). */
+export function asDef(json: unknown, name: string): GatewayToolDef {
+  const d = (json && typeof json === 'object' ? json : {}) as Partial<GatewayToolDef>;
+  return {
+    name: typeof d.name === 'string' ? d.name : name,
+    description: typeof d.description === 'string' ? d.description : '',
+    inputSchema: d.inputSchema && typeof d.inputSchema === 'object' ? d.inputSchema : { type: 'object', properties: {} },
+    destructive: d.destructive === true,
+    readOnly: d.readOnly === true,
+  };
+}
+
+/** The tools callers get: approved ones (and changed ones, still on their approved definition). */
+export function servedTools(rows: GatewayTargetTool[]): McpToolInfo[] {
+  return rows
+    .filter((r) => isServed(r.status as GatewayToolStatus) && r.approvedDef)
+    .map((r) => asDef(r.approvedDef, r.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const REVIEW_ORDER: Record<GatewayToolStatus, number> = { changed: 0, pending: 1, approved: 2, blocked: 3, removed: 4 };
+
+function byReviewThenName(a: GatewayTargetTool, b: GatewayTargetTool): number {
+  return (REVIEW_ORDER[a.status as GatewayToolStatus] ?? 9) - (REVIEW_ORDER[b.status as GatewayToolStatus] ?? 9) || a.name.localeCompare(b.name);
+}
+
+function toolView(r: GatewayTargetTool): GatewayTargetToolView {
+  const current = asDef(r.currentDef, r.name);
+  const approved = r.approvedDef ? asDef(r.approvedDef, r.name) : null;
+  return {
+    id: r.id,
+    name: r.name,
+    status: r.status as GatewayToolStatus,
+    current,
+    approved,
+    escalates: r.status === 'changed' && escalates(approved, current),
+    approvedAt: r.approvedAt?.toISOString() ?? null,
+    approvedBy: r.approvedBy,
+    firstSeenAt: r.firstSeenAt.toISOString(),
+    lastSeenAt: r.lastSeenAt.toISOString(),
+  };
 }
 
 /** Flatten an MCP tool result into text for the model (structured content wins). */

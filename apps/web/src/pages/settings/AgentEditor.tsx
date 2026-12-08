@@ -439,7 +439,7 @@ export function AgentEditor() {
           <CardContent className="space-y-3">
             {mcpServers.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                No MCP servers registered. <Link className="underline" to="/settings/mcp-servers">Add one</Link>.
+                No MCP servers registered. <Link className="underline" to="/gateway">Add one on the MCP Gateway page</Link>.
               </p>
             ) : (
               mcpServers.map((s) => {
@@ -517,7 +517,7 @@ export function AgentEditor() {
             {mcpServers.length > 0 && (
               <p className="text-xs text-muted-foreground">
                 Only turn off approval for tools you are sure only read data: the server's own "read-only" label is not
-                checked by Cerebro. <Link className="underline" to="/settings/mcp-servers">Manage MCP servers</Link>
+                checked by Cerebro. <Link className="underline" to="/gateway">Manage MCP servers</Link>
               </p>
             )}
           </CardContent>

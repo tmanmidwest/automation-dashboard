@@ -38,7 +38,7 @@ const LOG_CONTEXT_PAGES: Array<[prefix: string, link: EventLink]> = [
   ['mail', { to: '/settings/email', label: 'Email settings' }],
   ['docker-fleet', { to: '/docker-fleet', label: 'Docker fleet' }],
   ['assistant', { to: '/computer', label: 'Computer' }],
-  ['mcp', { to: '/settings/mcp-servers', label: 'MCP servers' }],
+  ['mcp', { to: '/gateway', label: 'MCP Gateway' }],
 ];
 
 // Alert keys (NotificationLog.alertKey) that aren't tied to one connector → their page.

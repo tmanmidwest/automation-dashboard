@@ -44,9 +44,13 @@ Status: **Shipped and in `main`.** Phases 1–4 are built, and the later additio
 > **always** approval-required actions regardless of the server's own hints, are never offered in
 > headless `ask_computer` runs, and are audited with arg *keys* only (values may be secret).
 > Remote descriptions are capped at 1 000 chars and results at 20 000. Remote tools run with the
-> server's credential, not the user's RBAC, which is why approval is mandatory. Endpoints (all
-> `agents:manage`): `GET|POST /api/assistant/mcp-servers`, `GET|PUT|DELETE
-> /api/assistant/mcp-servers/:id`, `POST /api/assistant/mcp-servers/:id/refresh`.
+> server's credential, not the user's RBAC, which is why approval is mandatory.
+>
+> **Since MCP Gateway PR 1** (docs/mcp-gateway.md) these servers are gateway *targets*, managed
+> on the MCP Gateway page. A refresh no longer approves: each tool is pinned by a hash of its
+> definition, new tools wait for review, and a changed tool keeps serving its approved definition
+> until the change is approved. Agents only ever see approved tools. The agent editor's
+> `GET /api/assistant/mcp-servers[/:id]` stays (read-only); writes moved to `/api/gateway/targets`.
 
 > **Agent profiles — what shipped.** The single global config became named **agents**
 > (`AssistantAgent` table, migration `0044`; not to be confused with the Fabric `Agent`). Each
