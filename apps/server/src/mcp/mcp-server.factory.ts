@@ -48,7 +48,7 @@ export class McpServerFactory {
       const handler = async (args: unknown) => {
         try {
           const data = await run((args ?? {}) as Record<string, unknown>);
-          const text = JSON.stringify(data, null, 2);
+          const text = JSON.stringify(data);
           // Record what Cerebro actually returned, so we can tell server-side output
           // apart from client-side truncation (e.g. a small local model showing fewer rows).
           const count = Array.isArray(data) ? data.length : undefined;
@@ -97,7 +97,7 @@ export class McpServerFactory {
         try {
           const data = await run(args);
           await this.recordAudit(user, origin, name, args, config.redactKeys);
-          return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+          return { content: [{ type: 'text' as const, text: JSON.stringify(data) }] };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           void this.logging.warn('mcp', `action ${name} failed: ${message}`, { user: user.email });

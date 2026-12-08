@@ -261,10 +261,12 @@ export class ToolCatalogService {
     if (has('monitors:read')) {
       read({
         name: 'list_monitors',
-        description: 'List all uptime monitors with their current status.',
+        description: 'List all uptime monitors with their current status, latency, uptime and certificate expiry. Recent check history is left out to keep this small; get_monitor has it for one monitor.',
         permission: 'monitors:read',
         inputSchema: {},
-        run: () => this.monitors.list(),
+        // The page's list carries each monitor's last 50 checks for its health strip; over MCP
+        // that was ~93% of the reply (145 KB for 14 monitors). Leave it to get_monitor.
+        run: async () => (await this.monitors.list()).map(({ recentBeats: _beats, ...m }) => m),
       });
 
       read({

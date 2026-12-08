@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Smaller MCP replies.** `list_monitors` no longer includes each monitor's last 50 checks (about
+  93% of the reply: 145 KB for 14 monitors, now about 6 KB); `get_monitor` still has them for one
+  monitor, and the Monitors page is unchanged. All MCP tool results are now compact JSON instead of
+  indented, which cuts every reply by roughly a third.
 ### Added
 - **MCP Gateway, part 6: `/mcp` joins the gateway** (docs/mcp-gateway.md). Cerebro's original MCP
   address now serves the built-in endpoint, so grants, the Activity log, rate limits and the
