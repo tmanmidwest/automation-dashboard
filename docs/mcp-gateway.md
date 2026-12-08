@@ -12,8 +12,8 @@ https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 | --- | --- | --- |
 | 1 | Targets and tool pinning (migration `0068_gateway_targets`) | done (#119) |
 | 2 | Endpoints at `/gw/<slug>/mcp`, routing, per-call log (migration `0069_gateway_endpoints`) | done (#120) |
-| 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover (migration `0070_gateway_callers`) | this change |
-| 4 | Health probes, alerts, Act Now cards | planned |
+| 3 | Callers, grants, direct sign-in (CIMD/DCR), Saviynt cutover (migration `0070_gateway_callers`) | done (#121) |
+| 4 | Health probes, alerts, Act Now cards (no migration) | this change |
 | 5 | Upstream OAuth, stdio servers in containers | planned |
 | 6 | `/mcp` becomes an alias of the built-in endpoint; docs | planned |
 
@@ -56,9 +56,51 @@ stored the server's definition verbatim.
 
 ### Health
 
-A refresh counts as a health check: `healthStatus` (`up`, `degraded` over 3 s, `down` after 3
-failures in a row), latency, consecutive failures, and a `GatewayHealthSample` row (kept 7 days,
-last 48 shown as a strip on the target panel). Background probing and alerts arrive in PR 4.
+A refresh counts as a health check: `healthStatus` (`up`, `degraded` over 3 s or after a failed
+check, `down` after 3 failures in a row), latency, consecutive failures, and a
+`GatewayHealthSample` row (kept 7 days). See "Health and alerts (PR 4)" below.
+
+## Health and alerts (PR 4)
+
+**Background checks** (`gateway-health.service.ts`). Every 10 s the scheduler starts the checks
+that are due: each enabled target every `healthIntervalSec` (default 60 s; 30 s to a day, or 0
+for none, set per target under **Check health every**), and every 30 s while its last check
+failed. At most 4 run at once. A check opens its own MCP session (calls in flight on the shared
+one are never cut off), lists the tools, and applies tool pinning, so it also catches drift.
+`GATEWAY_HEALTH_CHECKS=off` stops the background checks (manual **Check tools** still works).
+A stopped server is marked down in about 1.5 to 2 minutes (93 s in the end-to-end test).
+
+**Circuit breaker.** While a target is `down`, calls to its tools fail straight away with
+"unavailable" instead of waiting for a timeout, for endpoints and Computer agents alike. The call
+log records them as `error` with reason `target_unavailable`. The first check that passes closes
+it again; nothing needs resetting.
+
+**Endpoint health** rolls up its enabled targets (Cerebro's own tools count as up): `down` when
+every one is down, `degraded` when some are down or slow, else `up`. A degraded endpoint keeps
+serving the healthy targets' tools.
+
+**Alerts** (Settings → Notifications, category *MCP Gateway*, with the usual dedupe):
+
+| Type | When | Default |
+| --- | --- | --- |
+| `gateway.target_down` | a check takes the target to `down` (3rd failure in a row) | critical, on |
+| `gateway.target_up` | the first passing check after `down`; says how long it was out | info, on |
+| `gateway.tool_drift` | a check finds new tools or a changed definition (not on a target's first listing; once per distinct set of changes) | warning, on |
+
+Manual **Check tools** raises the same alerts.
+
+**Act Now** has an *MCP Gateway* source (`gateway:read`): a card for each target that is down and
+one for each target with tools waiting for review (key includes the tool names, so a snooze does
+not hide a later change). Both are tier 4 and link to `/gateway?tab=targets&target=<id>`, which
+opens that target. The Dashboard's Act Now tile shows them too.
+
+**Target panel:** status with *down since*, a 24-hour strip (one bar per hour: green all passed,
+amber some failed, red all failed), the share of checks passed in 24 h, the most recent checks,
+and the endpoints and Computer agents that use it. The target list shows 24 h uptime.
+
+**MCP tools** (read-only, `gateway:read`, which tokens and sign-ins may now carry):
+`list_gateway_targets` (health, uptime, interval, tools live / to review, endpoints) and
+`list_gateway_calls` (recent calls, filter by endpoint, decision or tool).
 
 ### API and permissions
 

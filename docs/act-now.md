@@ -25,7 +25,7 @@ Every item gets one tier. The tier decides the order; nothing jumps tiers.
 | 1 · Exploited & exposed | A CISA KEV problem on something reachable from the internet: a KEV posture finding with an internet-facing item, or a Patch-now update on a machine on an [exposure path](architecture-map.md#exposure-paths). | 1 day |
 | 2 · Known exploited | Patch-now updates, KEV posture findings with no internet path, restarts still needed to finish a Patch-now install. | 2 days |
 | 3 · Backups broken | A backup repository that can't be reached or failed its data check; a stack backup whose last run failed; a failed scheduled test restore; a failed Backblaze system backup. | 1 day |
-| 4 · Critical / high | Critical updates (and restarts for them); other high-severity posture findings; a scheduled backup that has gone stale (2.5× its interval with no success); a new stack with no backup past the 1-hour grace; missing or stale vzdump backups. | 7 days |
+| 4 · Critical / high | Critical updates (and restarts for them); other high-severity posture findings; a scheduled backup that has gone stale (2.5× its interval with no success); a new stack with no backup past the 1-hour grace; missing or stale vzdump backups; an MCP gateway target that is down or has tool changes to review ([mcp-gateway.md](mcp-gateway.md#health-and-alerts-pr-4)). | 7 days |
 
 Inside a tier: overdue first, then the highest EPSS, the highest CVSS, the longest wait, and how
 many things the item touches. An item is **overdue** when it has been open longer than its tier's
@@ -248,7 +248,7 @@ The list's footer counts what was left out, with a link to each page.
 ## Who sees what
 
 The page shows for anyone with at least one of `fabric:read` (updates), `connectors:read`
-(posture) or `backup:read` (backups), and only the sources they can read.
+(posture), `backup:read` (backups) or `gateway:read` (MCP Gateway), and only the sources they can read.
 
 ## Refresh
 

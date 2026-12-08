@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import type { ConnectorInstance } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
 import type {
   AutomationRuleInput,
   ConnectorInstanceSummary,
@@ -90,6 +91,7 @@ export class ToolCatalogService {
     private readonly actNow: ActNowService,
     private readonly topology: TopologyService,
     private readonly portainerImport: PortainerImportService,
+    private readonly prisma: PrismaService,
   ) {}
 
   /** Every tool the given user is permitted to use. */
@@ -391,12 +393,12 @@ export class ToolCatalogService {
     }
 
     // ── Act Now (any of fabric:read / connectors:read / backup:read) — docs/act-now.md ──
-    const actNowPerm = (['fabric:read', 'connectors:read', 'backup:read'] as Permission[]).find(has);
+    const actNowPerm = (['fabric:read', 'connectors:read', 'backup:read', 'gateway:read'] as Permission[]).find(has);
     if (actNowPerm) {
       read({
         name: 'list_act_now',
         description:
-          'The Act Now worklist: what to fix today, worst first, across OS updates, security posture and backups. Tiers: 1 exploited & exposed (CISA known-exploited and reachable from the internet), 2 known exploited (internal), 3 backups broken (repository/data check, failing backup, failed test restore, failed system backup), 4 critical / high (critical updates, high posture findings, stale backups, new stacks with no backup). Each item has a reason line, why/fix text, CVEs, EPSS/CVSS, overdue flag, evidence and the in-app page to fix it on. Only sources the caller can read are included; `sources` says which and how fresh. Also returns snoozed items and counts of what was left off on purpose.',
+          'The Act Now worklist: what to fix today, worst first, across OS updates, security posture, backups and the MCP gateway. Tiers: 1 exploited & exposed (CISA known-exploited and reachable from the internet), 2 known exploited (internal), 3 backups broken (repository/data check, failing backup, failed test restore, failed system backup), 4 critical / high (critical updates, high posture findings, stale backups, new stacks with no backup, MCP gateway targets that are down or have tool changes to review). Each item has a reason line, why/fix text, CVEs, EPSS/CVSS, overdue flag, evidence and the in-app page to fix it on. Only sources the caller can read are included; `sources` says which and how fresh. Also returns snoozed items and counts of what was left off on purpose.',
         permission: actNowPerm,
         inputSchema: {
           limit: z.number().optional().describe('How many items to return (default 25, max 200)'),
@@ -408,6 +410,88 @@ export class ToolCatalogService {
           // Fix cards carry every serious CVE; keep the list short and point at get_image_fix.
           const slim = (i: (typeof l.items)[number]) => (i.imageFix ? { ...i, imageFix: { ...i.imageFix, vulns: i.imageFix.vulns.slice(0, 8), moreVulns: Math.max(0, i.imageFix.vulns.length - 8) } } : i);
           return { ...l, items: l.items.slice(0, n).map(slim), snoozed: l.snoozed.map(slim), more: Math.max(0, l.items.length - n) };
+        },
+      });
+    }
+
+    // ── MCP Gateway (gateway:read) — docs/mcp-gateway.md ──
+    if (has('gateway:read')) {
+      read({
+        name: 'list_gateway_targets',
+        description:
+          "The MCP gateway's upstream servers (targets): URL, enabled, health (up / degraded / down / unknown, latency, failed checks in a row, last error, when the outage began), uptime over the last 24 hours, how often it is checked, how many tools are live, which tools wait for review (new or changed definitions) and which endpoints use it.",
+        permission: 'gateway:read',
+        inputSchema: {},
+        run: async () => {
+          const since = new Date(Date.now() - 24 * 3_600_000);
+          const rows = await this.prisma.mcpServer.findMany({
+            orderBy: { name: 'asc' },
+            include: {
+              toolRows: { select: { name: true, status: true } },
+              bindings: { select: { enabled: true, endpoint: { select: { slug: true } } } },
+            },
+          });
+          const day = await this.prisma.gatewayHealthSample.groupBy({ by: ['targetId', 'ok'], where: { at: { gte: since } }, _count: { _all: true } });
+          return rows.map((r) => {
+            const ok = day.find((d) => d.targetId === r.id && d.ok)?._count._all ?? 0;
+            const bad = day.find((d) => d.targetId === r.id && !d.ok)?._count._all ?? 0;
+            return {
+              id: r.id,
+              name: r.name,
+              url: r.url,
+              enabled: r.enabled,
+              health: r.healthStatus,
+              latencyMs: r.latencyMs,
+              failedChecksInARow: r.consecutiveFailures,
+              lastCheckedAt: r.lastCheckedAt?.toISOString() ?? null,
+              lastError: r.lastError,
+              checkEverySec: r.healthIntervalSec,
+              uptime24h: ok + bad ? Math.round((ok / (ok + bad)) * 1000) / 10 : null,
+              toolsLive: r.toolRows.filter((t) => t.status === 'approved' || t.status === 'changed').length,
+              toolsChanged: r.toolRows.filter((t) => t.status === 'changed').map((t) => t.name),
+              toolsNew: r.toolRows.filter((t) => t.status === 'pending').map((t) => t.name),
+              endpoints: r.bindings.filter((b) => b.enabled).map((b) => b.endpoint.slug),
+            };
+          });
+        },
+      });
+      read({
+        name: 'list_gateway_calls',
+        description:
+          'Recent calls through the MCP gateway, newest first: when, endpoint, tool, who (person, token, app), decision (allowed / denied / error) with the reason, latency and sizes. Arguments are never stored. Filter by endpoint slug, decision or tool name.',
+        permission: 'gateway:read',
+        inputSchema: {
+          endpoint: z.string().optional().describe('Endpoint slug, e.g. "cerebro"'),
+          decision: z.enum(['allowed', 'denied', 'error']).optional(),
+          tool: z.string().optional().describe('Exposed tool name (exact)'),
+          limit: z.number().optional().describe('How many (default 50, max 200)'),
+        },
+        run: async ({ endpoint, decision, tool, limit }) => {
+          const n = Math.min(Math.max(Number(limit) || 50, 1), 200);
+          const rows = await this.prisma.gatewayCall.findMany({
+            where: {
+              ...(endpoint ? { endpointSlug: String(endpoint) } : {}),
+              ...(decision ? { decision: String(decision) } : {}),
+              ...(tool ? { toolName: String(tool) } : {}),
+            },
+            orderBy: { at: 'desc' },
+            take: n,
+          });
+          return rows.map((c) => ({
+            at: c.at.toISOString(),
+            endpoint: c.endpointSlug,
+            method: c.method,
+            tool: c.toolName,
+            upstreamTool: c.upstreamTool,
+            who: c.userEmail ?? c.principalId,
+            via: c.principalType,
+            app: c.clientId,
+            decision: c.decision,
+            reason: c.denyReason,
+            error: c.errorText,
+            latencyMs: c.latencyMs,
+            resBytes: c.resBytes,
+          }));
         },
       });
     }

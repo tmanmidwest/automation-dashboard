@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import {
   ACT_NOW_OVERDUE_DAYS,
   OS_UPDATE_PRIORITY_LABEL,
@@ -597,6 +598,81 @@ export function applySnoozes(items: ActNowItem[], states: SnoozeState[], now: Da
     else open.push(it);
   }
   return { open, snoozed };
+}
+
+/** A gateway target as Act Now reads it. */
+export interface GatewayTargetIn {
+  id: string;
+  name: string;
+  url: string;
+  healthStatus: string;
+  lastError: string | null;
+  consecutiveFailures: number;
+  downSince: Date | null;
+  /** Tools waiting for review: changed ones first. */
+  changed: string[];
+  pending: string[];
+  /** Endpoints that use it (names). */
+  endpoints: string[];
+}
+
+/**
+ * MCP Gateway cards: a target that is down (tier 4: its tools fail until it answers) and a
+ * target with tool changes waiting for review (tier 4; a changed description is how a tool gets
+ * poisoned, so it is called out even though callers keep the approved version). A review card's
+ * key carries the list of tools, so snoozing it does not hide a later change.
+ */
+export function gatewayItems(targets: GatewayTargetIn[], now: Date = new Date()): ActNowItem[] {
+  const out: ActNowItem[] = [];
+  const base = {
+    source: 'gateway' as const,
+    tier: 4 as const,
+    epss: null,
+    cvss: null,
+    kevCves: [],
+    exposed: false,
+    hosts: [],
+    snooze: { kind: 'act-now' as const, permission: 'gateway:manage' as const },
+  };
+  for (const t of targets) {
+    const used = t.endpoints.length ? `used by ${t.endpoints.join(', ')}` : 'not on any endpoint';
+    const links = [{ label: 'Open MCP Gateway', to: `/gateway?tab=targets&target=${encodeURIComponent(t.id)}` }];
+    if (t.healthStatus === 'down') {
+      out.push(finish({
+        ...base,
+        key: `gateway-down:${t.id}`,
+        title: `MCP target “${t.name}” is down`,
+        reason: [`last ${t.consecutiveFailures} checks failed`, t.downSince ? `since ${ago(t.downSince, now)}` : null, used].filter(Boolean).join(' · '),
+        why: 'The gateway could not reach this MCP server in three checks in a row. Calls to its tools fail straight away until it answers again; Cerebro keeps checking every 30 seconds.',
+        fix: 'Check the server is running and reachable from Cerebro at its URL, and that its credential is still valid. It comes back on its own once a check passes.',
+        since: iso(t.downSince),
+        count: t.endpoints.length,
+        evidence: [{ label: t.url, note: t.lastError ?? undefined }],
+        links,
+      }, now));
+    }
+    const review = [...t.changed, ...t.pending];
+    if (review.length) {
+      const sig = createHash('sha256').update(review.slice().sort().join('\n')).digest('hex').slice(0, 10);
+      out.push(finish({
+        ...base,
+        key: `gateway-review:${t.id}:${sig}`,
+        title: t.changed.length
+          ? `${plural(t.changed.length, 'tool changed', 'tools changed')} on MCP target “${t.name}”`
+          : `${plural(t.pending.length, 'new tool', 'new tools')} waiting on MCP target “${t.name}”`,
+        reason: [t.changed.length ? `${t.changed.length} changed` : null, t.pending.length ? `${t.pending.length} new` : null, used].filter(Boolean).join(' · '),
+        why: t.changed.length
+          ? 'The server now describes these tools differently. Callers keep getting the version you approved; read the change before approving it, since a rewritten description is how a tool gets turned against the model.'
+          : 'The server added tools. They stay hidden from every caller until you approve them.',
+        fix: 'Open the target under MCP Gateway → Targets, compare old and new, then Approve or Block each tool.',
+        since: null,
+        count: review.length,
+        evidence: [...t.changed.map((n) => ({ label: n, note: 'changed' })), ...t.pending.map((n) => ({ label: n, note: 'new' }))].slice(0, 20),
+        links,
+      }, now));
+    }
+  }
+  return out;
 }
 
 export function hiddenCounts(x: { lowerPriorityMachines: number; lowerSeverityFindings: number; baselineUnprotected: number }): ActNowHidden[] {

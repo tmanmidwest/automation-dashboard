@@ -10,6 +10,7 @@ import type {
   GatewayToolStatus,
   McpAuthType,
 } from '@cerebro/shared';
+import { GATEWAY_HEALTH_INTERVALS } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
@@ -62,8 +63,14 @@ type Form = {
   authHeader: string;
   credential: string;
   credentialSet: boolean;
+  healthIntervalSec: number;
 };
-const EMPTY: Form = { name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false };
+const EMPTY: Form = { name: '', description: '', enabled: true, url: '', authType: 'bearer', authHeader: '', credential: '', credentialSet: false, healthIntervalSec: 60 };
+
+const INTERVAL_LABEL: Record<number, string> = { 0: 'Off', 30: '30 seconds', 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 3600: '1 hour' };
+const SHORT_INTERVAL: Record<number, string> = { 30: '30 s', 60: 'minute', 300: '5 min', 900: '15 min', 3600: 'hour' };
+const intervalLabel = (sec: number) => INTERVAL_LABEL[sec] ?? `${sec} seconds`;
+const pct = (x: number) => `${(Math.floor(x * 1000) / 10).toFixed(x === 1 ? 0 : 1)}%`;
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'never');
 
@@ -135,7 +142,9 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
   const [targets, setTargets] = useState<GatewayTargetView[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // ?target=<id> (from Act Now or an alert) opens that target's panel.
+  const [params] = useSearchParams();
+  const [openId, setOpenId] = useState<string | null>(params.get('target'));
   const [form, setForm] = useState<Form | null>(null);
   const [seenNonce] = useState(addNonce);
   useEffect(() => { if (addNonce !== seenNonce) setForm(EMPTY); }, [addNonce, seenNonce]);
@@ -196,7 +205,12 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
                 </span>
               )}
               <span className="text-xs text-muted-foreground whitespace-nowrap tabular-nums w-24 text-right">{t.servedCount} tool{t.servedCount === 1 ? '' : 's'} live</span>
-              <span className="text-xs text-muted-foreground whitespace-nowrap tabular-nums w-20 text-right">{t.health.latencyMs != null ? `${t.health.latencyMs} ms` : HEALTH_LABEL[t.health.status]}</span>
+              <span className="text-xs text-muted-foreground whitespace-nowrap tabular-nums w-16 text-right" title="Checks that passed in the last 24 hours">
+                {t.uptime24h != null ? pct(t.uptime24h) : ''}
+              </span>
+              <span className={cn('text-xs whitespace-nowrap tabular-nums w-20 text-right', t.health.status === 'down' ? 'text-red-400' : 'text-muted-foreground')}>
+                {t.health.status !== 'down' && t.health.latencyMs != null ? `${t.health.latencyMs} ms` : HEALTH_LABEL[t.health.status]}
+              </span>
               <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
             </button>
           ))}
@@ -212,6 +226,7 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
           onEdit={() => setForm({
             id: opened.id, name: opened.name, description: opened.description ?? '', enabled: opened.enabled, url: opened.url,
             authType: opened.authType, authHeader: opened.authHeader ?? '', credential: '', credentialSet: opened.credentialSet,
+            healthIntervalSec: opened.healthIntervalSec,
           })}
           onDeleted={() => { setOpenId(null); void load(); }}
           onNotice={setNotice}
@@ -304,6 +319,11 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
               {t.health.latencyMs != null && `· ${t.health.latencyMs} ms `}· checked {when(t.health.lastCheckedAt)}
             </span>
           </div>
+          {t.health.status === 'down' && (
+            <p className="text-sm text-red-400">
+              Down{t.health.downSince ? ` since ${new Date(t.health.downSince).toLocaleString()}` : ''}. Calls to its tools fail straight away; Cerebro checks it every 30 seconds and uses it again as soon as it answers.
+            </p>
+          )}
           <p className="text-xs font-mono break-all text-muted-foreground">{t.url}</p>
           <p className="text-xs text-muted-foreground">
             Auth: {t.authType === 'none' ? 'none' : t.authType === 'bearer' ? 'bearer token' : `header ${t.authHeader}`}
@@ -313,6 +333,7 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
           {t.lastError && (
             <p className="text-sm text-red-400 flex items-start gap-2"><AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" /> {t.lastError}</p>
           )}
+          <DayStrip t={t} />
           <HealthStrip t={t} />
           {canManage && (
             <div className="flex flex-wrap gap-2 pt-1">
@@ -385,7 +406,12 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
         <section className="space-y-1">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Used by</h3>
           <p className="text-sm text-muted-foreground">
-            {t.agents.length ? `Computer agents: ${t.agents.join(', ')}.` : 'No Computer agents yet. Attach it in Settings → Agents.'} Gateway endpoints arrive in the next update.
+            {t.endpoints.length
+              ? <>Endpoints: {t.endpoints.map((e, i) => <span key={e.id}>{i > 0 && ', '}<span className={cn('text-foreground', !e.enabled && 'opacity-60')}>{e.name}</span> <span className="font-mono text-xs">/gw/{e.slug}/mcp</span></span>)}.</>
+              : 'Not on any endpoint yet. Add it to one under Endpoints.'}
+          </p>
+          <p className="text-sm text-muted-foreground">
+            {t.agents.length ? `Computer agents: ${t.agents.join(', ')}.` : 'No Computer agents. Attach it in Settings → Agents.'}
           </p>
         </section>
       </div>
@@ -481,6 +507,28 @@ function ReviewCard({ tool, canManage, busy, onApprove, onBlock }: {
   );
 }
 
+/** The last 24 hours, one bar per hour: green all passed, amber some failed, red all failed. */
+function DayStrip({ t }: { t: GatewayTargetView }) {
+  return (
+    <div className="space-y-1 pt-1">
+      <div className="flex items-baseline justify-between text-xs text-muted-foreground">
+        <span>24 h{t.uptime24h != null && <> · <b className="font-medium text-foreground">{pct(t.uptime24h)}</b> of checks passed</>}</span>
+        <span className="whitespace-nowrap">{t.healthIntervalSec > 0 ? `every ${SHORT_INTERVAL[t.healthIntervalSec] ?? `${t.healthIntervalSec}s`}` : 'checks off'}</span>
+      </div>
+      <div className="flex gap-[2px] h-5" aria-label="Last 24 hours">
+        {t.hourly.map((h) => {
+          const n = h.ok + h.failed;
+          const cls = n === 0 ? 'bg-muted' : h.failed === 0 ? 'bg-emerald-500' : h.ok === 0 ? 'bg-red-500' : 'bg-amber-400';
+          return (
+            <span key={h.hour} className={cn('flex-1 rounded-[2px]', cls)}
+              title={`${new Date(h.hour).toLocaleTimeString([], { hour: 'numeric' })}: ${n === 0 ? 'not checked' : `${h.ok} passed, ${h.failed} failed`}`} />
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /** Recent checks, oldest on the left; red for a failed check. */
 function HealthStrip({ t }: { t: GatewayTargetView }) {
   if (t.samples.length === 0) return null;
@@ -512,6 +560,7 @@ function TargetForm({ form, setForm, onSaved }: {
     const body = {
       name: form.name, description: form.description || null, enabled: form.enabled, url: form.url,
       authType: form.authType, authHeader: form.authType === 'header' ? form.authHeader : null,
+      healthIntervalSec: form.healthIntervalSec,
       ...(form.credential ? { credential: form.credential } : {}),
     };
     try {
@@ -578,6 +627,15 @@ function TargetForm({ form, setForm, onSaved }: {
               </p>
             </div>
           )}
+          <div className="space-y-1.5">
+            <Label>Check health every</Label>
+            <select className={selectCls} value={form.healthIntervalSec} onChange={(e) => setForm({ ...form, healthIntervalSec: Number(e.target.value) })}>
+              {[...new Set<number>([...GATEWAY_HEALTH_INTERVALS, form.healthIntervalSec])].sort((a, b) => a - b).map((sec) => <option key={sec} value={sec}>{intervalLabel(sec)}</option>)}
+            </select>
+            <p className="text-xs text-muted-foreground">
+              Each check lists the server's tools, so it also spots changed tools. After 3 failed checks in a row the target is down: you get an alert and its tools fail straight away until it answers again.
+            </p>
+          </div>
           <label className="flex items-center gap-3 text-sm">
             <input type="checkbox" className="h-4 w-4" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
             Enabled

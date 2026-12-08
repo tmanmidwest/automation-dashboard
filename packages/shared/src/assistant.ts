@@ -151,6 +151,8 @@ export interface McpServerInput {
   authType: McpAuthType;
   /** Header name when authType is 'header', e.g. X-API-Key. */
   authHeader?: string | null;
+  /** MCP Gateway: seconds between background health checks (0 = off). Default 60. */
+  healthIntervalSec?: number;
 }
 
 export interface McpServerView extends McpServerInput {

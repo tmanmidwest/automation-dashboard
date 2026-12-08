@@ -88,12 +88,15 @@ export function EndpointsTab({ canManage, addNonce, onSummary }: {
           <div className={stripCls}>Endpoints</div>
           {endpoints.map((e) => (
             <button key={e.id} type="button" onClick={() => setOpenId(e.id)} className={cn(rowCls, 'w-full text-left hover:bg-surface-strip/40 transition-colors')}>
-              <span className={cn('h-2.5 w-2.5 rounded-full shrink-0', e.enabled ? 'bg-emerald-500' : 'bg-muted-foreground/40')} title={e.enabled ? 'On' : 'Off'} />
+              <span className={cn('h-2.5 w-2.5 rounded-full shrink-0', e.enabled ? HEALTH_DOT[e.health === 'unknown' ? 'up' : e.health] : 'bg-muted-foreground/40')}
+                title={!e.enabled ? 'Off' : e.health === 'down' ? 'Down: every upstream target is down' : e.health === 'degraded' ? 'Degraded: some targets are down or slow' : 'On'} />
               <div className="min-w-0 flex-1">
                 <p className="font-medium truncate">
                   {e.name}{' '}
                   {e.builtIn && <span className="text-xs font-normal text-muted-foreground">built-in</span>}{' '}
                   {!e.enabled && <span className="text-xs font-normal text-amber-400">off</span>}
+                  {e.enabled && e.health === 'down' && <span className="text-xs font-normal text-red-400">down</span>}
+                  {e.enabled && e.health === 'degraded' && <span className="text-xs font-normal text-amber-400">degraded</span>}
                 </p>
                 <p className="text-xs text-muted-foreground font-mono truncate">{e.path}</p>
               </div>

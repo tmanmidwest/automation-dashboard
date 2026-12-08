@@ -19,8 +19,8 @@ export const ACT_NOW_TIER_LABEL: Record<ActNowTier, string> = {
 /** An item open longer than this (days) is overdue and sorts first in its tier. */
 export const ACT_NOW_OVERDUE_DAYS: Record<ActNowTier, number> = { 1: 1, 2: 2, 3: 1, 4: 7 };
 
-export type ActNowSource = 'updates' | 'posture' | 'backups';
-export const ACT_NOW_SOURCE_LABEL: Record<ActNowSource, string> = { updates: 'Updates', posture: 'Security', backups: 'Backups' };
+export type ActNowSource = 'updates' | 'posture' | 'backups' | 'gateway';
+export const ACT_NOW_SOURCE_LABEL: Record<ActNowSource, string> = { updates: 'Updates', posture: 'Security', backups: 'Backups', gateway: 'MCP Gateway' };
 
 /** One line of evidence in the detail: a CVE, an affected item, a run message. */
 export interface ActNowEvidence {
@@ -40,7 +40,7 @@ export interface ActNowLink {
 
 /** How this item is set aside: each source keeps its own snooze where it has one. */
 export type ActNowSnoozeVia =
-  | { kind: 'act-now'; permission: 'fabric:manage' | 'backup:write' | 'connectors:action' }
+  | { kind: 'act-now'; permission: 'fabric:manage' | 'backup:write' | 'connectors:action' | 'gateway:manage' }
   /** POST /api/posture/findings/:id/items with these labels. */
   | { kind: 'posture'; findingId: string; labels: string[] }
   /** PUT /api/stack-backup/coverage/:instanceId/:stackName/ignore ("no backup on purpose"). */

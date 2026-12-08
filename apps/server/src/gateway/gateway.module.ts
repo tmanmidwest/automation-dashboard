@@ -1,3 +1,5 @@
+import { NotificationsModule } from '../notifications/notifications.module';
+import { GatewayHealthService } from './gateway-health.service';
 import { Module } from '@nestjs/common';
 import { AssistantModule } from '../assistant/assistant.module';
 import { AuthModule } from '../auth/auth.module';
@@ -17,9 +19,9 @@ import { GatewayCallersController } from './gateway-callers.controller';
  * LoggingService come from LoggingModule (global).
  */
 @Module({
-  imports: [AssistantModule, AuthModule, ToolsModule],
+  imports: [AssistantModule, AuthModule, ToolsModule, NotificationsModule],
   controllers: [GatewayTargetsController, GatewayEndpointsController, GatewayMcpController, GatewayCallersController],
-  providers: [GatewayEndpointsService, GatewayAccessService],
+  providers: [GatewayEndpointsService, GatewayAccessService, GatewayHealthService],
   exports: [GatewayEndpointsService, GatewayAccessService],
 })
 export class GatewayModule {}

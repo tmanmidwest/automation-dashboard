@@ -377,11 +377,30 @@ export class GatewayEndpointsService {
       path,
       url: base ? `${base}${path}` : null,
       bindings: [...r.bindings].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map(bindingView),
+      health: rollupHealth(
+        r.bindings
+          .filter((b) => b.enabled && (b.kind === 'cerebro' || b.target?.enabled))
+          .map((b) => (b.kind === 'cerebro' ? 'up' : ((b.target?.healthStatus as GatewayHealthStatus) ?? 'unknown'))),
+      ),
       stats: stats ?? { calls24h: 0, denied24h: 0, errors24h: 0, lastCallAt: null },
       createdAt: r.createdAt.toISOString(),
       updatedAt: r.updatedAt.toISOString(),
     };
   }
+}
+
+/**
+ * An endpoint's health from its enabled upstream targets: down only when every one is down
+ * (Cerebro's own tools never are), degraded when some are down or slow, unknown when none has
+ * been checked yet. An endpoint with one target of three down keeps serving the other two.
+ */
+export function rollupHealth(statuses: GatewayHealthStatus[]): GatewayHealthStatus {
+  if (statuses.length === 0) return 'up';
+  if (statuses.every((s) => s === 'down')) return 'down';
+  if (statuses.some((s) => s === 'down' || s === 'degraded')) return 'degraded';
+  if (statuses.every((s) => s === 'unknown')) return 'unknown';
+  if (statuses.some((s) => s === 'unknown')) return statuses.some((s) => s === 'up') ? 'up' : 'unknown';
+  return 'up';
 }
 
 function bindingView(b: BindingRow): GatewayBindingView {

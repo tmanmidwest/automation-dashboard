@@ -17,6 +17,8 @@ import { describeSchedule, intervalMs, type BackupSchedule } from '../common/bac
 import {
   applySnoozes,
   backupItems,
+  gatewayItems,
+  type GatewayTargetIn,
   compareItems,
   exposedNodeIds,
   hiddenCounts,
@@ -45,7 +47,7 @@ const MAX_SNOOZE_DAYS = 90;
 /** "Until a new release" still comes back after this long, so nothing is hidden for good. */
 const RELEASE_SNOOZE_DAYS = 180;
 
-type Perms = { updates: boolean; posture: boolean; backups: boolean };
+type Perms = { updates: boolean; posture: boolean; backups: boolean; gateway: boolean };
 type Built = Omit<ActNowList, 'items' | 'snoozed' | 'counts'> & { all: ActNowItem[]; postureSetAside: ActNowItem[]; partial: boolean };
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -66,7 +68,7 @@ export class ActNowService {
 
   private perms(user: Pick<SessionUser, 'permissions'>): Perms {
     const has = (p: Permission) => user.permissions.includes(p);
-    return { updates: has('fabric:read'), posture: has('connectors:read'), backups: has('backup:read') };
+    return { updates: has('fabric:read'), posture: has('connectors:read'), backups: has('backup:read'), gateway: has('gateway:read') };
   }
 
   async list(user: Pick<SessionUser, 'permissions'>, opts: { fresh?: boolean } = {}): Promise<ActNowList> {
@@ -133,7 +135,7 @@ export class ActNowService {
   // ── Building ─────────────────────────────────────────────────────────────
 
   private built(perms: Perms, fresh: boolean): Promise<Built> {
-    const key = `${+perms.updates}${+perms.posture}${+perms.backups}`;
+    const key = `${+perms.updates}${+perms.posture}${+perms.backups}${+perms.gateway}`;
     const hit = this.cache.get(key);
     if (!fresh && hit && Date.now() - hit.at < hit.ttl) return hit.built;
     const built = this.build(perms);
@@ -223,6 +225,11 @@ export class ActNowService {
       return now.toISOString();
     });
 
+    await run('gateway', perms.gateway, async () => {
+      all.push(...gatewayItems(await this.gatewayInput(), now));
+      return now.toISOString();
+    });
+
     // Without backup:read, vzdump findings from Posture still show (they come with connectors:read).
     return {
       all,
@@ -232,6 +239,41 @@ export class ActNowService {
       hidden: hiddenCounts({ lowerPriorityMachines, lowerSeverityFindings, baselineUnprotected }),
       generatedAt: now.toISOString(),
     };
+  }
+
+  private async gatewayInput(): Promise<GatewayTargetIn[]> {
+    const rows = await this.prisma.mcpServer.findMany({
+      where: { enabled: true },
+      include: {
+        toolRows: { where: { status: { in: ['changed', 'pending'] } }, select: { name: true, status: true } },
+        bindings: { where: { enabled: true }, select: { endpoint: { select: { name: true } } } },
+      },
+    });
+    const out: GatewayTargetIn[] = [];
+    for (const r of rows) {
+      let downSince: Date | null = null;
+      if (r.healthStatus === 'down') {
+        const lastOk = await this.prisma.gatewayHealthSample.findFirst({ where: { targetId: r.id, ok: true }, orderBy: { at: 'desc' }, select: { at: true } });
+        downSince = (await this.prisma.gatewayHealthSample.findFirst({
+          where: { targetId: r.id, ok: false, ...(lastOk ? { at: { gt: lastOk.at } } : {}) },
+          orderBy: { at: 'asc' },
+          select: { at: true },
+        }))?.at ?? null;
+      }
+      out.push({
+        id: r.id,
+        name: r.name,
+        url: r.url,
+        healthStatus: r.healthStatus,
+        lastError: r.lastError,
+        consecutiveFailures: r.consecutiveFailures,
+        downSince,
+        changed: r.toolRows.filter((t) => t.status === 'changed').map((t) => t.name).sort(),
+        pending: r.toolRows.filter((t) => t.status === 'pending').map((t) => t.name).sort(),
+        endpoints: [...new Set(r.bindings.map((b) => b.endpoint.name))].sort(),
+      });
+    }
+    return out;
   }
 
   private async backupInput(now: Date): Promise<BackupIn> {
