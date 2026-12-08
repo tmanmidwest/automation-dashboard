@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
-import type { GatewayCallersView, GatewayClientView, GatewayGrantInput, GatewayGrantView, SessionUser } from '@cerebro/shared';
+import type { GatewayCallersView, GatewayClientView, GatewayConnectionView, GatewayDisconnectInput, GatewayGrantInput, GatewayGrantView, SessionUser } from '@cerebro/shared';
 import { CurrentUser, RequirePermissions, SessionOnly } from '../auth/decorators';
 import { AuditService } from '../logging/audit.service';
 import { GatewayAccessService } from './gateway-access.service';
@@ -67,6 +67,24 @@ export class GatewayCallersController {
     const c = await this.access.setClientStatus(id, 'denied', user);
     await this.audit.record({ actorId: user.id, actorEmail: user.email, action: 'gateway.client_denied', target: c.clientId, meta: { name: c.name, source: c.source } }).catch(() => undefined);
     return c;
+  }
+
+  /** Apps that can call this endpoint right now (endpoint page → Callers). */
+  @Get('endpoints/:id/connections')
+  @RequirePermissions('gateway:read')
+  connections(@Param('id') id: string): Promise<GatewayConnectionView[]> {
+    return this.access.connections(id);
+  }
+
+  /** Cut one of them off at once. */
+  @Post('endpoints/:id/connections/disconnect')
+  @RequirePermissions('gateway:manage')
+  async disconnect(@Param('id') id: string, @Body() body: GatewayDisconnectInput, @CurrentUser() user: SessionUser): Promise<{ ok: true }> {
+    const r = await this.access.disconnect(id, body, user);
+    await this.audit
+      .record({ actorId: user.id, actorEmail: user.email, action: 'gateway.connection_disconnected', target: id, meta: { kind: body?.kind, app: r.label, userId: body?.userId, resource: body?.resource } })
+      .catch(() => undefined);
+    return { ok: true };
   }
 
   @Put('tokens/:id/endpoints')

@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Check, ChevronRight, Copy, Loader2, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Check, ChevronRight, Copy, Loader2, Pencil, Plus, Search, X } from 'lucide-react';
 import type {
   GatewayBindingInput,
   GatewayBindingView,
-  GatewayCallPage,
   GatewayEndpointInput,
   GatewayEndpointView,
-  GatewayGrantView,
   GatewayHealthStatus,
   GatewayHiddenReason,
   GatewayNaming,
@@ -20,12 +18,10 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
-import { Sheet } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
-import { ago, panelCls, rowCls, sectionTitleCls, selectCls, stripCls } from './ui';
-import { CallRow } from './ActivityTab';
+import { panelCls, rowCls, sectionTitleCls, selectCls, stripCls } from './ui';
 
-const HEALTH_DOT: Record<GatewayHealthStatus, string> = {
+export const HEALTH_DOT: Record<GatewayHealthStatus, string> = {
   up: 'bg-emerald-500',
   degraded: 'bg-amber-400',
   down: 'bg-red-500',
@@ -41,7 +37,7 @@ const HIDDEN_LABEL: Record<GatewayHiddenReason, string> = {
 };
 
 /** The endpoint's full URL: the server's APP_URL when set, else this browser's origin. */
-const fullUrl = (e: GatewayEndpointView) => e.url ?? `${window.location.origin}${e.path}`;
+export const fullUrl = (e: GatewayEndpointView) => e.url ?? `${window.location.origin}${e.path}`;
 
 export function EndpointsTab({ canManage, addNonce, onSummary }: {
   canManage: boolean;
@@ -50,7 +46,8 @@ export function EndpointsTab({ canManage, addNonce, onSummary }: {
 }) {
   const [endpoints, setEndpoints] = useState<GatewayEndpointView[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const open = (e: GatewayEndpointView) => navigate(`/gateway/endpoints/${e.slug}`);
   const [form, setForm] = useState<EndpointForm | null>(null);
   const [seenNonce] = useState(addNonce);
   useEffect(() => { if (addNonce !== seenNonce) setForm(NEW_ENDPOINT); }, [addNonce, seenNonce]);
@@ -68,8 +65,6 @@ export function EndpointsTab({ canManage, addNonce, onSummary }: {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { void load(); }, []);
 
-  const replace = (e: GatewayEndpointView) => setEndpoints((list) => (list ?? []).map((x) => (x.id === e.id ? e : x)));
-  const opened = openId ? endpoints?.find((e) => e.id === openId) ?? null : null;
 
   return (
     <div className="space-y-5">
@@ -87,7 +82,7 @@ export function EndpointsTab({ canManage, addNonce, onSummary }: {
         <div className={panelCls}>
           <div className={stripCls}>Endpoints</div>
           {endpoints.map((e) => (
-            <button key={e.id} type="button" onClick={() => setOpenId(e.id)} className={cn(rowCls, 'w-full text-left hover:bg-surface-strip/40 transition-colors')}>
+            <button key={e.id} type="button" onClick={() => open(e)} className={cn(rowCls, 'w-full text-left hover:bg-surface-strip/40 transition-colors')}>
               <span className={cn('h-2.5 w-2.5 rounded-full shrink-0', e.enabled ? HEALTH_DOT[e.health === 'unknown' ? 'up' : e.health] : 'bg-muted-foreground/40')}
                 title={!e.enabled ? 'Off' : e.health === 'down' ? 'Down: every upstream target is down' : e.health === 'degraded' ? 'Degraded: some targets are down or slow' : 'On'} />
               <div className="min-w-0 flex-1">
@@ -121,143 +116,20 @@ export function EndpointsTab({ canManage, addNonce, onSummary }: {
         </div>
       )}
 
-      {opened && (
-        <EndpointSheet
-          e={opened}
-          canManage={canManage}
-          onClose={() => setOpenId(null)}
-          onChanged={replace}
-          onEdit={() => setForm(toForm(opened))}
-          onDeleted={() => { setOpenId(null); void load(); }}
-        />
-      )}
-
       <EndpointFormDialog
         form={form}
         setForm={setForm}
         onSaved={(e, created) => {
           setForm(null);
-          if (created) {
-            setEndpoints((list) => [...(list ?? []), e]);
-            onSummary({ endpoints: (endpoints?.length ?? 0) + 1 });
-            setOpenId(e.id);
-          } else replace(e);
+          if (created) open(e);
+          else void load();
         }}
       />
     </div>
   );
 }
 
-// ── Side panel ──────────────────────────────────────────────────────
-
-function EndpointSheet({ e, canManage, onClose, onChanged, onEdit, onDeleted }: {
-  e: GatewayEndpointView;
-  canManage: boolean;
-  onClose: () => void;
-  onChanged: (e: GatewayEndpointView) => void;
-  onEdit: () => void;
-  onDeleted: () => void;
-}) {
-  const [busy, setBusy] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [tools, setTools] = useState<GatewayResolvedTool[] | null>(null);
-  const [targets, setTargets] = useState<GatewayTargetView[]>([]);
-  const [calls, setCalls] = useState<GatewayCallPage | null>(null);
-  const [grants, setGrants] = useState<GatewayGrantView[] | null>(null);
-
-  async function run<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
-    setBusy(key); setErr(null);
-    try { return await fn(); }
-    catch (x) { setErr(x instanceof ApiError ? x.message : 'That did not work.'); return undefined; }
-    finally { setBusy(null); }
-  }
-  const loadTools = () => api.get<GatewayResolvedTool[]>(`/api/gateway/endpoints/${e.id}/tools`).then(setTools).catch(() => setTools([]));
-
-  useEffect(() => {
-    void loadTools();
-    api.get<GatewayTargetView[]>('/api/gateway/targets').then(setTargets).catch(() => undefined);
-    api.get<GatewayCallPage>(`/api/gateway/calls?endpointId=${e.id}&limit=8`).then(setCalls).catch(() => undefined);
-    api.get<GatewayGrantView[]>(`/api/gateway/grants?endpointId=${e.id}`).then((g) => setGrants(g.filter((x) => x.active))).catch(() => setGrants([]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [e.id]);
-
-  const changed = async (p: Promise<GatewayEndpointView>) => { onChanged(await p); await loadTools(); };
-  const addBinding = (body: GatewayBindingInput) => run('add', () => changed(api.post(`/api/gateway/endpoints/${e.id}/bindings`, body)));
-  const updateBinding = (b: GatewayBindingView, body: Partial<GatewayBindingInput>) =>
-    run(`b:${b.id}`, () => changed(api.put(`/api/gateway/endpoints/${e.id}/bindings/${b.id}`, body)));
-  const removeBinding = (b: GatewayBindingView) => {
-    if (!confirm(`Take "${b.targetName}" off this endpoint? Its tool settings here are removed too.`)) return;
-    void run(`b:${b.id}`, () => changed(api.delete(`/api/gateway/endpoints/${e.id}/bindings/${b.id}`)));
-  };
-  const saveTools = (inputs: GatewayToolSettingInput[], key: string) =>
-    run(key, async () => setTools(await api.put<GatewayResolvedTool[]>(`/api/gateway/endpoints/${e.id}/tools`, inputs)));
-  const toggleEnabled = () => run('enabled', () => changed(api.put(`/api/gateway/endpoints/${e.id}`, { enabled: !e.enabled })));
-  const remove = () => {
-    if (!confirm(`Delete the endpoint "${e.name}"? Clients connected to ${e.path} stop working.`)) return;
-    void run('delete', async () => { await api.delete(`/api/gateway/endpoints/${e.id}`); onDeleted(); });
-  };
-
-  return (
-    <Sheet open onClose={onClose} title={e.name} description={e.description ?? e.path}>
-      <div className="space-y-6">
-        {err && <p className="text-sm text-destructive">{err}</p>}
-        <ConnectSection e={e} />
-        <TargetsSection e={e} targets={targets} canManage={canManage} busy={busy} onAdd={addBinding} onUpdate={updateBinding} onRemove={removeBinding} />
-        <ToolsSection e={e} tools={tools} canManage={canManage} busy={busy} onSave={saveTools} />
-        <section className="space-y-2">
-          <div className="flex items-center justify-between">
-            <h3 className={sectionTitleCls}>Who can use it</h3>
-            <Link to="/gateway?tab=callers" className="text-xs text-primary hover:underline">Manage grants</Link>
-          </div>
-          {grants === null ? (
-            <p className="text-xs text-muted-foreground">Loading…</p>
-          ) : grants.length === 0 ? (
-            <p className="text-sm text-amber-300">Nobody has a grant on this endpoint yet, so nobody can use it.</p>
-          ) : (
-            <div className="rounded-xl border border-surface-border divide-y divide-surface-border/60">
-              {grants.map((g) => (
-                <div key={g.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-                  <span className="min-w-0 flex-1 truncate">{g.principalLabel} <span className="text-xs text-muted-foreground">{g.principalDetail}</span></span>
-                  <span className={cn('rounded px-1.5 py-0.5 text-[11px]', g.access === 'read' ? 'bg-emerald-500/10 text-emerald-300' : 'bg-sky-500/10 text-sky-300')}>{g.access === 'read' ? 'Read-only' : 'Full'}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <SettingsSection e={e} />
-
-        <section className="space-y-2">
-          <div className="flex items-center justify-between">
-            <h3 className={sectionTitleCls}>Recent calls</h3>
-            <Link to={`/gateway?tab=activity&endpoint=${e.id}`} className="text-xs text-primary hover:underline">All activity</Link>
-          </div>
-          {calls === null ? (
-            <p className="text-xs text-muted-foreground">Loading…</p>
-          ) : calls.items.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No calls yet.</p>
-          ) : (
-            <div className="rounded-xl border border-surface-border divide-y divide-surface-border/60">
-              {calls.items.map((c) => <CallRow key={c.id} c={c} compact />)}
-            </div>
-          )}
-        </section>
-
-        {canManage && (
-          <section className="flex flex-wrap gap-2 pt-2 border-t border-surface-border">
-            <Button variant="outline" onClick={onEdit}><Pencil className="h-4 w-4" /> Edit settings</Button>
-            <Button variant="outline" onClick={toggleEnabled} disabled={busy === 'enabled'}>{e.enabled ? 'Turn off' : 'Turn on'}</Button>
-            {!e.builtIn && (
-              <Button variant="outline" className="text-red-400" onClick={remove} disabled={busy === 'delete'}><Trash2 className="h-4 w-4" /> Delete</Button>
-            )}
-          </section>
-        )}
-      </div>
-    </Sheet>
-  );
-}
-
-function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -297,7 +169,7 @@ function snippet(client: Client, e: GatewayEndpointView): string {
   }
 }
 
-function ConnectSection({ e }: { e: GatewayEndpointView }) {
+export function ConnectSection({ e }: { e: GatewayEndpointView }) {
   const [client, setClient] = useState<Client>('claude-ai');
   const url = fullUrl(e);
   const text = snippet(client, e);
@@ -339,7 +211,7 @@ function ConnectSection({ e }: { e: GatewayEndpointView }) {
   );
 }
 
-function TargetsSection({ e, targets, canManage, busy, onAdd, onUpdate, onRemove }: {
+export function TargetsSection({ e, targets, canManage, busy, onAdd, onUpdate, onRemove }: {
   e: GatewayEndpointView;
   targets: GatewayTargetView[];
   canManage: boolean;
@@ -423,7 +295,7 @@ function TargetsSection({ e, targets, canManage, busy, onAdd, onUpdate, onRemove
   );
 }
 
-function ToolsSection({ e, tools, canManage, busy, onSave }: {
+export function ToolsSection({ e, tools, canManage, busy, onSave }: {
   e: GatewayEndpointView;
   tools: GatewayResolvedTool[] | null;
   canManage: boolean;
@@ -546,30 +418,9 @@ function ToolEditor({ t, busy, onSave, onCancel }: {
   );
 }
 
-function SettingsSection({ e }: { e: GatewayEndpointView }) {
-  return (
-    <section className="space-y-1.5">
-      <h3 className={sectionTitleCls}>Settings</h3>
-      <dl className="grid grid-cols-[auto,1fr] gap-x-4 gap-y-1 text-sm">
-        <dt className="text-muted-foreground">Tool names</dt>
-        <dd>{e.naming === 'prefixed' ? 'Prefixed with the target (prefix__tool)' : 'As the target names them'}</dd>
-        <dt className="text-muted-foreground">Writes</dt>
-        <dd>{e.confirmWrites ? 'Tools from other targets that change things need confirm: true' : 'No extra confirm for other targets'}</dd>
-        <dt className="text-muted-foreground">Rate limit</dt>
-        <dd>{e.rateLimitPerMin ? `${e.rateLimitPerMin} calls a minute per caller` : 'None'}</dd>
-        <dt className="text-muted-foreground">Largest result</dt>
-        <dd>{e.maxResultBytes.toLocaleString()} bytes</dd>
-        {e.instructions && (<><dt className="text-muted-foreground">Instructions</dt><dd className="whitespace-pre-wrap">{e.instructions}</dd></>)}
-        <dt className="text-muted-foreground">Last call</dt>
-        <dd>{ago(e.stats.lastCallAt)}</dd>
-      </dl>
-    </section>
-  );
-}
-
 // ── Create / edit dialog ────────────────────────────────────────────
 
-interface EndpointForm {
+export interface EndpointForm {
   id?: string;
   builtIn?: boolean;
   slug: string;
@@ -588,7 +439,7 @@ const NEW_ENDPOINT: EndpointForm = {
   slug: '', name: '', description: '', instructions: '', naming: 'prefixed', confirmWrites: true, rateLimitPerMin: '120', maxResultBytes: '200000', enabled: true,
 };
 
-function toForm(e: GatewayEndpointView): EndpointForm {
+export function toForm(e: GatewayEndpointView): EndpointForm {
   return {
     id: e.id, builtIn: e.builtIn, slug: e.slug, name: e.name, description: e.description ?? '', instructions: e.instructions ?? '',
     naming: e.naming, confirmWrites: e.confirmWrites, rateLimitPerMin: String(e.rateLimitPerMin), maxResultBytes: String(e.maxResultBytes),
@@ -598,7 +449,7 @@ function toForm(e: GatewayEndpointView): EndpointForm {
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 
-function EndpointFormDialog({ form, setForm, onSaved }: {
+export function EndpointFormDialog({ form, setForm, onSaved }: {
   form: EndpointForm | null;
   setForm: (f: EndpointForm | null) => void;
   onSaved: (e: GatewayEndpointView, created: boolean) => void;
@@ -610,11 +461,7 @@ function EndpointFormDialog({ form, setForm, onSaved }: {
   async function save() {
     if (!form) return;
     setSaving(true); setError(null);
-    const body: GatewayEndpointInput = {
-      slug: form.slug, name: form.name, description: form.description || null, instructions: form.instructions || null,
-      naming: form.naming, confirmWrites: form.confirmWrites, enabled: form.enabled,
-      rateLimitPerMin: Number(form.rateLimitPerMin), maxResultBytes: Number(form.maxResultBytes),
-    };
+    const body = formToBody(form);
     try {
       if (form.id) onSaved(await api.put<GatewayEndpointView>(`/api/gateway/endpoints/${form.id}`, body), false);
       else onSaved(await api.post<GatewayEndpointView>('/api/gateway/endpoints', body), true);
@@ -625,7 +472,6 @@ function EndpointFormDialog({ form, setForm, onSaved }: {
     }
   }
 
-  const origin = window.location.origin;
   return (
     <Dialog
       open={!!form}
@@ -641,56 +487,80 @@ function EndpointFormDialog({ form, setForm, onSaved }: {
     >
       {form && (
         <div className="space-y-4">
-          <div className="space-y-1.5">
-            <Label>Name</Label>
-            <Input value={form.name} placeholder="e.g. Home lab"
-              onChange={(ev) => setForm({ ...form, name: ev.target.value, slug: form.slugTouched ? form.slug : slugify(ev.target.value) })} />
-          </div>
-          <div className="space-y-1.5">
-            <Label>URL name</Label>
-            <Input value={form.slug} disabled={form.builtIn} onChange={(ev) => setForm({ ...form, slug: ev.target.value.toLowerCase(), slugTouched: true })} placeholder="home-lab" />
-            <p className="text-xs text-muted-foreground font-mono break-all">{origin}/gw/{form.slug || '…'}/mcp</p>
-            {form.id && !form.builtIn && <p className="text-xs text-amber-300">Changing it breaks clients connected to the old URL.</p>}
-          </div>
-          <div className="space-y-1.5">
-            <Label>Description</Label>
-            <Input value={form.description} onChange={(ev) => setForm({ ...form, description: ev.target.value })} placeholder="Optional" />
-          </div>
-          <div className="space-y-1.5">
-            <Label>Instructions for the model</Label>
-            <textarea className="w-full rounded-md border border-input bg-background/60 px-2 py-1.5 text-sm" rows={3} value={form.instructions}
-              onChange={(ev) => setForm({ ...form, instructions: ev.target.value })} placeholder="Optional. Sent to the client when it connects." />
-          </div>
-          <div className="space-y-1.5">
-            <Label>Tool names</Label>
-            <select className={selectCls} value={form.naming} onChange={(ev) => setForm({ ...form, naming: ev.target.value as GatewayNaming })}>
-              <option value="prefixed">Prefixed with the target (home__turn_on)</option>
-              <option value="bare">As the target names them (turn_on); duplicates hidden</option>
-            </select>
-          </div>
-          <label className="flex items-start gap-3 text-sm">
-            <input type="checkbox" className="h-4 w-4 mt-0.5" checked={form.confirmWrites} onChange={(ev) => setForm({ ...form, confirmWrites: ev.target.checked })} />
-            <span>Tools from other targets that aren&apos;t read-only need <code>confirm: true</code><br />
-              <span className="text-xs text-muted-foreground">Cerebro&apos;s own action tools always ask for it.</span></span>
-          </label>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label>Calls a minute per caller</Label>
-              <Input type="number" min={0} value={form.rateLimitPerMin} onChange={(ev) => setForm({ ...form, rateLimitPerMin: ev.target.value })} />
-              <p className="text-xs text-muted-foreground">0 = no limit</p>
-            </div>
-            <div className="space-y-1.5">
-              <Label>Largest result (bytes)</Label>
-              <Input type="number" min={1000} value={form.maxResultBytes} onChange={(ev) => setForm({ ...form, maxResultBytes: ev.target.value })} />
-            </div>
-          </div>
-          <label className="flex items-center gap-3 text-sm">
-            <input type="checkbox" className="h-4 w-4" checked={form.enabled} onChange={(ev) => setForm({ ...form, enabled: ev.target.checked })} />
-            On
-          </label>
+          <EndpointFields form={form} setForm={setForm} />
           {error && <p className="text-sm text-red-500">{error}</p>}
         </div>
       )}
     </Dialog>
+  );
+}
+
+export function formToBody(form: EndpointForm): GatewayEndpointInput {
+  return {
+    slug: form.slug, name: form.name, description: form.description || null, instructions: form.instructions || null,
+    naming: form.naming, confirmWrites: form.confirmWrites, enabled: form.enabled,
+    rateLimitPerMin: Number(form.rateLimitPerMin), maxResultBytes: Number(form.maxResultBytes),
+  };
+}
+
+/** The endpoint's own settings, shared by the New endpoint dialog and the endpoint page. */
+export function EndpointFields({ form, setForm, showEnabled = true }: {
+  form: EndpointForm;
+  setForm: (f: EndpointForm) => void;
+  showEnabled?: boolean;
+}) {
+  const origin = window.location.origin;
+  return (
+    <>
+      <div className="space-y-1.5">
+        <Label>Name</Label>
+        <Input value={form.name} placeholder="e.g. Home lab"
+          onChange={(ev) => setForm({ ...form, name: ev.target.value, slug: form.slugTouched ? form.slug : slugify(ev.target.value) })} />
+      </div>
+      <div className="space-y-1.5">
+        <Label>URL name</Label>
+        <Input value={form.slug} disabled={form.builtIn} onChange={(ev) => setForm({ ...form, slug: ev.target.value.toLowerCase(), slugTouched: true })} placeholder="home-lab" />
+        <p className="text-xs text-muted-foreground font-mono break-all">{origin}/gw/{form.slug || '…'}/mcp</p>
+        {form.id && !form.builtIn && <p className="text-xs text-amber-300">Changing it breaks clients connected to the old URL.</p>}
+      </div>
+      <div className="space-y-1.5">
+        <Label>Description</Label>
+        <Input value={form.description} onChange={(ev) => setForm({ ...form, description: ev.target.value })} placeholder="Optional" />
+      </div>
+      <div className="space-y-1.5">
+        <Label>Instructions for the model</Label>
+        <textarea className="w-full rounded-md border border-input bg-background/60 px-2 py-1.5 text-sm" rows={3} value={form.instructions}
+          onChange={(ev) => setForm({ ...form, instructions: ev.target.value })} placeholder="Optional. Sent to the client when it connects." />
+      </div>
+      <div className="space-y-1.5">
+        <Label>Tool names</Label>
+        <select className={selectCls} value={form.naming} onChange={(ev) => setForm({ ...form, naming: ev.target.value as GatewayNaming })}>
+          <option value="prefixed">Prefixed with the target (home__turn_on)</option>
+          <option value="bare">As the target names them (turn_on); duplicates hidden</option>
+        </select>
+      </div>
+      <label className="flex items-start gap-3 text-sm">
+        <input type="checkbox" className="h-4 w-4 mt-0.5" checked={form.confirmWrites} onChange={(ev) => setForm({ ...form, confirmWrites: ev.target.checked })} />
+        <span>Tools from other targets that aren&apos;t read-only need <code>confirm: true</code><br />
+          <span className="text-xs text-muted-foreground">Cerebro&apos;s own action tools always ask for it.</span></span>
+      </label>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label>Calls a minute per caller</Label>
+          <Input type="number" min={0} value={form.rateLimitPerMin} onChange={(ev) => setForm({ ...form, rateLimitPerMin: ev.target.value })} />
+          <p className="text-xs text-muted-foreground">0 = no limit</p>
+        </div>
+        <div className="space-y-1.5">
+          <Label>Largest result (bytes)</Label>
+          <Input type="number" min={1000} value={form.maxResultBytes} onChange={(ev) => setForm({ ...form, maxResultBytes: ev.target.value })} />
+        </div>
+      </div>
+      {showEnabled && (
+        <label className="flex items-center gap-3 text-sm">
+          <input type="checkbox" className="h-4 w-4" checked={form.enabled} onChange={(ev) => setForm({ ...form, enabled: ev.target.checked })} />
+          On
+        </label>
+      )}
+    </>
   );
 }

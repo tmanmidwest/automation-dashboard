@@ -519,6 +519,23 @@ model OAuthRefreshToken {
   @@index([clientId])
 }
 
+/// "Disconnect" for an OAuth sign-in (MCP Gateway → endpoint → Callers). Access tokens are
+/// stateless JWTs, so revoking the refresh token alone leaves the current one working for up
+/// to an hour: any access token for this user + client, bound to `resource` (a path such as
+/// /gw/<slug>/mcp; '' = every resource), issued before `before` is refused on its next use.
+model OAuthSignout {
+  id        String   @id @default(cuid())
+  userId    String
+  clientId  String
+  resource  String   @default("")
+  before    DateTime
+  createdBy String?
+  createdAt DateTime @default(now())
+
+  @@unique([userId, clientId, resource])
+  @@index([userId, clientId])
+}
+
 /// Non-secret application settings (SMTP host/port, OIDC issuer, feature flags...).
 /// Values are stored as JSON. Secret values live in the Secret table instead.
 model Setting {

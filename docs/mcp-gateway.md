@@ -311,7 +311,8 @@ target, outcome and tool; each endpoint shows calls, refusals and failures over 
 ### API
 
 - `GET /api/gateway/endpoints[/:id]`, `GET /api/gateway/endpoints/:id/tools`,
-  `GET /api/gateway/calls?endpointId&targetId&decision&tool&before&limit` (`gateway:read`)
+  `GET /api/gateway/calls?endpointId&targetId&decision&tool&caller&since&before&limit`,
+  `GET /api/gateway/endpoints/:id/stats` (last 24 hours: calls, refused, failed, median reply) (`gateway:read`)
 - `POST /api/gateway/endpoints`, `PUT|DELETE /api/gateway/endpoints/:id`,
   `POST /api/gateway/endpoints/:id/bindings`, `PUT|DELETE /api/gateway/endpoints/:id/bindings/:bindingId`,
   `PUT /api/gateway/endpoints/:id/tools` (array of per-tool settings; a setting back at the
@@ -319,6 +320,32 @@ target, outcome and tool; each endpoint shows calls, refusals and failures over 
 
 All session-only. Audit: `gateway.endpoint_create|update|delete`,
 `gateway.endpoint_target_add|update|remove`, `gateway.endpoint_tools`.
+
+### Endpoint page
+
+Clicking an endpoint on the Endpoints tab opens `/gateway/endpoints/<slug>`: a header (name,
+health, URL, on/off switch) and tabs **Overview** (24-hour numbers, recent calls, targets,
+connect snippets), **Tools** (tools and attached targets), **Callers** (connected apps and
+grants), **Activity** (this endpoint's call log: tool, caller, outcome and time range filters, a
+Live switch that refreshes every 5 s, rows expand to caller, address, sizes and the argument
+preview) and **Settings** (the endpoint's fields, Delete).
+
+**Connected apps** lists what can call the endpoint right now: OAuth sign-ins with a live
+refresh token bound to it (or bound to nothing, for people with a grant), API tokens that reach
+it, and machine clients with a grant. Each row shows who it acts for, when it connected and when
+it last called this endpoint. Its button cuts it off:
+
+- OAuth sign-in → **Disconnect**: revokes its refresh tokens for this endpoint and writes an
+  `OAuthSignout` row (user, client, resource, time). Access tokens are stateless JWTs, so the
+  bearer check refuses any token for that user + client + resource (or `''` = every resource)
+  issued before that time: the app is cut off on its next call, not after the token's hour, and
+  has to sign in again. Its sign-ins to other endpoints are untouched.
+- API token → **Revoke token** (everywhere: tokens are not per endpoint).
+- Machine client → **Remove access** (revokes its grant here).
+
+API: `GET /api/gateway/endpoints/:id/connections` (`gateway:read`),
+`POST /api/gateway/endpoints/:id/connections/disconnect` with the row's `ref`
+(`gateway:manage`). Audit `gateway.connection_disconnected`. Migration 0074 adds `OAuthSignout`.
 
 ### Connecting a client
 

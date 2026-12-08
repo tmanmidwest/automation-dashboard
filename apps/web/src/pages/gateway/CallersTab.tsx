@@ -142,7 +142,7 @@ export function CallersTab({ canManage, addNonce, onSummary }: {
             <span className="text-xs text-muted-foreground w-20 text-right tabular-nums">{g.lastUsedAt ? ago(g.lastUsedAt) : 'not used'}</span>
             {canManage && g.active && (
               <div className="flex gap-1">
-                <button type="button" title="Edit" className="p-1 text-muted-foreground hover:text-foreground" onClick={() => setForm(toForm(g))}><Pencil className="h-4 w-4" /></button>
+                <button type="button" title="Edit" className="p-1 text-muted-foreground hover:text-foreground" onClick={() => setForm(grantToForm(g))}><Pencil className="h-4 w-4" /></button>
                 <button type="button" title="Revoke" className="p-1 text-muted-foreground hover:text-red-400" disabled={busy === `g:${g.id}`}
                   onClick={() => { if (confirm(`Revoke ${g.principalLabel}'s access to ${g.endpointName}?`)) void run(`g:${g.id}`, () => api.delete(`/api/gateway/grants/${g.id}`)); }}>
                   <Ban className="h-4 w-4" />
@@ -231,7 +231,7 @@ export function newGrant(endpointId: string): GrantForm {
   return { endpointId, principalType: 'user', principalId: '', actAsUserId: '', access: 'full', toolAllow: '', toolDeny: '', rateLimitPerMin: '', expiresAt: '', note: '' };
 }
 
-function toForm(g: GatewayGrantView): GrantForm {
+export function grantToForm(g: GatewayGrantView): GrantForm {
   return {
     id: g.id, endpointId: g.endpointId, principalType: g.principalType, principalId: g.principalId, actAsUserId: g.actAsUserId ?? '',
     access: g.access, toolAllow: g.toolAllow.join(', '), toolDeny: g.toolDeny.join(', '),

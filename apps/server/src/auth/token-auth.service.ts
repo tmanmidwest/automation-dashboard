@@ -147,10 +147,33 @@ export class TokenAuthService {
       return null;
     }
 
+    const audience = resourcePath(claims.aud);
+    if (await this.signedOut(claims.sub, claims.client_id, audience, claims.iat)) {
+      this.logging.warn('auth', 'OAuth token rejected: this sign-in was disconnected by an admin. The app has to sign in again.', { clientId: claims.client_id, audience, ip });
+      return null;
+    }
+
     const scopes = claims.scope.split(' ').filter(Boolean) as Permission[];
     const permissions = owner.permissions.filter((p) => scopes.includes(p));
 
-    return { user: { ...owner, permissions }, oauthClientId: claims.client_id, audience: resourcePath(claims.aud) };
+    return { user: { ...owner, permissions }, oauthClientId: claims.client_id, audience };
+  }
+
+  /**
+   * Whether an admin disconnected this sign-in after the token was issued (OAuthSignout):
+   * a row for the token's own resource, or for every resource (''), dated after `iat`.
+   * A token with no `iat` predates any disconnect check and is refused once one exists.
+   */
+  private async signedOut(userId: string, clientId: string, audience: string | null, iat?: number): Promise<boolean> {
+    const rows = await this.prisma.oAuthSignout.findMany({
+      where: { userId, clientId, resource: { in: audience ? [audience, ''] : [''] } },
+      select: { before: true },
+    });
+    if (!rows.length) return false;
+    const issuedMs = typeof iat === 'number' ? iat * 1000 : 0;
+    // iat has one-second resolution: a token minted in the same second as the disconnect
+    // counts as before it (the new sign-in after a disconnect is always later than that).
+    return rows.some((r) => issuedMs < Math.floor(r.before.getTime() / 1000) * 1000 + 1000);
   }
 
   /**

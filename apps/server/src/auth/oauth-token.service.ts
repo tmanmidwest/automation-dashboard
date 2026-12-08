@@ -75,6 +75,8 @@ export interface AccessTokenClaims {
   scope: string; // space-delimited Permission strings
   client_id: string;
   aud?: string; // resource indicator (RFC 8707)
+  /** Issued-at, seconds since the epoch (set by jwt.sign). */
+  iat?: number;
 }
 
 /**
@@ -168,6 +170,7 @@ export class OAuthTokenService {
         scope: typeof claims.scope === 'string' ? claims.scope : '',
         client_id: claims.client_id,
         aud,
+        ...(typeof claims.iat === 'number' ? { iat: claims.iat } : {}),
       };
     } catch {
       return null; // bad signature, expired, wrong issuer, malformed — all "not our token"
