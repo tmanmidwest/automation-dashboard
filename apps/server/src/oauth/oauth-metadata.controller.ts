@@ -1,4 +1,5 @@
 import { Controller, Get, NotFoundException, Param, Req } from '@nestjs/common';
+import { cimdHosts } from './client-registration.service';
 import type { Request } from 'express';
 import { GRANTABLE_TOKEN_SCOPES } from '@cerebro/shared';
 import { Public } from '../auth/decorators';
@@ -38,7 +39,7 @@ export class OAuthMetadataController {
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       scopes_supported: SUPPORTED_SCOPES,
-      client_id_metadata_document_supported: true,
+      client_id_metadata_document_supported: cimdHosts().length > 0,
       // RFC 9207 `iss` on the redirect needs a fixed issuer, so only with APP_URL set.
       authorization_response_iss_parameter_supported: !!process.env.APP_URL,
     };

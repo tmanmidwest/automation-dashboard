@@ -22,8 +22,9 @@ export const GATEWAY_RESOURCE_PATH = /^\/gw\/[a-z0-9][a-z0-9-]{1,39}\/mcp$/;
  * own key, so the host only names which of this server's addresses the client used (APP_URL and
  * the public hostname behind a tunnel can differ).
  */
-export function resourcePath(resource: string | undefined | null): string | null {
-  if (!resource) return null;
+export function resourcePath(resource: unknown): string | null {
+  // Query and form values can arrive as arrays (?resource=a&resource=b): only a string counts.
+  if (typeof resource !== 'string' || !resource) return null;
   try {
     return trimTrailingSlashes(new URL(resource).pathname) || '/';
   } catch {

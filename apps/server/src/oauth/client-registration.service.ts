@@ -154,8 +154,8 @@ export class ClientRegistrationService {
   private async fetchMetadata(url: string): Promise<CimdDoc> {
     const u = new URL(url);
     if (u.hash || u.username || u.password) throw new Error('the client_id URL may not carry a fragment or credentials');
-    if (u.protocol !== 'https:' && !allowHttpForTests()) throw new Error('the client_id URL must use https');
-    const text = await fetchPublic(u, CIMD_TIMEOUT_MS, CIMD_MAX_BYTES);
+    const target = metadataFetchUrl(u);
+    const text = await fetchPublic(target, CIMD_TIMEOUT_MS, CIMD_MAX_BYTES);
     let json: Record<string, unknown>;
     try {
       json = JSON.parse(text) as Record<string, unknown>;
@@ -192,6 +192,32 @@ interface CimdDoc {
 }
 
 /** Test-only switch: allow http and private addresses for metadata documents. */
+/**
+ * Hosts whose client metadata documents Cerebro will fetch: OAUTH_CIMD_HOSTS (comma-separated
+ * `host` or `host:port`, exact match), default claude.ai. Apps on other hosts register through
+ * POST /oauth/register instead.
+ */
+export function cimdHosts(): string[] {
+  const raw = process.env.OAUTH_CIMD_HOSTS ?? 'claude.ai';
+  return raw.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+}
+
+/**
+ * The URL actually fetched for a client_id URL. Its host comes from the allowlist, not from the
+ * caller, so a client cannot point the fetch at any other machine; only the path and query
+ * are carried over. https only (http just for local tests).
+ */
+function metadataFetchUrl(u: URL): URL {
+  const host = cimdHosts().find((h) => h === u.host.toLowerCase());
+  if (!host) throw new Error(`metadata documents from ${u.host} are not accepted here (OAUTH_CIMD_HOSTS); the app can register instead`);
+  const scheme = u.protocol === 'http:' && allowHttpForTests() ? 'http' : 'https';
+  if (scheme === 'https' && u.protocol !== 'https:') throw new Error('the client_id URL must use https');
+  const target = new URL(`${scheme}://${host}/`);
+  target.pathname = u.pathname;
+  target.search = u.search;
+  return target;
+}
+
 function allowHttpForTests(): boolean {
   return process.env.OAUTH_CIMD_ALLOW_PRIVATE === '1';
 }

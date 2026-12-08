@@ -193,8 +193,10 @@ the public hostname behind the Cloudflare tunnel. All three are fixed here:
   `/.well-known/oauth-protected-resource/gw/<slug>/mcp` (RFC 9728 path form), whose `resource`
   is the endpoint URL, so the client asks for a token bound to that endpoint.
 - **Self-registration into an approval queue.** Client ID Metadata Documents (the `client_id`
-  is an HTTPS URL; Cerebro fetches it with a 5 s timeout and 64 KB cap, refuses private
-  addresses, and requires its `client_id` to equal the URL) and RFC 7591 registration at
+  is an HTTPS URL that Cerebro fetches; only from hosts in `OAUTH_CIMD_HOSTS`, default
+  `claude.ai`, exact host match, https, no redirects, 5 s timeout, 64 KB cap, private addresses
+  refused at connect time, and the document's `client_id` must equal the URL; other hosts are
+  refused without any fetch, so such apps use registration instead) and RFC 7591 registration at
   `POST /oauth/register` (10 per address per hour, at most 100 waiting). New clients are
   `pending`: an admin approves one on the consent screen ("Approve app and allow") or under
   **Callers**; a non-admin is told to ask one. Hosts in `OAUTH_TRUSTED_CLIENT_DOMAINS` are

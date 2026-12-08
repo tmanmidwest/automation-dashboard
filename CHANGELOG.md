@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default: each person, API token or machine client needs a grant on an endpoint, optionally
   read-only, limited to some tools, rate-limited or expiring. Sign-in tokens are bound to one
   endpoint. Existing admins keep full access to existing endpoints. Migration
-  `0070_gateway_callers`; new optional setting `OAUTH_TRUSTED_CLIENT_DOMAINS`.
+  `0070_gateway_callers`; new optional settings `OAUTH_TRUSTED_CLIENT_DOMAINS` and `OAUTH_CIMD_HOSTS`.
 - **MCP Gateway, part 2: endpoints** (MCP Gateway → **Endpoints**, docs/mcp-gateway.md). Create
   virtual MCP servers, each with its own URL (`/gw/<name>/mcp`), attach targets to them (Cerebro's
   own tools and any MCP server from the Targets tab), and pick which tools each one offers, under
