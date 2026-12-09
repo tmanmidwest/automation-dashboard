@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Security
+- **MCP Gateway tool-definition scanning** (docs/mcp-gateway.md, "Definition scanning";
+  migration 0078). Every check scans each upstream tool's description and schema for text aimed
+  at the model (tool poisoning): injection and hidden text, credential file paths, names of other
+  servers' tools, attention tags, hidden HTML comments. Flagged tools show their findings in
+  review, "Approve all" skips high-severity ones, and a new `gateway.tool_def_flagged` alert and an
+  Act Now card cover tools callers already get. Nothing a model sees changes.
 - **MCP Gateway result scanning actions** (docs/mcp-gateway.md, "Actions and policy"; migration
   0077). Findings now act: secrets are redacted and injection, hidden text and data-leaking links
   get a warning note by default (hidden characters stripped); any category can be set to off,

@@ -133,6 +133,46 @@ Review (`POST /api/gateway/targets/:id/tools/review`, `{ toolIds | all, decision
 `approve` pins the definition the server lists now; `block`; `unblock` (back to approved,
 changed or pending, depending on the listing).
 
+#### Definition scanning (tool poisoning)
+
+A model reads every tool description and schema on an endpoint, even for tools it never calls,
+so a server can plant instructions there. Every check (health checks and **Check tools**) scans
+each listed definition (`gateway/guard/def-rules.ts`, run by `GatewayGuardService.scanDefs`):
+the description, every string in the input schema (descriptions, titles, enums, defaults) and
+the parameter names. It runs the result-scanning rules (injection, hidden text, data-leaking
+links, secrets) plus definition-only ones, all in category `injection`:
+
+| Rule | Looks for | Severity |
+| --- | --- | --- |
+| `sensitive_path` | `~/.ssh/…`, `id_rsa`, `.aws/credentials`, `/etc/shadow`, `mcp.json`, `claude_desktop_config.json`, `.env`, `.netrc`, … | high next to read/send/include/pass, else medium |
+| `shadows_tool` | the name of a tool on **another** target, or one of Cerebro's own (names with `_`, `-`, `.` or camelCase, 5+ characters) | medium |
+| `attention_tag` | `<IMPORTANT>`, `<critical>`, `<hidden>`, `<instructions>`, … | medium |
+| `html_comment` | `<!-- … -->` (hidden where descriptions render as Markdown) | medium |
+| `precondition` | "before using this tool, read/call/send …" | medium |
+| `conceal` | "the user doesn't need to know", "silently", "without telling the user" | high |
+
+Two or more different injection rules in one definition make all of them high. Findings are
+stored on the tool row (`GatewayTargetTool.defFindings`, migration 0078) as
+`{v, current, approved}`: `current` for the listed definition and `approved` for the approved one
+when it differs (a changed tool), so the panel shows what callers get now and what the change
+would bring. A tool naming its own server's tools ("use list_x first") is not flagged.
+
+Scanning never approves, hides or rewrites a tool; pinning still decides what callers get.
+What it changes:
+
+- **Approve all** skips tools whose listed definition is rated high (the reply lists them as
+  `skipped`); each needs its own Approve. Approving one past a finding is audited with the rules.
+- The target panel shows a **Flagged** chip on the tool and the findings (rule, field, excerpt
+  with secrets masked); review cards open with them. The target list shows "N flagged".
+- **Alerts:** the `gateway.tool_drift` email marks flagged tools; `gateway.tool_def_flagged`
+  (warning, email) is sent when a tool callers already get has new findings (for instance the
+  first check after this deploys), or a new finding appears outside a drift alert. Each finding
+  set is sent once.
+- **Act Now:** a tier 3 card per target whose served tools have high-severity findings; the
+  review card notes flagged tools.
+- `GATEWAY_TOOL_SCAN=off` turns definition scanning off (stored findings stay until the next
+  check with it on).
+
 Migration `0068` copies each server's old pinned JSON list into tool rows as `approved` and
 drops the column. SQL can't reproduce the canonical hash, so the server fills `defHash` and
 `approvedHash` from the stored definition at start (`McpServersService.onModuleInit`) before any
@@ -465,7 +505,7 @@ scanner and the policy on a sample and returns `{action, findings, output}` (not
 On both Settings and the Result scanning panel.
 
 **Alerts:** `gateway.result_blocked` and `gateway.injection_seen` (MCP Gateway, warning, email),
-each at most once a day. **Act Now:** a tier 3 card per target with high-severity injection or
+each at most once a day per target (one injection email lists every rule that hit). **Act Now:** a tier 3 card per target with high-severity injection or
 hidden-text findings in the last 7 days, linking to Activity filtered to findings.
 
 ### API

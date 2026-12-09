@@ -10,6 +10,7 @@ import {
   type Permission,
   type SessionUser,
 } from '@cerebro/shared';
+import { readDefFindings } from '../gateway/guard/def-rules';
 import { PrismaService } from '../prisma/prisma.service';
 import { OsUpdatesService } from '../os-updates/os-updates.service';
 import { TopologyService } from '../topology/topology.service';
@@ -263,7 +264,7 @@ export class ActNowService {
     const rows = await this.prisma.mcpServer.findMany({
       where: { enabled: true },
       include: {
-        toolRows: { where: { status: { in: ['changed', 'pending'] } }, select: { name: true, status: true } },
+        toolRows: { where: { status: { in: ['changed', 'pending', 'approved'] } }, select: { name: true, status: true, defFindings: true, defHash: true, approvedHash: true } },
         bindings: { where: { enabled: true }, select: { endpoint: { select: { name: true } } } },
       },
     });
@@ -290,6 +291,16 @@ export class ActNowService {
         pending: r.toolRows.filter((t) => t.status === 'pending').map((t) => t.name).sort(),
         endpoints: [...new Set(r.bindings.map((b) => b.endpoint.name))].sort(),
         injection: await this.injectionFor(r.id),
+        flagged: r.toolRows.flatMap((t): NonNullable<GatewayTargetIn['flagged']> => {
+          const scan = readDefFindings(t.defFindings);
+          if (!scan) return [];
+          const served = t.status === 'pending' ? [] : t.approvedHash === t.defHash ? scan.current : (scan.approved ?? []);
+          const high = served.filter((f) => f.severity === 'high');
+          const cur = scan.current.filter((f) => f.severity !== 'low');
+          if (high.length) return [{ name: t.name, served: true, severity: 'high' as const, rules: [...new Set(high.map((f) => f.ruleId))], excerpt: high[0].excerpt }];
+          if (t.status !== 'approved' && cur.length) return [{ name: t.name, served: false, severity: cur.some((f) => f.severity === 'high') ? ('high' as const) : ('medium' as const), rules: [...new Set(cur.map((f) => f.ruleId))], excerpt: cur[0].excerpt }];
+          return [];
+        }),
       });
     }
     return out;

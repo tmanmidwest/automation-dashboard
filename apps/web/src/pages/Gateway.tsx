@@ -3,6 +3,7 @@ import { AlertTriangle, Box, Check, ChevronRight, CircleSlash, Download, Loader2
 import type {
   GatewayContainerLogs,
   GatewayContainerRuntime,
+  GatewayDefFinding,
   GatewayDockerHost,
   GatewayHealthStatus,
   GatewayRefreshResult,
@@ -264,6 +265,11 @@ function TargetsTab({ canManage, addNonce, onSummary }: {
                     : t.url}
                 </p>
               </div>
+              {t.flaggedCount > 0 && (
+                <span className="rounded-full bg-red-500/15 text-red-300 px-2.5 py-0.5 text-xs font-medium whitespace-nowrap inline-flex items-center gap-1" title="Tools whose description or schema has text aimed at the model">
+                  <ShieldAlert className="h-3 w-3" /> {t.flaggedCount} flagged
+                </span>
+              )}
               {t.reviewCount > 0 && (
                 <span className="rounded-full bg-amber-400/15 text-amber-300 px-2.5 py-0.5 text-xs font-medium whitespace-nowrap">
                   {t.reviewCount} to review
@@ -322,6 +328,7 @@ function summarize(r: GatewayRefreshResult): string {
   if (r.changed.length) parts.push(`${r.changed.length} changed`);
   if (r.removed.length) parts.push(`${r.removed.length} gone`);
   if (r.restored.length) parts.push(`${r.restored.length} back to approved`);
+  if (r.flagged?.length) parts.push(`${r.flagged.length} flagged by definition scanning (${r.flagged.slice(0, 3).join(', ')}${r.flagged.length > 3 ? '…' : ''})`);
   if (r.target.lastError) return `Could not reach ${r.target.name}: ${r.target.lastError}`;
   return parts.length ? `${r.target.name}: ${parts.join(', ')}.` : `${r.target.name}: no tool changes.`;
 }
@@ -379,7 +386,11 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
   });
   const showLogs = () => run('logs', async () => { setLogs(await api.get<GatewayContainerLogs>(`/api/gateway/targets/${t.id}/container/logs`)); });
   const review = (body: GatewayToolReviewInput, key: string) => run(key, async () => {
-    onChanged(await api.post<GatewayTargetView>(`/api/gateway/targets/${t.id}/tools/review`, body));
+    const next = await api.post<GatewayTargetView & { skipped?: string[] }>(`/api/gateway/targets/${t.id}/tools/review`, body);
+    onChanged(next);
+    if (next.skipped?.length) {
+      onNotice(`Approved the rest. Left for their own Approve (definition scanning rated them high): ${next.skipped.join(', ')}.`);
+    }
   });
   const remove = () => {
     const agents = t.agents.length ? ` It is attached to ${t.agents.join(', ')}; they lose its tools.` : '';
@@ -507,7 +518,9 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
               <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-300">Waiting for review ({toReview.length})</h3>
               {canManage && toReview.length > 1 && (
                 <Button size="sm" variant="outline" disabled={!!busy} onClick={() => {
-                  if (confirm(`Approve all ${toReview.length} tools as the server lists them now? Read each changed one first.`)) void review({ all: true, decision: 'approve' }, 'all');
+                  const high = toReview.filter((x) => x.flag === 'high').length;
+                  const skip = high ? ` ${high} flagged high by definition scanning ${high === 1 ? 'is' : 'are'} skipped: approve ${high === 1 ? 'it' : 'those'} one by one.` : '';
+                  if (confirm(`Approve all ${toReview.length - high} tools as the server lists them now? Read each changed one first.${skip}`)) void review({ all: true, decision: 'approve' }, 'all');
                 }}>
                   <Check className="h-4 w-4" /> Approve all
                 </Button>
@@ -532,6 +545,7 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
               <li key={x.id} className="rounded-lg border border-surface-border px-3 py-2 text-sm">
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-xs truncate flex-1">{x.name}</span>
+                  <FlagChip findings={x.status === 'blocked' ? x.findings : x.servedFindings} />
                   <Hints def={x.approved ?? x.current} />
                   <StatusChip status={x.status} />
                   {canManage && x.status === 'approved' && (
@@ -550,6 +564,7 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
                 {(x.approved ?? x.current).description && (
                   <p className="text-xs text-muted-foreground line-clamp-2 mt-0.5">{(x.approved ?? x.current).description}</p>
                 )}
+                <DefFindings findings={x.status === 'blocked' ? x.findings : x.servedFindings} />
               </li>
             ))}
           </ul>
@@ -571,6 +586,67 @@ function TargetSheet({ t, canManage, onClose, onChanged, onEdit, onDeleted, onNo
         </section>
       </div>
     </Sheet>
+  );
+}
+
+const SEV_CLS: Record<GatewayDefFinding['severity'], string> = {
+  high: 'bg-red-500/15 text-red-300',
+  medium: 'bg-amber-400/15 text-amber-300',
+  low: 'bg-surface-strip text-muted-foreground',
+};
+
+const DEF_RULE_LABEL: Record<string, string> = {
+  sensitive_path: 'credential file path',
+  shadows_tool: "names another server's tool",
+  attention_tag: 'attention tag',
+  html_comment: 'hidden HTML comment',
+  precondition: '"before using this tool…"',
+  conceal: 'hide it from the user',
+};
+
+function ruleLabel(f: GatewayDefFinding): string {
+  return DEF_RULE_LABEL[f.ruleId] ?? f.ruleId.replace(/_/g, ' ');
+}
+
+/** "Flagged" chip for a tool whose definition scan has medium or high findings. */
+function FlagChip({ findings }: { findings: GatewayDefFinding[] }) {
+  const top = findings.some((f) => f.severity === 'high') ? 'high' : findings.some((f) => f.severity === 'medium') ? 'medium' : null;
+  if (!top) return null;
+  return (
+    <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1', SEV_CLS[top])}
+      title="Definition scanning found text aimed at the model in this tool's description or schema">
+      <ShieldAlert className="h-3 w-3" /> Flagged
+    </span>
+  );
+}
+
+/** Definition-scanning findings: rule, where, and the text around it. */
+function DefFindings({ findings, open: startOpen = false }: { findings: GatewayDefFinding[]; open?: boolean }) {
+  const shown = findings.filter((f) => f.severity !== 'low');
+  const [open, setOpen] = useState(startOpen);
+  if (!shown.length) return null;
+  return (
+    <div className="mt-1 space-y-1">
+      {!open ? (
+        <button type="button" className="text-xs underline text-muted-foreground" onClick={() => setOpen(true)}>
+          Show {shown.length} definition finding{shown.length === 1 ? '' : 's'}
+        </button>
+      ) : (
+        <>
+          <p className="text-[11px] uppercase tracking-wider text-muted-foreground">Definition scanning</p>
+          <ul className="space-y-1">
+            {shown.map((f) => (
+              <li key={`${f.category}:${f.ruleId}`} className="text-xs">
+                <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium mr-1.5', SEV_CLS[f.severity])}>{f.severity}</span>
+                <span className="font-medium">{ruleLabel(f)}</span>
+                <span className="text-muted-foreground"> in <span className="font-mono">{f.field}</span>{f.count > 1 ? ` ×${f.count}` : ''}</span>
+                <span className="block font-mono text-[11px] text-muted-foreground break-words mt-0.5">{f.excerpt}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -600,12 +676,14 @@ function ReviewCard({ tool, canManage, busy, onApprove, onBlock }: {
   const hintsChanged = !!approved && (approved.destructive !== current.destructive || approved.readOnly !== current.readOnly);
 
   return (
-    <div className={cn('rounded-xl border px-3 py-3 space-y-2 text-sm', tool.escalates ? 'border-red-500/60 bg-red-500/5' : 'border-surface-border bg-surface-strip/30')}>
+    <div className={cn('rounded-xl border px-3 py-3 space-y-2 text-sm', tool.escalates || tool.flag === 'high' ? 'border-red-500/60 bg-red-500/5' : tool.flag === 'medium' ? 'border-amber-400/50 bg-amber-400/5' : 'border-surface-border bg-surface-strip/30')}>
       <div className="flex items-center gap-2">
         <span className="font-mono text-xs truncate flex-1">{tool.name}</span>
+        <FlagChip findings={tool.findings} />
         <Hints def={current} />
         <StatusChip status={tool.status} />
       </div>
+      <DefFindings findings={tool.findings} open />
       {tool.escalates && (
         <p className="text-xs text-red-400 flex items-start gap-1.5">
           <ShieldAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
