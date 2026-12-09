@@ -315,9 +315,43 @@ Every `tools/list` and `tools/call` (and every refused request) writes a `Gatewa
 (principal type and id, user, OAuth client, IP, user agent), what (endpoint, target, exposed and
 upstream tool name), outcome (`allowed`, `denied` with a reason, `error` with the message),
 latency and sizes. Results are never stored; arguments only as a 2 KB preview with keys like
-`password`, `token`, `secret`, `apiKey` (and the tool's `redactKeys`) replaced by `[redacted]`.
+`password`, `token`, `secret`, `apiKey` (and the tool's `redactKeys`) replaced by `[redacted]`,
+and secrets in any value removed too (see Call log privacy below).
 Rows older than the retention setting (default 90 days, 1 to 730, `GET|PUT /api/gateway/settings`, changed with the "change" link on the Activity tab; audit `gateway.settings_update`) are deleted nightly at 3:30. The **Activity** tab filters by endpoint,
 target, outcome and tool; each endpoint shows calls, refusals and failures over 24 hours.
+
+### Call log privacy
+
+Before a row is written, its argument preview and message are scrubbed by the shared secret
+detector (`gateway/guard/secret-rules.ts`, used through `GatewayRedactor`). Each match becomes
+`[redacted:<type>]`, shown in Activity as a small lock chip; the row keeps a count
+(`redactions`) and the version it was scrubbed with (`redactVersion`).
+
+- **Always removed:** known token formats (GitHub, GitLab, Slack tokens and webhooks, Stripe,
+  OpenAI, Anthropic, Google API keys, AWS access keys, npm, Docker Hub, JWTs, PEM private keys);
+  the value part of `password=…`, `client_secret: …`, `Bearer …`, `https://user:pw@host` and
+  `?api_key=…` style query parameters; any value of 8+ characters held in Cerebro's vault,
+  including the secret fields inside JSON values (OAuth access and refresh tokens, a typed
+  credential's password) but not names such as username or host. Vault matching uses keyed
+  digests (`SecretsService.redactionDigests`), so no plaintext leaves the vault service.
+- **Personal data, each a switch** (`redactPii` in `GET|PUT /api/gateway/settings`): card numbers
+  (15–16 digits, Luhn-checked; default on), US SSNs (default on), phone numbers and email
+  addresses (default off).
+- **Where else:** gateway warnings in the server log ("tool … failed: …") and the audit entries
+  for Cerebro actions run through the gateway get the same scrub. If scrubbing ever fails, the
+  preview and message are not stored at all.
+- **Stored rows:** `redactVersion` = rule set × 16 + the personal-data switches. A nightly job at
+  3:45 (after the retention cleanup) re-scrubs every row stamped with another version, 1,000 at
+  a time (about 5,000 rows a second). Changing a switch or upgrading the rule set therefore
+  cleans the history too; turning a switch off cannot bring back what was removed.
+  `GET /api/gateway/settings/privacy` shows the rule set, rows waiting and the last run;
+  `POST /api/gateway/settings/privacy/rescrub` (`gateway:manage`, audit
+  `gateway.call_log_rescrub`) runs it now. Both are on the Activity tab's **Call log privacy**
+  panel.
+- Long argument strings are cut at the end of the token that crosses 200 characters (at most
+  400), so a secret is never split in two before it is scrubbed.
+
+Bump `SECRET_RULES_VERSION` whenever a rule is added or changed.
 
 ### API
 

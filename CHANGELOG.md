@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Security
+- **MCP Gateway call log privacy** (docs/mcp-gateway.md, "Call log privacy"; migration 0075).
+  Secrets are now removed from every value the gateway stores about a call, not only from
+  secret-named keys: token formats (GitHub, AWS, Slack, Stripe, OpenAI, Anthropic, Google, JWTs,
+  private keys), `password=` / `Bearer` / URL credentials, and any value held in Cerebro's vault.
+  Card numbers and SSNs are removed too (phone numbers and emails are switches, off by default).
+  The same scrub covers gateway warnings in the server log and gateway audit entries. Stored calls
+  are re-scrubbed nightly and with **Re-scrub now** on the Activity tab's Call log privacy panel.
 ### Changed
 - **Smaller MCP replies.** `list_monitors` no longer includes each monitor's last 50 checks (about
   93% of the reply: 145 KB for 14 monitors, now about 6 KB); `get_monitor` still has them for one

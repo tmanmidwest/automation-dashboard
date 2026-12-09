@@ -13,6 +13,7 @@ import { GatewayEndpointsService, type RuntimeTool } from './gateway-endpoints.s
 import { argsPreview, grantHides, MinuteLimiter } from './tool-resolution';
 import { GatewayAccessService } from './gateway-access.service';
 import { McpServerFactory } from '../mcp/mcp-server.factory';
+import { GatewayRedactor } from './guard/gateway-redactor.service';
 
 type ToolResult = { content: { type: string; text?: string; [k: string]: unknown }[]; isError?: boolean; structuredContent?: unknown };
 
@@ -55,6 +56,7 @@ export class GatewayMcpController {
     private readonly audit: AuditService,
     private readonly logging: LoggingService,
     private readonly legacy: McpServerFactory,
+    private readonly redactor: GatewayRedactor,
   ) {}
 
   @All('gw/:slug/mcp')
@@ -206,7 +208,10 @@ export class GatewayMcpController {
         const message = err instanceof Error ? err.message : String(err);
         const unavailable = err instanceof TargetUnavailableError;
         await this.log(ctx, { ...base, ...extra, decision: 'error', ...(unavailable ? { denyReason: 'target_unavailable' } : {}), errorText: message.slice(0, 1000), latencyMs: Date.now() - started });
-        if (!unavailable) this.logging.warn('gateway', `tool ${name} on /gw/${endpoint.slug}/mcp failed: ${message}`, { user: ctx.user.email });
+        if (!unavailable) {
+          const scrubbed = await this.redactor.scrubber().then((sc) => sc.text(message)).catch(() => '[message not shown: redaction failed]');
+          this.logging.warn('gateway', `tool ${name} on /gw/${endpoint.slug}/mcp failed: ${scrubbed}`, { user: ctx.user.email });
+        }
         return { isError: true, content: [{ type: 'text', text: `Error: ${message}` }] };
       }
     });
@@ -230,13 +235,15 @@ export class GatewayMcpController {
       const meta: Record<string, unknown> = { ...(parsed.data as Record<string, unknown>) };
       for (const key of t.redactKeys ?? []) delete meta[key];
       const target = String(meta.resourceId ?? meta.monitorId ?? meta.ruleId ?? meta.operationId ?? meta.jobId ?? meta.instanceId ?? meta.deploymentId ?? meta.appId ?? '');
+      // Secrets in argument values (not only under secret-named keys) stay out of the audit trail.
+      const safeMeta = await this.redactor.scrubber().then((sc) => sc.deep(meta)).catch(() => ({ arguments: '[not stored: redaction failed]' }));
       await this.audit
         .record({
           actorId: ctx.user.id,
           actorEmail: ctx.user.email,
           action: `mcp.${t.name}`,
           target: target || null,
-          meta: { ...meta, via: 'gateway', endpoint: ctx.endpoint.slug, tokenId: ctx.tokenId, oauthClientId: ctx.clientId },
+          meta: { ...safeMeta, via: 'gateway', endpoint: ctx.endpoint.slug, tokenId: ctx.tokenId, oauthClientId: ctx.clientId },
         })
         .catch(() => undefined);
     }
