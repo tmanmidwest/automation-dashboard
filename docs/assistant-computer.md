@@ -34,7 +34,9 @@ Status: **Shipped and in `main`.** Phases 1–4 are built, and the later additio
 > has a **Test** card that chats with the saved agent (saving starts a new test conversation),
 > and ⌘K questions now also work while already on the Computer page.
 
-> **External MCP servers — what shipped.** Settings → MCP Servers registers Streamable HTTP MCP
+> **External MCP servers — what shipped.** (These are now MCP Gateway targets: see
+> [mcp-gateway.md](mcp-gateway.md). Settings → MCP Servers redirects there, and tool pinning
+> became per-tool review with old and new definitions side by side.) Settings → MCP Servers registered Streamable HTTP MCP
 > servers (`McpServer` table, migration `0045`) with auth none / bearer / custom header; the
 > credential lives in the vault as `mcp.<id>.credential`. **Refresh tools** connects
 > (`McpServersService`, SDK client, pooled sessions, 15 s list / 60 s call timeouts) and **pins**

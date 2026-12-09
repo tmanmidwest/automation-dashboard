@@ -135,7 +135,7 @@ export function OAuthClients() {
     <>
       <PageHeader
         title="OAuth Clients"
-        description="Register MCP/API clients that connect via the OAuth flow instead of a static token."
+        description="OAuth clients registered by hand. MCP apps such as Claude register themselves when they sign in; approve those under MCP Gateway → Callers."
       />
 
       {err && !creating && (

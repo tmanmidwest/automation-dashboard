@@ -12,8 +12,8 @@ watches **machine health and OS updates** through a small agent, and gives you
 **agent-brokered remote access** to any box with no inbound firewall rules.
 
 > Cerebro is well past its skeleton phase: authentication + RBAC, an encrypted
-> secrets vault, a unified event timeline, monitors, automations, a public API +
-> MCP server, thirteen connectors, an architecture map with posture findings and a
+> secrets vault, a unified event timeline, monitors, automations, a public API, an
+> MCP gateway, thirteen connectors, an architecture map with posture findings and a
 > Posture page, the Act Now worklist with container-image fix cards, machine health
 > and OS update management, app deployment with Portainer import and restore of
 > removed deployments, stack backup / restore / migration tooling, and agent-brokered
@@ -148,6 +148,12 @@ docs/        Feature deep-dives (see the index below)
   Context Protocol server; scopes reuse the RBAC permission model, and a token's name
   and scopes can be edited in place. MCP covers Act Now, image fix cards, OS updates,
   App Replicator (including restore and cancel-deletion) and more.
+- **MCP Gateway** — every MCP client (Claude, Gemini CLI, Cursor, scripts) connects
+  through Cerebro. Endpoints are virtual MCP servers at `/gw/<name>/mcp` (`/mcp` is the
+  built-in one) that combine Cerebro's own tools with upstream MCP servers, including
+  ones that need OAuth sign-in and stdio servers Cerebro runs in a container. Every
+  upstream tool is pinned and waits for your approval when it is added or changed;
+  callers sign in to Cerebro directly and need a grant; every call is logged.
 - **Settings** — Users, Logs and About live under Settings (`/settings/*`) alongside
   authentication, email, notifications, secrets, API tokens, backup and the Computer.
 - **System backup/restore** — passphrase-encrypted bundle (pg_dump + secrets),
@@ -234,7 +240,7 @@ docs/        Feature deep-dives (see the index below)
 | Dashboard & UI | [Telemetry snapshots + connector status](docs/dashboard-telemetry-snapshots.md) · [Command palette](docs/command-palette.md) · [LCARS theme](docs/lcars-ui.md) |
 | Apps & stacks | [Docker Fleet](docs/docker-fleet.md) · [App Replicator](docs/app-replicator.md) · [Import from Portainer](docs/portainer-import.md) · [ECS target](docs/app-replicator-ecs-target.md) · [ECS live test](docs/app-replicator-ecs-live-test.md) · [Stack Backup](docs/stack-backup.md) · [Stack Migrator](docs/stack-migrator.md) |
 | Fabric | [Remote access](docs/fabric-remote-access.md) · [Waypoints](docs/fabric-waypoints.md) · [Remote desktop](docs/fabric-remote-desktop.md) · [Remote Browser autofill](docs/fabric-remote-browser-credential-injection.md) · [Agent signing](docs/fabric-agent-signing.md) |
-| Platform | [Secrets vault](docs/secrets-vault.md) · [MFA](docs/mfa-totp.md) · [Password sign-in policy](docs/local-login-policy.md) · [Ship's Log](docs/event-timeline.md) · [Automations](docs/automations.md) · [The Computer](docs/assistant-computer.md) · [API + MCP server](docs/api-and-mcp-server.md) · [System backup](docs/system-backup.md) |
+| Platform | [Secrets vault](docs/secrets-vault.md) · [MFA](docs/mfa-totp.md) · [Password sign-in policy](docs/local-login-policy.md) · [Ship's Log](docs/event-timeline.md) · [Automations](docs/automations.md) · [The Computer](docs/assistant-computer.md) · [API + MCP server](docs/api-and-mcp-server.md) · [MCP Gateway](docs/mcp-gateway.md) · [System backup](docs/system-backup.md) |
 
 `CHANGELOG.md` has the release history.
 
