@@ -25,7 +25,10 @@ export interface Finding {
 export interface ResultScanContext {
   /** Tool names a caller of this endpoint (or agent) could be told to call. */
   toolNames?: string[];
+  /** Secret detection in results (personal data is a call-log matter and normally off here). */
   secrets: ScrubOptions;
+  /** Scrub for stored excerpts (the call-log settings, personal data included); default `secrets`. */
+  excerpt?: ScrubOptions;
 }
 
 export interface ResultScan {
@@ -72,6 +75,19 @@ const MD_IMAGE = /!\[[^\]]{0,200}\]\((https?:\/\/[^)\s]+)\)/gi;
 const MD_LINK = /(?<!!)\[[^\]]{0,200}\]\((https?:\/\/[^)\s]+)\)/gi;
 const RAW_URL = /https?:\/\/[^\s"'<>)\]]+/gi;
 
+/** Removes hidden text: Unicode tag characters, zero-width characters (not ZWJ/ZWNJ), bidi controls. */
+export function stripHidden(s: string): string {
+  return s.replace(TAG_CHARS, '').replace(ZERO_WIDTH, '').replace(BIDI, '');
+}
+
+/** Replaces the links scanning flags as data-leaking (same thresholds as the rules). */
+export function stripExfilLinks(s: string): string {
+  return s
+    .replace(MD_IMAGE, (m, url: string) => (urlQueryLength(url) >= 16 ? '[image removed by Cerebro gateway]' : m))
+    .replace(MD_LINK, (m, url: string) => (longestParam(url) >= 64 ? `${m.slice(0, m.indexOf('](') + 1)} [link removed by Cerebro gateway]` : m))
+    .replace(RAW_URL, (m) => (longestParam(m) >= 200 ? '[link removed by Cerebro gateway]' : m));
+}
+
 const SEVERITY_RANK: Record<FindingSeverity, number> = { low: 1, medium: 2, high: 3 };
 
 /** Makes an excerpt safe to show and store: hidden text spelled out, no lone surrogate halves. */
@@ -83,6 +99,7 @@ export function visible(s: string): string {
 }
 
 function excerptAround(text: string, index: number, length: number, secrets: ScrubOptions): string {
+  // (secrets here = the excerpt scrub: call-log settings)
   // Widen to whole words (up to 200 more characters each side) so a secret at the edge is
   // never cut in two: the scrub can only recognise it whole.
   let start = Math.max(0, index - 80);
@@ -134,7 +151,7 @@ export function scanText(input: string, ctx: ResultScanContext): Finding[] {
       f.count++;
       return;
     }
-    found.set(key, { category, ruleId, severity, count: 1, excerpt: excerpt ?? excerptAround(text, index, length, ctx.secrets) });
+    found.set(key, { category, ruleId, severity, count: 1, excerpt: excerpt ?? excerptAround(text, index, length, ctx.excerpt ?? ctx.secrets) });
   };
 
   // Hidden text first: decoded tag text is also checked for injection.
@@ -191,7 +208,7 @@ export function scanText(input: string, ctx: ResultScanContext): Finding[] {
     const marker = `[redacted:${type}]`;
     const at = s.text.indexOf(marker);
     const ex = at === -1 ? marker : `${at > 80 ? '…' : ''}${s.text.slice(Math.max(0, at - 80), at + marker.length + 80).replace(/\s+/g, ' ').trim()}`;
-    found.set(`secret:${type}`, { category: 'secret', ruleId: type, severity: type === 'vault' || type === 'private_key' ? 'high' : 'medium', count: n, excerpt: visible(visible(ex).slice(0, 280)) });
+    found.set(`secret:${type}`, { category: 'secret', ruleId: type, severity: type === 'vault' || type === 'private_key' ? 'high' : 'medium', count: n, excerpt: visible(scrubText(visible(ex), ctx.excerpt ?? ctx.secrets).text.slice(0, 280)) });
   }
 
   // Several different injection rules in one result is a strong signal.

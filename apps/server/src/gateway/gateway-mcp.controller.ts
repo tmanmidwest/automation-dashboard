@@ -5,7 +5,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { GatewayEndpoint, GatewayGrant } from '@prisma/client';
-import type { SessionUser } from '@cerebro/shared';
+import type { GatewayGuardAction, SessionUser } from '@cerebro/shared';
 import { AuditService } from '../logging/audit.service';
 import { LoggingService } from '../logging/logging.service';
 import { McpServersService, TargetUnavailableError } from '../assistant/mcp-servers.service';
@@ -207,19 +207,25 @@ export class GatewayMcpController {
         const toolNames = [...new Set([...runtime.keys(), ...[...runtime.values()].map((t) => t.resolved.toolName)])];
         // list_gateway_findings returns the excerpts scanning already flagged; scanning it again
         // would only record the same findings once more.
-        const scan = tool.cerebro && SCAN_SKIP.has(tool.cerebro.name) ? null : await this.guard.scan(result, toolNames);
-        const limited = limitResult(result, endpoint.maxResultBytes);
+        const run = tool.cerebro && SCAN_SKIP.has(tool.cerebro.name)
+          ? null
+          : await this.guard.guard(result, { via: 'endpoint', endpoint, toolName: name, upstreamTool: tool.resolved.toolName, targetId, toolNames });
+        // A withheld result is logged as allowed (the tool ran); guardAction says it was blocked.
+        const limited = limitResult((run?.result ?? result) as ToolResult, endpoint.maxResultBytes);
         const resBytes = JSON.stringify(limited.content).length;
-        const errorText = limited.isError ? firstText(limited).slice(0, 1000) : null;
-        const findings = scan?.findings.length ? toRows(scan.findings, { via: 'endpoint', targetId, toolName: name }) : [];
+        const blocked = run?.action === 'blocked';
+        const errorText = limited.isError && !blocked ? firstText(limited).slice(0, 1000) : blocked ? 'Result withheld by result scanning.' : null;
+        const findings = run?.findings.length ? toRows(run.findings, { via: 'endpoint', targetId, toolName: name }) : [];
+        const severity = run?.findings.reduce<string | null>((a, f) => (a === 'high' || f.severity === 'high' ? 'high' : a === 'medium' || f.severity === 'medium' ? 'medium' : 'low'), null) ?? null;
         await this.log(
           ctx,
           {
-            ...base, ...extra, decision: limited.isError ? 'error' : 'allowed', errorText, latencyMs: Date.now() - started, resBytes,
-            ...(scan ? { guardAction: findings.length ? 'logged' : 'none', findingCount: findings.length, findingSeverity: scan.severity } : {}),
+            ...base, ...extra, decision: limited.isError && !blocked ? 'error' : 'allowed', errorText, latencyMs: Date.now() - started, resBytes,
+            ...(run ? { guardAction: run.action, findingCount: findings.length, findingSeverity: severity } : {}),
           },
           findings,
         );
+        if (run?.findings.length) void this.guard.alert(run, { toolName: name, targetId, endpointSlug: endpoint.slug });
         return limited;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -307,7 +313,7 @@ export class GatewayMcpController {
       reqBytes?: number;
       resBytes?: number;
       argsPreview?: unknown;
-      guardAction?: 'none' | 'logged';
+      guardAction?: GatewayGuardAction;
       findingCount?: number;
       findingSeverity?: string | null;
     },

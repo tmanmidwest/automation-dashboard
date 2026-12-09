@@ -222,6 +222,11 @@ model GatewayEndpoint {
   rateLimitPerMin Int     @default(120)
   /// Longest tool result returned, in bytes; longer results are cut with a note.
   maxResultBytes Int      @default(200000)
+  /// Result scanning policy ({ secret, injection, hidden_text, exfil_link } → off|log|warn|redact|block);
+  /// null = the gateway default (gateway settings). docs/mcp-gateway.md, "Result scanning".
+  guardPolicy     Json?
+  /// [{ tool, categories[] }]: exposed tool names (wildcards) left out of some categories.
+  guardExceptions Json?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
@@ -333,8 +338,8 @@ model GatewayCall {
   /// Rule set + personal-data switches the row was last scrubbed with (0 = never); rows from
   /// another version are re-scrubbed nightly (guard/gateway-redactor.service.ts).
   redactVersion Int      @default(0)
-  /// Result scanning: 'none' (scanned, nothing found) | 'logged' (findings recorded, result
-  /// unchanged); null = not scanned (refused before running, or scanning off).
+  /// Result scanning, the strongest action taken: 'none' (scanned, nothing found) | 'logged' |
+  /// 'redacted' | 'warned' | 'blocked'; null = not scanned (refused before running, or off).
   guardAction     String?
   findingCount    Int      @default(0)
   /// Highest finding severity: 'low' | 'medium' | 'high'.
@@ -367,7 +372,7 @@ model GatewayFinding {
   ruleId       String
   /// 'low' | 'medium' | 'high'
   severity     String
-  /// What the gateway did: 'logged' (nothing changed) until actions arrive.
+  /// What the gateway did about it: 'logged' | 'warned' | 'redacted' | 'blocked'.
   action       String   @default("logged")
   /// ~200 characters around the first match; secrets masked, hidden text spelled out.
   excerpt      String?

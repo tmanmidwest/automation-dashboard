@@ -30,7 +30,8 @@ import { GATEWAY_DEFAULT_CALL_RETENTION_DAYS, type McpToolInfo } from '@cerebro/
 import { SettingsService } from '../settings/settings.service';
 import { resolveTools, sanitizeToolName, type CandidateTool, type ResolveBinding } from './tool-resolution';
 import { GatewayRedactor, parsePii } from './guard/gateway-redactor.service';
-import type { FindingRow } from './guard/gateway-guard.service';
+import { GatewayGuardService, type FindingRow } from './guard/gateway-guard.service';
+import { cleanExceptions, cleanPolicy, validPolicy } from './guard/guard-actions';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const ALIAS = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$/;
@@ -71,6 +72,7 @@ export class GatewayEndpointsService {
     private readonly catalog: ToolCatalogService,
     private readonly settingsStore: SettingsService,
     private readonly redactor: GatewayRedactor,
+    private readonly guard: GatewayGuardService,
   ) {}
 
   // ── gateway-wide settings ──────────────────────────────────────
@@ -81,6 +83,8 @@ export class GatewayEndpointsService {
     return {
       callRetentionDays: Number.isInteger(days) && days >= 1 && days <= 730 ? days : GATEWAY_DEFAULT_CALL_RETENTION_DAYS,
       redactPii: parsePii(raw.redactPii),
+      guardPolicy: cleanPolicy(raw.guardPolicy),
+      guardExceptions: cleanExceptions(raw.guardExceptions),
     };
   }
 
@@ -95,8 +99,15 @@ export class GatewayEndpointsService {
       if (!input.redactPii || typeof input.redactPii !== 'object') throw new BadRequestException('redactPii must be an object of switches.');
       cur.redactPii = parsePii({ ...cur.redactPii, ...input.redactPii });
     }
+    if (input.guardPolicy !== undefined) {
+      const merged = { ...cur.guardPolicy, ...(input.guardPolicy ?? {}) };
+      if (!validPolicy(merged)) throw new BadRequestException('Each scanning category takes off, log, warn or block (secrets and links also redact).');
+      cur.guardPolicy = cleanPolicy(merged);
+    }
+    if (input.guardExceptions !== undefined) cur.guardExceptions = cleanExceptions(input.guardExceptions);
     await this.settingsStore.set(SETTINGS_KEY, cur);
     this.redactor.invalidate();
+    this.guard.invalidate();
     return cur;
   }
 
@@ -678,6 +689,8 @@ export class GatewayEndpointsService {
       builtIn: r.builtIn,
       instructions: r.instructions,
       naming: r.naming as GatewayNaming,
+      guardPolicy: r.guardPolicy ? cleanPolicy(r.guardPolicy) : null,
+      guardExceptions: cleanExceptions(r.guardExceptions),
       confirmWrites: r.confirmWrites,
       rateLimitPerMin: r.rateLimitPerMin,
       maxResultBytes: r.maxResultBytes,
@@ -859,6 +872,13 @@ function cleanEndpoint(input: Partial<GatewayEndpointInput>, creating: boolean):
     if (!Number.isFinite(n) || n < 1000 || n > 5_000_000) throw new BadRequestException('Largest result is 1,000 to 5,000,000 bytes.');
     out.maxResultBytes = n;
   }
+  if (input.guardPolicy !== undefined) {
+    if (input.guardPolicy === null) out.guardPolicy = Prisma.DbNull;
+    else if (!validPolicy(input.guardPolicy) || Object.keys(input.guardPolicy).length !== 4) {
+      throw new BadRequestException('Give all four scanning categories: off, log, warn or block (secrets and links also redact).');
+    } else out.guardPolicy = cleanPolicy(input.guardPolicy) as unknown as Prisma.InputJsonValue;
+  }
+  if (input.guardExceptions !== undefined) out.guardExceptions = cleanExceptions(input.guardExceptions) as unknown as Prisma.InputJsonValue;
   return out;
 }
 

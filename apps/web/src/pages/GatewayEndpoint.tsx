@@ -11,7 +11,10 @@ import type {
   GatewayEndpointStats,
   GatewayEndpointView,
   GatewayGrantView,
+  GatewayGuardException,
+  GatewayGuardPolicy,
   GatewayResolvedTool,
+  GatewaySettings,
   GatewayTargetView,
   GatewayToolSettingInput,
 } from '@cerebro/shared';
@@ -22,6 +25,7 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { ago, panelCls, rowCls, stripCls } from './gateway/ui';
 import { CallRow } from './gateway/ActivityTab';
+import { ExceptionsEditor, GuardTestBox, PolicyFields, SETTING_LABEL, GUARD_CATEGORIES } from './gateway/GuardPolicy';
 import { HistoryPanel } from './gateway/HistoryPanel';
 import { GrantDialog, grantToForm, newGrant } from './gateway/CallersTab';
 import {
@@ -478,6 +482,7 @@ function SettingsPanel({ e, canManage, onSaved, onDeleted }: {
           {err && <span className="text-sm text-destructive">{err}</span>}
         </div>
       )}
+      <GuardPanel e={e} canManage={canManage} onSaved={onSaved} />
       {canManage && !e.builtIn && (
         <div className="rounded-2xl border border-red-500/40 bg-surface px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -487,6 +492,69 @@ function SettingsPanel({ e, canManage, onSaved, onDeleted }: {
           <Button variant="outline" className="text-red-400" onClick={() => void remove()}><Trash2 className="h-4 w-4" /> Delete</Button>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Result scanning for this endpoint: the gateway default or its own policy, tool exceptions
+ * (exposed names, wildcards), and a Test box.
+ */
+function GuardPanel({ e, canManage, onSaved }: { e: GatewayEndpointView; canManage: boolean; onSaved: (e: GatewayEndpointView) => void }) {
+  const [def, setDef] = useState<GatewaySettings | null>(null);
+  const [custom, setCustom] = useState(e.guardPolicy !== null);
+  const [policy, setPolicy] = useState<GatewayGuardPolicy | null>(e.guardPolicy);
+  const [exceptions, setExceptions] = useState<GatewayGuardException[]>(e.guardExceptions);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => { api.get<GatewaySettings>('/api/gateway/settings').then(setDef).catch(() => undefined); }, []);
+  useEffect(() => { setCustom(e.guardPolicy !== null); setPolicy(e.guardPolicy); setExceptions(e.guardExceptions); }, [e]);
+  const shown = custom ? (policy ?? def?.guardPolicy ?? null) : def?.guardPolicy ?? null;
+
+  async function save() {
+    setSaving(true); setMsg(null);
+    try {
+      onSaved(await api.put<GatewayEndpointView>(`/api/gateway/endpoints/${e.id}`, { guardPolicy: custom ? shown : null, guardExceptions: exceptions }));
+      setMsg('Saved.');
+    } catch (x) { setMsg(errText(x, 'Failed to save.')); }
+    finally { setSaving(false); }
+  }
+
+  return (
+    <div className={panelCls}>
+      <div className={stripCls}>Result scanning</div>
+      <div className="p-5 space-y-5 text-sm">
+        <p className="text-muted-foreground">
+          Every result this endpoint returns is scanned before the caller gets it. Low-severity findings are only logged. Withholding a result happens after the tool ran,
+          so the caller is told it ran. Personal data in results is left alone; it is only removed from the call log.
+        </p>
+        <div className="space-y-2">
+          <label className="flex items-center gap-2"><input type="radio" checked={!custom} disabled={!canManage} onChange={() => setCustom(false)} /> Use the gateway default</label>
+          {!custom && def && (
+            <p className="ml-6 text-xs text-muted-foreground">
+              {GUARD_CATEGORIES.map((c) => `${c.label}: ${SETTING_LABEL[def.guardPolicy[c.key]].toLowerCase()}`).join(' · ')} (change it on MCP Gateway → Activity)
+            </p>
+          )}
+          <label className="flex items-center gap-2"><input type="radio" checked={custom} disabled={!canManage} onChange={() => { setCustom(true); if (!policy && def) setPolicy(def.guardPolicy); }} /> Set a policy for this endpoint</label>
+          {custom && shown && <div className="ml-6"><PolicyFields policy={shown} onChange={setPolicy} disabled={!canManage} /></div>}
+        </div>
+        <div>
+          <div className="font-medium mb-1">Exceptions</div>
+          <p className="text-xs text-muted-foreground mb-2">Tools (names as this endpoint shows them, or their upstream names; * matches anything) that skip some categories, for tools that return such text on purpose.</p>
+          <ExceptionsEditor value={exceptions} onChange={setExceptions} disabled={!canManage} />
+        </div>
+        {canManage && (
+          <div className="flex items-center gap-3">
+            <Button size="sm" onClick={() => void save()} disabled={saving}>{saving && <Loader2 className="h-4 w-4 animate-spin" />} Save scanning settings</Button>
+            {msg && <span className={cn('text-sm', msg === 'Saved.' ? 'text-emerald-400' : 'text-destructive')}>{msg}</span>}
+          </div>
+        )}
+        <div className="border-t border-surface-border pt-4">
+          <div className="font-medium mb-2">Test</div>
+          <GuardTestBox endpointId={e.id} />
+          <p className="text-xs text-muted-foreground mt-1">Tests the saved policy.</p>
+        </div>
+      </div>
     </div>
   );
 }

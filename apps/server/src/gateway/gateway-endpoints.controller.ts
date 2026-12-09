@@ -8,6 +8,7 @@ import type {
   GatewaySettings,
   GatewayPrivacyStatus,
   GatewayFindingView,
+  GatewayGuardTestResult,
   GatewayEndpointView,
   GatewayResolvedTool,
   GatewayToolSettingInput,
@@ -18,6 +19,7 @@ import { AuditService } from '../logging/audit.service';
 import { GatewayEndpointsService } from './gateway-endpoints.service';
 import { GatewayAccessService } from './gateway-access.service';
 import { GatewayRedactor } from './guard/gateway-redactor.service';
+import { GatewayGuardService } from './guard/gateway-guard.service';
 
 /**
  * MCP Gateway endpoints (virtual MCP servers), their bound targets and per-tool settings,
@@ -32,6 +34,7 @@ export class GatewayEndpointsController {
     private readonly access: GatewayAccessService,
     private readonly audit: AuditService,
     private readonly redactor: GatewayRedactor,
+    private readonly guard: GatewayGuardService,
   ) {}
 
   @Get('endpoints')
@@ -74,6 +77,16 @@ export class GatewayEndpointsController {
     const started = this.redactor.startRescrub();
     if (started) await this.record(user, 'gateway.call_log_rescrub', 'gateway', {});
     return this.redactor.status();
+  }
+
+  /** Result scanning's Test box: what the endpoint's (or the default) policy finds and does. */
+  @Post('guard/test')
+  @RequirePermissions('gateway:read')
+  async guardTest(@Body() body: { text?: string; endpointId?: string | null }, @CurrentUser() user: SessionUser): Promise<GatewayGuardTestResult> {
+    const text = typeof body?.text === 'string' ? body.text.slice(0, 200_000) : '';
+    if (!body?.endpointId) return this.guard.test(text, null, []);
+    const { endpoint, tools } = await this.endpoints.resolve(body.endpointId, user);
+    return this.guard.test(text, endpoint, [...new Set([...tools.map((t) => t.exposedName), ...tools.map((t) => t.toolName)])]);
   }
 
   @Get('endpoints/:id/stats')
