@@ -1,7 +1,7 @@
 # MCP Gateway
 
-Cerebro is becoming the single MCP front door for every AI client (Claude, Gemini, ChatGPT,
-Cursor, scripts), replacing the Saviynt Gateway. You create **endpoints** (virtual MCP servers,
+Cerebro is the MCP gateway for every AI client (Claude, Gemini, ChatGPT, Cursor, scripts):
+every MCP call goes through it, and clients sign in to Cerebro directly. You create **endpoints** (virtual MCP servers,
 each with its own URL), attach **targets** (Cerebro's own tools, or upstream MCP servers), choose
 which tools each endpoint exposes, and give **callers** grants on endpoints.
 
@@ -24,7 +24,59 @@ https://claude.ai/artifact/UdM67XrB4DCSPfeX4xxzLL
 | 4 | Health probes, alerts, Act Now cards (no migration) | done (#122) |
 | 5a | Upstream OAuth: Cerebro signs in to targets (migration `0071_gateway_upstream_oauth`) | done (#123) |
 | 5b | Stdio servers run in containers as targets (migration `0072_gateway_container_targets`) | done (#123) |
-| 6 | `/mcp` becomes an alias of the built-in endpoint; docs (migration `0073_gateway_mcp_alias`) | this change |
+| 6 | `/mcp` becomes an alias of the built-in endpoint; docs (migration `0073_gateway_mcp_alias`) | done (#124) |
+
+Since then: compact MCP replies (#125), the full endpoint page with connected apps and
+**Disconnect** (#126, migration `0074`), the call-log retention setting (#128) and call history
+with Export CSV plus steadier upstream OAuth renewals (#129).
+
+## How it works now
+
+```
+Claude / Gemini / scripts ──► https://<cerebro>/gw/<slug>/mcp   (or /mcp = the built-in endpoint)
+                                 │  sign-in: Cerebro OAuth (apps register themselves) or an API token
+                                 │  grant check: who may use this endpoint, which tools, how often
+                                 │  every call written to the Activity log
+                                 ▼
+                         endpoint's tools ──► Cerebro's own tools (in-process)
+                                          ──► upstream MCP servers (targets): by URL, with
+                                              OAuth sign-in if needed, or stdio in a container
+```
+
+- **Targets** are where tools come from. Each upstream tool is pinned when approved (see
+  "Adding or changing a tool").
+- **Endpoints** are what clients connect to. Each has its own URL, picks targets and tools, and
+  has its own rate limit, result size cap and confirm-before-write rules.
+- **Callers and grants** decide who can use an endpoint. Nothing is allowed without a grant.
+- **Activity** records every list and call (who, which tool, allowed / refused / failed and why).
+
+## Adding or changing a tool
+
+**A tool from an upstream server (a target).** Nothing reaches a model until you approve it.
+
+1. The new or changed tool turns up on the next health check (every minute by default) or when
+   you press **Check tools** on the target. You get a `gateway.tool_drift` alert and an Act Now
+   card.
+2. Open the target: the tool is under **Waiting for review**, with the old and new definition
+   side by side. Changes that make a read-only tool write, or a safe tool destructive, are red.
+3. **Approve** it (or **Block** it). Until then a changed tool keeps serving its old, approved
+   definition, and a new tool is not offered at all.
+4. Endpoints that attach the target with **all** tools offer it straight away. Endpoints in
+   **selected** mode need it ticked on the endpoint's **Tools** tab.
+
+**A new Cerebro tool (shipped in a release).** Cerebro's own tools are not pinned; they arrive
+with the redeploy and show up on the built-in `cerebro` endpoint for every caller whose
+permissions allow them.
+
+- If the tool uses a permission the caller already has, there is nothing to do.
+- If it needs a permission the caller's credential lacks: for an **API token**, add the scope
+  under Settings → API tokens (edited in place, same secret); for an **OAuth sign-in** (Claude),
+  disconnect it on the endpoint's **Callers** tab and sign in again, since a sign-in keeps the
+  scopes it was given.
+- A grant with a tool allow-list (`toolAllow`) hides tools it doesn't name; add the new one there.
+
+**Either way, the client needs to list tools again.** The gateway does not push a "tools
+changed" notice, so start a new chat or reconnect the connector to see the new tool.
 
 ## `/mcp` is the built-in endpoint (PR 6)
 
@@ -469,13 +521,15 @@ the public hostname behind the Cloudflare tunnel. All three are fixed here:
 Audit: `gateway.grant_created|updated|revoked`, `gateway.client_approved|denied`,
 `gateway.token_endpoints`, `oauth.client_registered`.
 
-### Switching off Saviynt
+### Connecting Claude
 
-1. Make sure `/gw/*`, `/oauth/*` and `/.well-known/*` reach Cerebro on its public hostname
-   without a Cloudflare Access login in front (OAuth does the gating there).
+This is how Cerebro is set up today; repeat it for a new endpoint or a new Claude account.
+
+1. `/gw/*`, `/oauth/*` and `/.well-known/*` must reach Cerebro on its public hostname without a
+   Cloudflare Access login in front (OAuth does the gating there).
 2. In Claude: Settings → Connectors → Add custom connector, URL
-   `https://<cerebro>/gw/cerebro/mcp`, Connect, sign in, **Approve app and allow**.
-3. Check the calls arrive under MCP Gateway → Activity, then remove the Saviynt connector.
-4. Anything else that pointed at Saviynt or at `https://<cerebro>/mcp` keeps working: `/mcp` is
-   the same endpoint (PR 6). Remove the Saviynt Gateway's own Cerebro connection and its API
-   token (Settings → API tokens) once Activity shows nothing arriving through it.
+   `https://<cerebro>/gw/<slug>/mcp` (for example `/gw/cerebro/mcp` for Cerebro's own tools),
+   Connect, sign in to Cerebro, **Approve app and allow**.
+3. Check the calls arrive on the endpoint's **Activity** tab.
+
+If sign-in fails with "not accepted here", add the host it shows to `OAUTH_CIMD_HOSTS`.

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The same scrub covers gateway warnings in the server log and gateway audit entries. Stored calls
   are re-scrubbed nightly and with **Re-scrub now** on the Activity tab's Call log privacy panel.
 ### Changed
+- **Docs: the MCP Gateway is how MCP works now.** README, docs/mcp-gateway.md and
+  docs/api-and-mcp-server.md describe the live setup (endpoints, targets, grants, direct sign-in)
+  and how a new or changed tool is approved; the old outside-gateway notes are gone.
 - **Smaller MCP replies.** `list_monitors` no longer includes each monitor's last 50 checks (about
   93% of the reply: 145 KB for 14 monitors, now about 6 KB); `get_monitor` still has them for one
   monitor, and the Monitors page is unchanged. All MCP tool results are now compact JSON instead of
@@ -49,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tokens. No migration.
 - **MCP Gateway, part 3: callers, grants and direct sign-in** (MCP Gateway → **Callers**,
   docs/mcp-gateway.md). Claude, Claude Code and Gemini CLI can now connect straight to a gateway
-  endpoint and sign in to Cerebro, with no Saviynt in between. Apps register themselves and wait
+  endpoint and sign in to Cerebro directly, with no outside gateway in between. Apps register themselves and wait
   for your approval (one click on the sign-in screen or under Callers). Access is now deny by
   default: each person, API token or machine client needs a grant on an endpoint, optionally
   read-only, limited to some tools, rate-limited or expiring. Sign-in tokens are bound to one

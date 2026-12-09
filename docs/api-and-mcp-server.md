@@ -1,5 +1,11 @@
 # Programmatic API + MCP Server — Design Note
 
+> **MCP now runs through the MCP Gateway.** `/mcp` is an alias of the gateway's built-in
+> `cerebro` endpoint (`/gw/cerebro/mcp`), callers need a grant, and MCP apps sign in to Cerebro
+> directly (they register themselves; an admin approves them). Endpoints, targets, tool pinning,
+> grants and the call log are described in [mcp-gateway.md](mcp-gateway.md). This note keeps the
+> history of the API, scopes, OAuth and the tool catalog, which the gateway still builds on.
+
 Status: **All phases built. Phase 1 deployed & verified; Phases 2, 3 (a/b/c), 4 (a/b) built and in-memory-verified, awaiting deploy.** The full arc — read-only MCP, OAuth "Connect", and guarded write actions — is code-complete. Last updated 2026-09-02.
 
 > **Phase 1 is live and smoke-tested.** Backend: `ApiToken` model + migration
@@ -318,10 +324,10 @@ Logs UI, and stdout). Built to debug gateway/OAuth integration:
   (Action tools also write the audit trail as before.)
 - Never logs token secrets — only the public prefix, credential *type*, and reason.
 
-Note for external gateways (Saviynt, etc.): Cerebro accepts **only its own** credentials
-(`cbro_` API tokens or Cerebro-issued OAuth JWTs). A gateway that forwards a Google/external
-token to `/mcp` will 401 — the gateway's downstream hop must present a Cerebro API token.
-External validation of Cerebro's own tokens isn't possible today (HS256, no JWKS/introspection).
+Cerebro accepts **only its own** credentials (`cbro_` API tokens or Cerebro-issued OAuth JWTs);
+a Google or other external token is refused. MCP clients don't need a gateway in front for this:
+Cerebro is now the MCP gateway itself and clients sign in to it directly (see
+[mcp-gateway.md](mcp-gateway.md)). Gateway calls are also in the MCP Gateway → Activity log.
 
 ## Grounding notes (current code)
 

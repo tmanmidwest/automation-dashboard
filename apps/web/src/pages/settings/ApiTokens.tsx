@@ -153,7 +153,7 @@ export function ApiTokens() {
     <>
       <PageHeader
         title="API Tokens"
-        description="Bearer tokens for programmatic access to the Cerebro API and MCP server."
+        description="Bearer tokens for the Cerebro API and for MCP Gateway endpoints (the token or its owner needs a grant on the endpoint)."
       />
 
       {err && !creating && (

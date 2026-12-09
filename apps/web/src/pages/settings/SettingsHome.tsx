@@ -20,11 +20,11 @@ export function SettingsHome() {
     { to: '/settings/notifications', icon: Bell, title: 'Notifications', desc: 'Outbound alerts by email and SMS.', perm: 'settings:read' },
     { to: '/settings/secrets', icon: Lock, title: 'Secrets Vault', desc: 'Stored credentials, rotation policies, and last-used tracking.', perm: 'secrets:read' },
     { to: '/settings/api-tokens', icon: KeyRound, title: 'API Tokens', desc: 'Bearer tokens for programmatic API and MCP access.', perm: 'settings:read' },
-    { to: '/settings/oauth-clients', icon: Boxes, title: 'OAuth Clients', desc: 'Register MCP/API clients that connect via OAuth.', perm: 'settings:read' },
+    { to: '/settings/oauth-clients', icon: Boxes, title: 'OAuth Clients', desc: 'OAuth clients registered by hand. MCP apps register themselves.', perm: 'settings:read' },
     { to: '/settings/backup', icon: DatabaseBackup, title: 'Backup & Restore', desc: 'Full encrypted backup you can move to another machine.', perm: 'settings:write' },
     { to: '/settings/computer', icon: Cpu, title: 'Computer', desc: 'In-app LLM assistant — self-hosted or OpenAI-compatible model backend.', perm: 'settings:write' },
     { to: '/settings/agents', icon: Bot, title: 'Agents', desc: 'Computer agents with their own model, instructions, and tools.', perm: 'agents:manage' },
-    { to: '/gateway', icon: Plug, title: 'MCP Gateway', desc: 'MCP servers your agents call, with each tool approved before use.', perm: 'gateway:read' },
+    { to: '/gateway', icon: Plug, title: 'MCP Gateway', desc: 'Endpoints every MCP client connects to, upstream servers with each tool approved before use, callers and the call log.', perm: 'gateway:read' },
     { to: '/settings/zuma', icon: BadgeCheck, title: 'Saviynt Zuma', desc: 'Register your agents in the Saviynt Zuma agent registry.', perm: 'agents:manage' },
   ];
   const systemSections: SettingsSection[] = [
