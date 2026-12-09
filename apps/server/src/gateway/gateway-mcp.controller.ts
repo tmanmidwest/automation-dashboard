@@ -14,6 +14,7 @@ import { argsPreview, grantHides, MinuteLimiter } from './tool-resolution';
 import { GatewayAccessService } from './gateway-access.service';
 import { McpServerFactory } from '../mcp/mcp-server.factory';
 import { GatewayRedactor } from './guard/gateway-redactor.service';
+import { GatewayGuardService, toRows, type FindingRow } from './guard/gateway-guard.service';
 
 type ToolResult = { content: { type: string; text?: string; [k: string]: unknown }[]; isError?: boolean; structuredContent?: unknown };
 
@@ -57,6 +58,7 @@ export class GatewayMcpController {
     private readonly logging: LoggingService,
     private readonly legacy: McpServerFactory,
     private readonly redactor: GatewayRedactor,
+    private readonly guard: GatewayGuardService,
   ) {}
 
   @All('gw/:slug/mcp')
@@ -199,10 +201,25 @@ export class GatewayMcpController {
 
       try {
         const result = tool.cerebro ? await this.runCerebro(ctx, tool, rest) : await this.runUpstream(ctx, tool, upstreamArgs);
+        // Result scanning (watch-only): the whole result, before the size cut, is checked for
+        // injection, hidden text, leaking links and secrets. Findings are recorded; the result
+        // the caller gets is unchanged.
+        const toolNames = [...new Set([...runtime.keys(), ...[...runtime.values()].map((t) => t.resolved.toolName)])];
+        // list_gateway_findings returns the excerpts scanning already flagged; scanning it again
+        // would only record the same findings once more.
+        const scan = tool.cerebro && SCAN_SKIP.has(tool.cerebro.name) ? null : await this.guard.scan(result, toolNames);
         const limited = limitResult(result, endpoint.maxResultBytes);
         const resBytes = JSON.stringify(limited.content).length;
         const errorText = limited.isError ? firstText(limited).slice(0, 1000) : null;
-        await this.log(ctx, { ...base, ...extra, decision: limited.isError ? 'error' : 'allowed', errorText, latencyMs: Date.now() - started, resBytes });
+        const findings = scan?.findings.length ? toRows(scan.findings, { via: 'endpoint', targetId, toolName: name }) : [];
+        await this.log(
+          ctx,
+          {
+            ...base, ...extra, decision: limited.isError ? 'error' : 'allowed', errorText, latencyMs: Date.now() - started, resBytes,
+            ...(scan ? { guardAction: findings.length ? 'logged' : 'none', findingCount: findings.length, findingSeverity: scan.severity } : {}),
+          },
+          findings,
+        );
         return limited;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -290,7 +307,11 @@ export class GatewayMcpController {
       reqBytes?: number;
       resBytes?: number;
       argsPreview?: unknown;
+      guardAction?: 'none' | 'logged';
+      findingCount?: number;
+      findingSeverity?: string | null;
     },
+    findings: FindingRow[] = [],
   ): Promise<void> {
     await this.endpoints.logCall({
       endpointId: ctx.endpoint.id,
@@ -313,9 +334,15 @@ export class GatewayMcpController {
       resBytes: e.resBytes ?? null,
       argsPreview: (e.argsPreview ?? undefined) as object | undefined,
       errorText: e.errorText ?? null,
-    });
+      guardAction: e.guardAction ?? null,
+      findingCount: e.findingCount ?? 0,
+      findingSeverity: e.findingSeverity ?? null,
+    }, findings);
   }
 }
+
+/** Cerebro tools whose results are not scanned (they report earlier findings). */
+const SCAN_SKIP = new Set(['list_gateway_findings']);
 
 function hasOwnConfirm(schema: Record<string, unknown>): boolean {
   const props = schema?.properties as Record<string, unknown> | undefined;

@@ -405,6 +405,38 @@ detector (`gateway/guard/secret-rules.ts`, used through `GatewayRedactor`). Each
 
 Bump `SECRET_RULES_VERSION` whenever a rule is added or changed.
 
+### Result scanning (watch-only)
+
+Every tool result is scanned before it is returned (`gateway/guard/result-rules.ts`, run by
+`GatewayGuardService`): in the endpoint handler right after the tool runs and before the cut to
+`maxResultBytes`, and for Computer agents through an observer on `McpServersService.callTool`.
+It reads text content, embedded text resources, resource links and `structuredContent` (up to
+1 MB per result); images, audio and binary resources are skipped. **This version only records
+findings: the result the caller gets is never changed.** `GATEWAY_RESULT_SCAN=off` turns it off.
+
+| Category | Rules | Severity |
+| --- | --- | --- |
+| `injection` | `ignore_instructions`, `hide_from_user` (high), `new_instructions`, `addressed_to_model` ("IMPORTANT: the AI must…"), `system_prompt`, `chat_template` (`<\|im_start\|>`, `[INST]`, `<system>`), `role_reassignment` (low), `tool_instruction` (a tool on the same endpoint or target named right after call/run/use/invoke) | medium unless noted; all high when two different injection rules hit one result |
+| `hidden_text` | `unicode_tags` (U+E0000–E007F, decoded and also checked for injection as `<rule>_hidden`, high), `zero_width` (3+ zero-width spaces, word joiners or BOMs; ZWJ/ZWNJ ignored), `bidi_override` | high / medium |
+| `exfil_link` | `image_with_query` (markdown image whose URL has a 16+ character query), `link_long_param` (64+), `url_long_param` (200+) | medium / low |
+| `secret` | every rule of the secret detector, by type | high for vault values and private keys, else medium |
+
+Each finding is a `GatewayFinding` row (migration 0076): via `endpoint` (with `callId`) or
+`agent`, target, tool, category, rule, severity, `action` (`logged`), count and an excerpt of
+about 200 characters, widened to whole words, with secrets masked and hidden text spelled out
+(`⟨hidden: …⟩`). The call row gets `guardAction` (`none` = scanned clean, `logged` = findings),
+`findingCount` and `findingSeverity`; findings are deleted with the call log's retention.
+Results of `list_gateway_findings` are not scanned (they quote earlier findings).
+
+**Activity:** a shield badge with the count on each call that has findings (red high, amber
+medium); opening the call lists them; the "With scan findings" filter; and a **Result
+scanning** panel with the latest findings from endpoints and Computer agents.
+**API:** `GET /api/gateway/findings` (`endpointId`, `targetId`, `category`, `severity` =
+`medium`|`high` minimum, `via`, `before`, `limit`), `GET /api/gateway/calls/:id/findings`,
+`findings=1` on `GET /api/gateway/calls`. **MCP tool:** `list_gateway_findings` (`gateway:read`).
+Warn, redact and block actions with per-endpoint policy and per-tool exemptions come next
+(roadmap PR C).
+
 ### API
 
 - `GET /api/gateway/endpoints[/:id]`, `GET /api/gateway/endpoints/:id/tools`,

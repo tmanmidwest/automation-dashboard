@@ -331,6 +331,35 @@ export interface GatewayCallView {
   errorText: string | null;
   /** Secrets and personal data removed from what was stored (preview and message). */
   redactions: number;
+  /** Result scanning: 'none' | 'logged'; null = not scanned. */
+  guardAction: GatewayGuardAction | null;
+  findingCount: number;
+  findingSeverity: GatewayFindingSeverity | null;
+}
+
+export type GatewayGuardAction = 'none' | 'logged';
+export type GatewayFindingCategory = 'injection' | 'hidden_text' | 'exfil_link' | 'secret';
+export type GatewayFindingSeverity = 'low' | 'medium' | 'high';
+
+/** GET /api/gateway/findings, /api/gateway/calls/:id/findings: one result-scanning finding. */
+export interface GatewayFindingView {
+  id: string;
+  at: string;
+  callId: string | null;
+  /** 'endpoint' (a gateway call) | 'agent' (a Computer agent calling a target). */
+  via: 'endpoint' | 'agent';
+  endpointId: string | null;
+  endpointSlug: string | null;
+  targetId: string | null;
+  targetName: string | null;
+  toolName: string | null;
+  source: string;
+  category: GatewayFindingCategory;
+  ruleId: string;
+  severity: GatewayFindingSeverity;
+  action: string;
+  excerpt: string | null;
+  count: number;
 }
 
 /** Time ranges the call history offers. */

@@ -91,11 +91,17 @@ export class GatewayRedactor {
     }
   }
 
-  /** A scrubber for one call (or one batch). */
-  async scrubber(): Promise<Scrubber> {
+  /** The detector's options right now: personal-data switches and the vault lookup. */
+  async scrubOptions(): Promise<ScrubOptions> {
     const [pii, vault] = await Promise.all([this.piiSwitches(), this.vaultSet()]);
     const isVaultValue = vault && vault.size ? (s: string) => vault.has(this.crypto.valueDigest(s)) : undefined;
-    return new Scrubber(redactVersion(pii), { pii, isVaultValue });
+    return { pii, isVaultValue };
+  }
+
+  /** A scrubber for one call (or one batch). */
+  async scrubber(): Promise<Scrubber> {
+    const opts = await this.scrubOptions();
+    return new Scrubber(redactVersion(opts.pii), opts);
   }
 
   async status(): Promise<GatewayPrivacyStatus> {

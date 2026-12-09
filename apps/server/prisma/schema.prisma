@@ -333,11 +333,50 @@ model GatewayCall {
   /// Rule set + personal-data switches the row was last scrubbed with (0 = never); rows from
   /// another version are re-scrubbed nightly (guard/gateway-redactor.service.ts).
   redactVersion Int      @default(0)
+  /// Result scanning: 'none' (scanned, nothing found) | 'logged' (findings recorded, result
+  /// unchanged); null = not scanned (refused before running, or scanning off).
+  guardAction     String?
+  findingCount    Int      @default(0)
+  /// Highest finding severity: 'low' | 'medium' | 'high'.
+  findingSeverity String?
 
   @@index([at])
   @@index([redactVersion])
+  @@index([findingCount, at])
   @@index([endpointId, at])
   @@index([targetId, at])
+}
+
+/// One thing result scanning found in a tool result (docs/mcp-gateway.md, "Result scanning"):
+/// prompt injection, hidden text, a data-leaking link or a secret. `callId` links a gateway
+/// call; Computer agents' calls have none (via 'agent'). Kept as long as the call log.
+model GatewayFinding {
+  id           String   @id @default(cuid())
+  at           DateTime @default(now())
+  callId       String?
+  /// 'endpoint' | 'agent'
+  via          String
+  endpointId   String?
+  endpointSlug String?
+  targetId     String?
+  toolName     String?
+  /// 'result' now; 'tool_def' and 'args' later.
+  source       String   @default("result")
+  /// 'injection' | 'hidden_text' | 'exfil_link' | 'secret'
+  category     String
+  ruleId       String
+  /// 'low' | 'medium' | 'high'
+  severity     String
+  /// What the gateway did: 'logged' (nothing changed) until actions arrive.
+  action       String   @default("logged")
+  /// ~200 characters around the first match; secrets masked, hidden text spelled out.
+  excerpt      String?
+  count        Int      @default(1)
+
+  @@index([at])
+  @@index([callId])
+  @@index([targetId, at])
+  @@index([endpointId, at])
 }
 
 /// One single-use TOTP recovery code. Only the bcrypt hash is stored; consumed codes are

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ChevronDown, ChevronRight, Loader2, Lock, RefreshCw } from 'lucide-react';
-import type { GatewayCallPage, GatewayCallView, GatewayEndpointView, GatewayPiiSwitches, GatewayPrivacyStatus, GatewaySettings, GatewayTargetView } from '@cerebro/shared';
+import { ChevronDown, ChevronRight, Loader2, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
+import type { GatewayCallPage, GatewayCallView, GatewayEndpointView, GatewayFindingView, GatewayPiiSwitches, GatewayPrivacyStatus, GatewaySettings, GatewayTargetView } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { Button } from '@/components/ui/button';
@@ -37,6 +37,7 @@ export function ActivityTab() {
   const [endpointId, setEndpointId] = useState(params.get('endpoint') ?? '');
   const [targetId, setTargetId] = useState('');
   const [decision, setDecision] = useState('');
+  const [onlyFindings, setOnlyFindings] = useState(params.get('findings') === '1');
   const [tool, setTool] = useState('');
   const [page, setPage] = useState<GatewayCallPage | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -54,6 +55,7 @@ export function ActivityTab() {
     if (endpointId) q.set('endpointId', endpointId);
     if (targetId) q.set('targetId', targetId);
     if (decision) q.set('decision', decision);
+    if (onlyFindings) q.set('findings', '1');
     if (tool.trim()) q.set('tool', tool.trim());
     if (before) q.set('before', before);
     return `/api/gateway/calls?${q.toString()}`;
@@ -73,7 +75,7 @@ export function ActivityTab() {
     } finally { setLoadingMore(false); }
   }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { void load(); }, [endpointId, targetId, decision]);
+  useEffect(() => { void load(); }, [endpointId, targetId, decision, onlyFindings]);
 
   return (
     <div className="space-y-4">
@@ -81,6 +83,7 @@ export function ActivityTab() {
         Every request through the gateway, kept <RetentionSetting />. Results are never stored; arguments only as a short preview, with secrets removed before anything is written.
       </p>
       <CallLogPrivacy />
+      <RecentFindings onShowCalls={() => setOnlyFindings(true)} />
       <div className="flex flex-wrap items-center gap-2">
         <select className={selCls} value={endpointId} onChange={(e) => setEndpointId(e.target.value)} aria-label="Endpoint">
           <option value="">All endpoints</option>
@@ -95,6 +98,10 @@ export function ActivityTab() {
           <option value="allowed">OK</option>
           <option value="denied">Refused</option>
           <option value="error">Failed</option>
+        </select>
+        <select className={selCls} value={onlyFindings ? '1' : ''} onChange={(e) => setOnlyFindings(e.target.value === '1')} aria-label="Result scanning">
+          <option value="">Any result</option>
+          <option value="1">With scan findings</option>
         </select>
         <form onSubmit={(e) => { e.preventDefault(); void load(); }} className="flex-1 min-w-[10rem]">
           <Input className="h-9" value={tool} onChange={(e) => setTool(e.target.value)} placeholder="Tool name, then Enter" />
@@ -139,6 +146,11 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
           <span className={cn('truncate block', compact ? 'text-xs' : 'text-sm', c.method === 'tools/call' ? 'font-mono' : 'text-muted-foreground')}>{what}</span>
           {why && <span className="text-xs text-muted-foreground truncate block">{why}</span>}
         </span>
+        {c.findingCount > 0 && (
+          <span className={cn('inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] shrink-0', SEV[c.findingSeverity ?? 'low'].cls)} title={`Result scanning found ${c.findingCount} thing${c.findingCount === 1 ? '' : 's'} (${c.findingSeverity}); the result was not changed`}>
+            <ShieldAlert className="h-3 w-3" />{c.findingCount}
+          </span>
+        )}
         {c.redactions > 0 && (
           <span className="inline-flex items-center gap-1 text-[11px] text-sky-300 shrink-0" title={`${c.redactions} secret${c.redactions === 1 ? '' : 's'} or personal detail${c.redactions === 1 ? '' : 's'} removed before this was stored`}>
             <Lock className="h-3 w-3" />{c.redactions}
@@ -162,8 +174,102 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
           {c.argsPreview != null && (
             <><dt className="text-muted-foreground">Arguments</dt><dd><pre className="whitespace-pre-wrap break-all font-mono text-[11px] bg-background/60 rounded p-2"><Redacted text={JSON.stringify(c.argsPreview, null, 2)} /></pre></dd></>
           )}
+          {c.findingCount > 0 && (<><dt className="text-muted-foreground">Scan</dt><dd><CallFindings callId={c.id} /></dd></>)}
+          {c.guardAction === 'none' && (<><dt className="text-muted-foreground">Scan</dt><dd>Result scanned, nothing found</dd></>)}
           {c.redactions > 0 && (<><dt className="text-muted-foreground">Removed</dt><dd>{c.redactions} secret{c.redactions === 1 ? '' : 's'} or personal detail{c.redactions === 1 ? '' : 's'}, before this was stored</dd></>)}
         </dl>
+      )}
+    </div>
+  );
+}
+
+const SEV: Record<GatewayFindingView['severity'], { label: string; cls: string }> = {
+  low: { label: 'Low', cls: 'bg-slate-500/15 text-slate-300' },
+  medium: { label: 'Medium', cls: 'bg-amber-400/15 text-amber-300' },
+  high: { label: 'High', cls: 'bg-red-500/15 text-red-300' },
+};
+
+const CATEGORY: Record<GatewayFindingView['category'], string> = {
+  injection: 'Prompt injection',
+  hidden_text: 'Hidden text',
+  exfil_link: 'Data-leaking link',
+  secret: 'Secret',
+};
+
+/** "ignore_instructions" → "ignore instructions"; secrets keep their type name. */
+const ruleLabel = (r: string) => r.replace(/_/g, ' ');
+
+/** One finding: severity, category and rule, count, and the excerpt (secrets masked). */
+function FindingLine({ f, showWhere = false }: { f: GatewayFindingView; showWhere?: boolean }) {
+  const s = SEV[f.severity];
+  return (
+    <div className="space-y-0.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium', s.cls)}>{s.label}</span>
+        <span className="font-medium">{CATEGORY[f.category] ?? f.category}</span>
+        <span className="text-muted-foreground">{ruleLabel(f.ruleId)}{f.count > 1 ? ` ×${f.count}` : ''}</span>
+        {showWhere && (
+          <span className="text-muted-foreground">
+            · <span className="font-mono">{f.toolName ?? '?'}</span>
+            {f.via === 'agent' ? ` on ${f.targetName ?? 'a target'} (Computer agent)` : f.endpointSlug ? ` via /gw/${f.endpointSlug}` : ''}
+            {f.via === 'endpoint' && f.targetName ? ` from ${f.targetName}` : ''} · {ago(f.at)}
+          </span>
+        )}
+      </div>
+      {f.excerpt && <div className="font-mono text-[11px] text-muted-foreground break-all bg-background/60 rounded px-2 py-1"><Redacted text={f.excerpt} /></div>}
+    </div>
+  );
+}
+
+/** A call's findings, loaded when the row is opened. */
+function CallFindings({ callId }: { callId: string }) {
+  const [items, setItems] = useState<GatewayFindingView[] | null>(null);
+  useEffect(() => { api.get<GatewayFindingView[]>(`/api/gateway/calls/${callId}/findings`).then(setItems).catch(() => setItems([])); }, [callId]);
+  if (items === null) return <span className="text-muted-foreground">Loading…</span>;
+  return (
+    <div className="space-y-2">
+      <p className="text-muted-foreground">Result scanning is watch-only for now: the result went to the caller unchanged.</p>
+      {items.map((f) => <FindingLine key={f.id} f={f} />)}
+    </div>
+  );
+}
+
+/**
+ * "Result scanning": the newest findings from gateway calls and Computer agents, collapsed to a
+ * one-line summary of the last 7 days. Watch-only: nothing was changed.
+ */
+export function RecentFindings({ onShowCalls }: { onShowCalls?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<GatewayFindingView[] | null>(null);
+  useEffect(() => { api.get<GatewayFindingView[]>('/api/gateway/findings?limit=100').then(setItems).catch(() => setItems([])); }, []);
+  if (items === null) return null;
+  const week = items.filter((f) => Date.now() - new Date(f.at).getTime() < 7 * 86_400_000);
+  const high = week.filter((f) => f.severity === 'high').length;
+  return (
+    <div className={panelCls}>
+      <button type="button" className="w-full flex items-center gap-3 px-5 py-2.5 text-left" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
+        <ShieldAlert className={cn('h-4 w-4', high ? 'text-red-300' : week.length ? 'text-amber-300' : 'text-emerald-300')} />
+        <span className="text-sm font-medium">Result scanning</span>
+        <span className="text-xs text-muted-foreground truncate">
+          Watching only{' · '}
+          {week.length ? `${week.length}${week.length === 100 ? '+' : ''} finding${week.length === 1 ? '' : 's'} in 7 days${high ? `, ${high} high` : ''}` : 'nothing found in 7 days'}
+        </span>
+      </button>
+      {open && (
+        <div className="px-5 pb-4 pt-3 space-y-3 text-xs border-t border-surface-border">
+          <p className="text-muted-foreground">
+            Every tool result, through an endpoint or to a Computer agent, is checked before it is returned for text aimed at the model ("ignore previous instructions", "don't tell the user",
+            chat-template tags, telling it to call one of this endpoint's tools), hidden text (invisible Unicode tag characters, zero-width runs, bidi overrides), images and links built to carry
+            data out, and secrets. For now it only records what it finds; results are not changed.
+            {onShowCalls && <> <button type="button" className="text-primary hover:underline" onClick={onShowCalls}>Show calls with findings</button></>}
+          </p>
+          {items.length === 0 ? <p className="text-muted-foreground">No findings yet.</p> : (
+            <div className="space-y-3 max-h-[28rem] overflow-y-auto pr-1">
+              {items.slice(0, 50).map((f) => <FindingLine key={f.id} f={f} showWhere />)}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

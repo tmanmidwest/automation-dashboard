@@ -8,6 +8,7 @@ import type {
   GatewayCallDecision,
   GatewayCallPage,
   GatewayEndpointStats,
+  GatewayFindingView,
   GatewayHistory,
   GatewayHistoryRange,
   GatewaySettings,
@@ -29,6 +30,7 @@ import { GATEWAY_DEFAULT_CALL_RETENTION_DAYS, type McpToolInfo } from '@cerebro/
 import { SettingsService } from '../settings/settings.service';
 import { resolveTools, sanitizeToolName, type CandidateTool, type ResolveBinding } from './tool-resolution';
 import { GatewayRedactor, parsePii } from './guard/gateway-redactor.service';
+import type { FindingRow } from './guard/gateway-guard.service';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const ALIAS = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$/;
@@ -325,7 +327,7 @@ export class GatewayEndpointsService {
    * Writes one call-log row, scrubbed first: secrets (and the personal data switched on) are
    * removed from the argument preview and the message. If scrubbing fails, neither is kept.
    */
-  async logCall(data: Prisma.GatewayCallUncheckedCreateInput): Promise<void> {
+  async logCall(data: Prisma.GatewayCallUncheckedCreateInput, findings: FindingRow[] = []): Promise<void> {
     let row: Prisma.GatewayCallUncheckedCreateInput;
     try {
       const s = await this.redactor.scrubber();
@@ -340,7 +342,56 @@ export class GatewayEndpointsService {
       this.logger.warn(`call log scrub failed, storing without arguments or message: ${String(err)}`);
       row = { ...data, argsPreview: undefined, errorText: data.errorText ? '[not stored: redaction failed]' : null, redactVersion: 0 };
     }
-    await this.prisma.gatewayCall.create({ data: row }).catch((err) => this.logger.warn(`call log write failed: ${String(err)}`));
+    try {
+      const call = await this.prisma.gatewayCall.create({ data: row, select: { id: true } });
+      if (findings.length) {
+        await this.prisma.gatewayFinding.createMany({
+          data: findings.map((f) => ({ ...f, callId: call.id, endpointId: row.endpointId, endpointSlug: row.endpointSlug })),
+        });
+      }
+    } catch (err) {
+      this.logger.warn(`call log write failed: ${String(err)}`);
+    }
+  }
+
+  /** Result-scanning findings, newest first (gateway calls and Computer agents). */
+  async findings(q: { callId?: string; endpointId?: string; targetId?: string; category?: string; severity?: string; via?: string; before?: string; limit?: number }): Promise<GatewayFindingView[]> {
+    const limit = Math.min(Math.max(Number(q.limit) || 50, 1), 500);
+    const where: Prisma.GatewayFindingWhereInput = {};
+    if (q.callId) where.callId = q.callId;
+    if (q.endpointId) where.endpointId = q.endpointId;
+    if (q.targetId) where.targetId = q.targetId;
+    if (q.category) where.category = q.category;
+    if (q.severity === 'high') where.severity = 'high';
+    if (q.severity === 'medium') where.severity = { in: ['medium', 'high'] };
+    if (q.via === 'endpoint' || q.via === 'agent') where.via = q.via;
+    if (q.before) {
+      const d = new Date(q.before);
+      if (!Number.isNaN(d.getTime())) where.at = { lt: d };
+    }
+    const rows = await this.prisma.gatewayFinding.findMany({ where, orderBy: { at: 'desc' }, take: limit });
+    const targetIds = [...new Set(rows.map((r) => r.targetId).filter((x): x is string => !!x))];
+    const names = new Map(
+      (targetIds.length ? await this.prisma.mcpServer.findMany({ where: { id: { in: targetIds } }, select: { id: true, name: true } }) : []).map((t) => [t.id, t.name]),
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      at: r.at.toISOString(),
+      callId: r.callId,
+      via: r.via === 'agent' ? 'agent' : 'endpoint',
+      endpointId: r.endpointId,
+      endpointSlug: r.endpointSlug,
+      targetId: r.targetId,
+      targetName: r.targetId ? names.get(r.targetId) ?? null : null,
+      toolName: r.toolName,
+      source: r.source,
+      category: r.category as GatewayFindingView['category'],
+      ruleId: r.ruleId,
+      severity: r.severity as GatewayFindingView['severity'],
+      action: r.action,
+      excerpt: r.excerpt,
+      count: r.count,
+    }));
   }
 
   async calls(q: {
@@ -358,6 +409,8 @@ export class GatewayEndpointsService {
     q?: string;
     /** Only tools/call (leave out tools/list and the like). */
     toolsOnly?: boolean;
+    /** Only calls whose result scanning found something. */
+    findings?: boolean;
     before?: string;
     /** Only calls at or after this time. */
     since?: string;
@@ -381,6 +434,7 @@ export class GatewayEndpointsService {
     const and: Prisma.GatewayCallWhereInput[] = [];
     if (q.toolExact) where.toolName = q.toolExact;
     if (q.toolsOnly) where.method = 'tools/call';
+    if (q.findings) where.findingCount = { gt: 0 };
     if (q.callerKey) and.push(callerWhere(q.callerKey));
     if (q.q?.trim()) {
       const t = q.q.trim();
@@ -566,6 +620,7 @@ export class GatewayEndpointsService {
     const { callRetentionDays } = await this.getSettings();
     const cutoff = new Date(Date.now() - callRetentionDays * 86_400_000);
     const { count } = await this.prisma.gatewayCall.deleteMany({ where: { at: { lt: cutoff } } });
+    await this.prisma.gatewayFinding.deleteMany({ where: { at: { lt: cutoff } } });
     if (count) this.logger.log(`Removed ${count} gateway call-log rows older than ${callRetentionDays} days.`);
     return count;
   }
@@ -747,6 +802,9 @@ function callView(c: GatewayCall): GatewayCallView {
     resBytes: c.resBytes,
     argsPreview: c.argsPreview ?? null,
     redactions: c.redactions,
+    guardAction: (c.guardAction as GatewayCallView['guardAction']) ?? null,
+    findingCount: c.findingCount,
+    findingSeverity: (c.findingSeverity as GatewayCallView['findingSeverity']) ?? null,
     errorText: c.errorText,
   };
 }
