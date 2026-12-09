@@ -76,8 +76,13 @@ export interface TargetCheckEvent {
  * never in headless runs, and only approved definitions are ever offered.
  * See docs/mcp-gateway.md and docs/assistant-computer.md.
  */
-/** Sees each result Computer agents get from a target (the gateway's result scanner). */
-export type ResultObserver = (e: { serverId: string; tool: string; result: Awaited<ReturnType<Client['callTool']>> }) => Promise<void>;
+type CallResult = Awaited<ReturnType<Client['callTool']>>;
+
+/**
+ * Sees each result Computer agents get from a target and may change it (the gateway's result
+ * scanner: warn, redact or withhold). Returns the result to use.
+ */
+export type ResultObserver = (e: { serverId: string; tool: string; result: CallResult }) => Promise<CallResult>;
 
 @Injectable()
 export class McpServersService implements OnModuleInit, OnModuleDestroy {
@@ -441,8 +446,9 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Set by the gateway's result scanner (GatewayGuardService) so Computer agents' calls are
-   * scanned too: it sees every result `callTool` returns. The gateway's own endpoint calls use
-   * `callToolRaw` and scan there. Never changes the result; errors in it are ignored.
+   * scanned too: it sees every result `callTool` returns and can warn, redact or withhold it
+   * (gateway default policy). The gateway's own endpoint calls use `callToolRaw` and scan
+   * there. If it fails, the result is used as it came.
    */
   private resultObserver: ResultObserver | null = null;
 
@@ -452,8 +458,11 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
 
   /** Call one tool, reconnecting once if the session dropped. Returns the result as text. */
   async callTool(serverId: string, tool: string, args: Record<string, unknown>): Promise<string> {
-    const result = await this.callToolRaw(serverId, tool, args);
-    if (this.resultObserver) await this.resultObserver({ serverId, tool, result }).catch(() => undefined);
+    let result = await this.callToolRaw(serverId, tool, args);
+    if (this.resultObserver) {
+      const raw = result;
+      result = await this.resultObserver({ serverId, tool, result: raw }).catch(() => raw);
+    }
     const text = resultText(result);
     if (result.isError) throw new Error(text || 'The MCP tool reported an error.');
     return text;

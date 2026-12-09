@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { ago, panelCls, stripCls } from './ui';
+import { ActionChip, ExceptionsEditor, GuardTestBox, PolicyFields } from './GuardPolicy';
 
 const DECISION: Record<GatewayCallView['decision'], { label: string; cls: string }> = {
   allowed: { label: 'OK', cls: 'bg-emerald-500/10 text-emerald-300' },
@@ -147,7 +148,7 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
           {why && <span className="text-xs text-muted-foreground truncate block">{why}</span>}
         </span>
         {c.findingCount > 0 && (
-          <span className={cn('inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] shrink-0', SEV[c.findingSeverity ?? 'low'].cls)} title={`Result scanning found ${c.findingCount} thing${c.findingCount === 1 ? '' : 's'} (${c.findingSeverity}); the result was not changed`}>
+          <span className={cn('inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] shrink-0', SEV[c.findingSeverity ?? 'low'].cls)} title={`Result scanning found ${c.findingCount} thing${c.findingCount === 1 ? '' : 's'} (${c.findingSeverity}); ${GUARD_SAID[c.guardAction ?? 'logged'] ?? ''}`}>
             <ShieldAlert className="h-3 w-3" />{c.findingCount}
           </span>
         )}
@@ -174,7 +175,7 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
           {c.argsPreview != null && (
             <><dt className="text-muted-foreground">Arguments</dt><dd><pre className="whitespace-pre-wrap break-all font-mono text-[11px] bg-background/60 rounded p-2"><Redacted text={JSON.stringify(c.argsPreview, null, 2)} /></pre></dd></>
           )}
-          {c.findingCount > 0 && (<><dt className="text-muted-foreground">Scan</dt><dd><CallFindings callId={c.id} /></dd></>)}
+          {c.findingCount > 0 && (<><dt className="text-muted-foreground">Scan</dt><dd><CallFindings callId={c.id} action={c.guardAction} /></dd></>)}
           {c.guardAction === 'none' && (<><dt className="text-muted-foreground">Scan</dt><dd>Result scanned, nothing found</dd></>)}
           {c.redactions > 0 && (<><dt className="text-muted-foreground">Removed</dt><dd>{c.redactions} secret{c.redactions === 1 ? '' : 's'} or personal detail{c.redactions === 1 ? '' : 's'}, before this was stored</dd></>)}
         </dl>
@@ -182,6 +183,13 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
     </div>
   );
 }
+
+const GUARD_SAID: Record<string, string> = {
+  logged: 'only logged, the result was not changed',
+  redacted: 'secrets or links were removed from the result',
+  warned: 'the model was warned not to follow it',
+  blocked: 'the result was withheld',
+};
 
 const SEV: Record<GatewayFindingView['severity'], { label: string; cls: string }> = {
   low: { label: 'Low', cls: 'bg-slate-500/15 text-slate-300' },
@@ -206,6 +214,7 @@ function FindingLine({ f, showWhere = false }: { f: GatewayFindingView; showWher
     <div className="space-y-0.5">
       <div className="flex flex-wrap items-center gap-2">
         <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium', s.cls)}>{s.label}</span>
+        <ActionChip action={f.action} />
         <span className="font-medium">{CATEGORY[f.category] ?? f.category}</span>
         <span className="text-muted-foreground">{ruleLabel(f.ruleId)}{f.count > 1 ? ` ×${f.count}` : ''}</span>
         {showWhere && (
@@ -222,29 +231,47 @@ function FindingLine({ f, showWhere = false }: { f: GatewayFindingView; showWher
 }
 
 /** A call's findings, loaded when the row is opened. */
-function CallFindings({ callId }: { callId: string }) {
+function CallFindings({ callId, action }: { callId: string; action: string | null }) {
   const [items, setItems] = useState<GatewayFindingView[] | null>(null);
   useEffect(() => { api.get<GatewayFindingView[]>(`/api/gateway/calls/${callId}/findings`).then(setItems).catch(() => setItems([])); }, [callId]);
   if (items === null) return <span className="text-muted-foreground">Loading…</span>;
   return (
     <div className="space-y-2">
-      <p className="text-muted-foreground">Result scanning is watch-only for now: the result went to the caller unchanged.</p>
+      <p className="text-muted-foreground">{GUARD_SAID[action ?? 'logged'] ? `${GUARD_SAID[action ?? 'logged'].replace(/^./, (x) => x.toUpperCase())}.` : ''}</p>
       {items.map((f) => <FindingLine key={f.id} f={f} />)}
     </div>
   );
 }
 
 /**
- * "Result scanning": the newest findings from gateway calls and Computer agents, collapsed to a
- * one-line summary of the last 7 days. Watch-only: nothing was changed.
+ * "Result scanning": the gateway default policy (endpoints without their own, and Computer
+ * agents), agents' exceptions, a Test box, and the newest findings, collapsed to a one-line
+ * summary of the last 7 days.
  */
 export function RecentFindings({ onShowCalls }: { onShowCalls?: () => void }) {
+  const { can } = useAuth();
+  const manage = can('gateway:manage');
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<GatewayFindingView[] | null>(null);
-  useEffect(() => { api.get<GatewayFindingView[]>('/api/gateway/findings?limit=100').then(setItems).catch(() => setItems([])); }, []);
+  const [settings, setSettings] = useState<GatewaySettings | null>(null);
+  const [draft, setDraft] = useState<Pick<GatewaySettings, 'guardPolicy' | 'guardExceptions'> | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => {
+    api.get<GatewayFindingView[]>('/api/gateway/findings?limit=100').then(setItems).catch(() => setItems([]));
+    api.get<GatewaySettings>('/api/gateway/settings').then((s) => { setSettings(s); setDraft({ guardPolicy: s.guardPolicy, guardExceptions: s.guardExceptions }); }).catch(() => undefined);
+  }, []);
+  async function save() {
+    if (!draft) return;
+    setMsg(null);
+    try {
+      const s = await api.put<GatewaySettings>('/api/gateway/settings', draft);
+      setSettings(s); setDraft({ guardPolicy: s.guardPolicy, guardExceptions: s.guardExceptions }); setMsg('Saved.');
+    } catch (e) { setMsg(e instanceof ApiError ? e.message : 'Could not save.'); }
+  }
   if (items === null) return null;
   const week = items.filter((f) => Date.now() - new Date(f.at).getTime() < 7 * 86_400_000);
   const high = week.filter((f) => f.severity === 'high').length;
+  const dirty = !!(draft && settings && JSON.stringify(draft) !== JSON.stringify({ guardPolicy: settings.guardPolicy, guardExceptions: settings.guardExceptions }));
   return (
     <div className={panelCls}>
       <button type="button" className="w-full flex items-center gap-3 px-5 py-2.5 text-left" onClick={() => setOpen(!open)}>
@@ -252,18 +279,34 @@ export function RecentFindings({ onShowCalls }: { onShowCalls?: () => void }) {
         <ShieldAlert className={cn('h-4 w-4', high ? 'text-red-300' : week.length ? 'text-amber-300' : 'text-emerald-300')} />
         <span className="text-sm font-medium">Result scanning</span>
         <span className="text-xs text-muted-foreground truncate">
-          Watching only{' · '}
-          {week.length ? `${week.length}${week.length === 100 ? '+' : ''} finding${week.length === 1 ? '' : 's'} in 7 days${high ? `, ${high} high` : ''}` : 'nothing found in 7 days'}
+          {week.length ? `${week.length}${week.length === 100 ? '+' : ''} finding${week.length === 1 ? '' : 's'} in 7 days${high ? `, ${high} high` : ''}` : 'Nothing found in 7 days'}
         </span>
       </button>
       {open && (
-        <div className="px-5 pb-4 pt-3 space-y-3 text-xs border-t border-surface-border">
+        <div className="px-5 pb-4 pt-3 space-y-4 text-xs border-t border-surface-border">
           <p className="text-muted-foreground">
             Every tool result, through an endpoint or to a Computer agent, is checked before it is returned for text aimed at the model ("ignore previous instructions", "don't tell the user",
-            chat-template tags, telling it to call one of this endpoint's tools), hidden text (invisible Unicode tag characters, zero-width runs, bidi overrides), images and links built to carry
-            data out, and secrets. For now it only records what it finds; results are not changed.
+            chat-template tags, telling it to call one of the endpoint's tools), hidden text (invisible Unicode tag characters, zero-width runs, bidi overrides), images and links built to carry
+            data out, and secrets. The policy decides what happens; low-severity findings are only logged.
             {onShowCalls && <> <button type="button" className="text-primary hover:underline" onClick={onShowCalls}>Show calls with findings</button></>}
           </p>
+          {draft && (
+            <div className="space-y-3 rounded-xl bg-background/40 p-4">
+              <div className="text-sm font-medium">Default policy</div>
+              <p className="text-muted-foreground">Used by every endpoint that has no policy of its own (Endpoint → Settings) and by Computer agents.</p>
+              <PolicyFields policy={draft.guardPolicy} onChange={(p) => setDraft({ ...draft, guardPolicy: p })} disabled={!manage} />
+              <div className="text-sm font-medium pt-2">Computer agent exceptions</div>
+              <ExceptionsEditor value={draft.guardExceptions} onChange={(v) => setDraft({ ...draft, guardExceptions: v })} disabled={!manage} placeholder="upstream tool name, e.g. get_*" />
+              {manage && (
+                <div className="flex items-center gap-3">
+                  <Button size="sm" onClick={() => void save()} disabled={!dirty}>Save default policy</Button>
+                  {msg && <span className={msg === 'Saved.' ? 'text-emerald-400' : 'text-destructive'}>{msg}</span>}
+                </div>
+              )}
+              <div className="text-sm font-medium pt-2">Test</div>
+              <GuardTestBox />
+            </div>
+          )}
           {items.length === 0 ? <p className="text-muted-foreground">No findings yet.</p> : (
             <div className="space-y-3 max-h-[28rem] overflow-y-auto pr-1">
               {items.slice(0, 50).map((f) => <FindingLine key={f.id} f={f} showWhere />)}

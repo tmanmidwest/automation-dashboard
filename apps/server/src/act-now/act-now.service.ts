@@ -241,6 +241,24 @@ export class ActNowService {
     };
   }
 
+  /** High-severity injection / hidden-text findings from a target in the last 7 days. */
+  private async injectionFor(targetId: string): Promise<GatewayTargetIn['injection']> {
+    const rows = await this.prisma.gatewayFinding.findMany({
+      where: { targetId, severity: 'high', category: { in: ['injection', 'hidden_text'] }, at: { gte: new Date(Date.now() - 7 * 86_400_000) } },
+      orderBy: { at: 'desc' },
+      take: 200,
+      select: { ruleId: true, at: true, excerpt: true, action: true },
+    });
+    if (!rows.length) return null;
+    return {
+      count: rows.length,
+      rules: [...new Set(rows.map((r) => r.ruleId))].sort(),
+      lastAt: rows[0].at,
+      excerpt: rows[0].excerpt?.slice(0, 200) ?? null,
+      actions: [...new Set(rows.map((r) => r.action))],
+    };
+  }
+
   private async gatewayInput(): Promise<GatewayTargetIn[]> {
     const rows = await this.prisma.mcpServer.findMany({
       where: { enabled: true },
@@ -271,6 +289,7 @@ export class ActNowService {
         changed: r.toolRows.filter((t) => t.status === 'changed').map((t) => t.name).sort(),
         pending: r.toolRows.filter((t) => t.status === 'pending').map((t) => t.name).sort(),
         endpoints: [...new Set(r.bindings.map((b) => b.endpoint.name))].sort(),
+        injection: await this.injectionFor(r.id),
       });
     }
     return out;

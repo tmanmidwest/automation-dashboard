@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Security
+- **MCP Gateway result scanning actions** (docs/mcp-gateway.md, "Actions and policy"; migration
+  0077). Findings now act: secrets are redacted and injection, hidden text and data-leaking links
+  get a warning note by default (hidden characters stripped); any category can be set to off,
+  log, warn, redact (secrets, links) or block. Gateway default policy plus a per-endpoint policy
+  and per-tool exceptions, a Test box, `gateway.result_blocked` / `gateway.injection_seen` alerts
+  and an Act Now card for injection.
 - **MCP Gateway result scanning, watch-only** (docs/mcp-gateway.md, "Result scanning";
   migration 0076). Every tool result, through an endpoint or to a Computer agent, is checked for
   prompt injection, hidden Unicode text, data-leaking links and secrets before it is returned.

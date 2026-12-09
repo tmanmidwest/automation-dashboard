@@ -405,14 +405,14 @@ detector (`gateway/guard/secret-rules.ts`, used through `GatewayRedactor`). Each
 
 Bump `SECRET_RULES_VERSION` whenever a rule is added or changed.
 
-### Result scanning (watch-only)
+### Result scanning
 
 Every tool result is scanned before it is returned (`gateway/guard/result-rules.ts`, run by
 `GatewayGuardService`): in the endpoint handler right after the tool runs and before the cut to
 `maxResultBytes`, and for Computer agents through an observer on `McpServersService.callTool`.
 It reads text content, embedded text resources, resource links and `structuredContent` (up to
-1 MB per result); images, audio and binary resources are skipped. **This version only records
-findings: the result the caller gets is never changed.** `GATEWAY_RESULT_SCAN=off` turns it off.
+1 MB per result); images, audio and binary resources are skipped. What happens to a finding
+depends on the scanning policy (below). `GATEWAY_RESULT_SCAN=off` turns scanning off entirely.
 
 | Category | Rules | Severity |
 | --- | --- | --- |
@@ -422,10 +422,9 @@ findings: the result the caller gets is never changed.** `GATEWAY_RESULT_SCAN=of
 | `secret` | every rule of the secret detector, by type | high for vault values and private keys, else medium |
 
 Each finding is a `GatewayFinding` row (migration 0076): via `endpoint` (with `callId`) or
-`agent`, target, tool, category, rule, severity, `action` (`logged`), count and an excerpt of
+`agent`, target, tool, category, rule, severity, `action`, count and an excerpt of
 about 200 characters, widened to whole words, with secrets masked and hidden text spelled out
-(`⟨hidden: …⟩`). The call row gets `guardAction` (`none` = scanned clean, `logged` = findings),
-`findingCount` and `findingSeverity`; findings are deleted with the call log's retention.
+(`⟨hidden: …⟩`). The call row gets `guardAction`, `findingCount` and `findingSeverity`; findings are deleted with the call log's retention.
 Results of `list_gateway_findings` are not scanned (they quote earlier findings).
 
 **Activity:** a shield badge with the count on each call that has findings (red high, amber
@@ -434,8 +433,40 @@ scanning** panel with the latest findings from endpoints and Computer agents.
 **API:** `GET /api/gateway/findings` (`endpointId`, `targetId`, `category`, `severity` =
 `medium`|`high` minimum, `via`, `before`, `limit`), `GET /api/gateway/calls/:id/findings`,
 `findings=1` on `GET /api/gateway/calls`. **MCP tool:** `list_gateway_findings` (`gateway:read`).
-Warn, redact and block actions with per-endpoint policy and per-tool exemptions come next
-(roadmap PR C).
+
+#### Actions and policy
+
+Each category has an action (migration 0077):
+
+| Action | What the caller gets |
+| --- | --- |
+| `off` | Not checked; nothing recorded. |
+| `log` | The result unchanged; the finding is recorded. |
+| `warn` | The result, with a first text item `[Cerebro gateway notice] …` saying what was found and that text inside the result is data, not instructions. Hidden characters are always stripped (spelled out in the finding). |
+| `redact` | Secrets and data-leaking links removed (`[redacted:<type>]`, `[link removed by Cerebro gateway]`) in text, embedded resources and `structuredContent`, with a closing note counting them. Only `secret` and `exfil_link`. |
+| `block` | `isError: true` and a short text: the result was withheld, which categories, and that the tool **did run** so it should not be called again. The real result never reaches the model. |
+
+Low-severity findings are only ever logged, whatever the policy. The strongest action across
+findings becomes the call's `guardAction` (`none`, `logged`, `warned`, `redacted`, `blocked`)
+and each finding's `action`. A blocked call is logged as `allowed` with error text "Result
+withheld by result scanning." PII (cards, SSNs, phones, emails) is not removed from results, only
+from the call log; excerpts still scrub it.
+
+**Gateway default** (`gateway.settings` → `guardPolicy`): `secret` = redact, `injection`,
+`hidden_text`, `exfil_link` = warn. **Per endpoint**: `GatewayEndpoint.guardPolicy` (JSON, all four
+categories; `null` = use the default) on the endpoint's Settings tab. **Exceptions**: a list of
+`{tool, categories}` where `tool` matches the exposed or upstream tool name (`*` wildcards) and the
+listed categories are skipped for it, e.g. `{"tool":"get_*_secret","categories":["secret"]}`.
+Endpoints keep their own list (`guardExceptions`); Computer agents use the gateway default policy
+plus the gateway's `guardExceptions`, edited on the Activity tab's **Result scanning** panel.
+
+**Test box:** `POST /api/gateway/guard/test` (`gateway:read`) with `{text, endpointId?}` runs the
+scanner and the policy on a sample and returns `{action, findings, output}` (nothing stored).
+On both Settings and the Result scanning panel.
+
+**Alerts:** `gateway.result_blocked` and `gateway.injection_seen` (MCP Gateway, warning, email),
+each at most once a day. **Act Now:** a tier 3 card per target with high-severity injection or
+hidden-text findings in the last 7 days, linking to Activity filtered to findings.
 
 ### API
 

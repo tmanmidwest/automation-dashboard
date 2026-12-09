@@ -500,7 +500,7 @@ export class ToolCatalogService {
       read({
         name: 'list_gateway_findings',
         description:
-          'What MCP gateway result scanning found in tool results, newest first: prompt injection (text telling the model to ignore instructions, call tools or hide things from the user), hidden text (Unicode tag characters, zero-width runs, bidi overrides), links built to leak data, and secrets. Covers gateway endpoint calls and Computer agents. Scanning is watch-only: results were not changed. Each finding has the tool, target, rule, severity, a short excerpt (secrets masked) and how many times it matched.',
+          'What MCP gateway result scanning found in tool results, newest first: prompt injection (text telling the model to ignore instructions, call tools or hide things from the user), hidden text (Unicode tag characters, zero-width runs, bidi overrides), links built to leak data, and secrets. Covers gateway endpoint calls and Computer agents. Each finding has the tool, target, rule, severity, what the gateway did (logged, warned, redacted or blocked), a short excerpt (secrets masked) and how many times it matched.',
         permission: 'gateway:read',
         inputSchema: {
           endpoint: z.string().optional().describe('Endpoint slug, e.g. "cerebro"'),

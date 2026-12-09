@@ -235,6 +235,9 @@ export interface GatewayEndpointView {
   confirmWrites: boolean;
   rateLimitPerMin: number;
   maxResultBytes: number;
+  /** Result scanning policy for this endpoint; null = the gateway default. */
+  guardPolicy: GatewayGuardPolicy | null;
+  guardExceptions: GatewayGuardException[];
   /** Path of the MCP endpoint, e.g. /gw/home/mcp. */
   path: string;
   /** Full URL when APP_URL is set, else null (the UI prefixes its own origin). */
@@ -261,6 +264,9 @@ export interface GatewayEndpointInput {
   confirmWrites?: boolean;
   rateLimitPerMin?: number;
   maxResultBytes?: number;
+  /** null = use the gateway default. */
+  guardPolicy?: GatewayGuardPolicy | null;
+  guardExceptions?: GatewayGuardException[];
 }
 
 /** Body of POST /api/gateway/endpoints/:id/bindings (and PUT …/bindings/:bindingId). */
@@ -337,7 +343,43 @@ export interface GatewayCallView {
   findingSeverity: GatewayFindingSeverity | null;
 }
 
-export type GatewayGuardAction = 'none' | 'logged';
+/** What result scanning did to a call's result (the strongest action taken). */
+export type GatewayGuardAction = 'none' | 'logged' | 'redacted' | 'warned' | 'blocked';
+
+/** What to do when result scanning finds something of a category. */
+export type GatewayGuardSetting = 'off' | 'log' | 'warn' | 'redact' | 'block';
+
+/** One action per finding category. Injection and hidden text can't be "redact". */
+export interface GatewayGuardPolicy {
+  secret: GatewayGuardSetting;
+  injection: GatewayGuardSetting;
+  hidden_text: GatewayGuardSetting;
+  exfil_link: GatewayGuardSetting;
+}
+
+/** Tools (exposed name, or upstream name for Computer agents; `*` wildcards) left out of some categories. */
+export interface GatewayGuardException {
+  tool: string;
+  categories: GatewayFindingCategory[];
+}
+
+export const GATEWAY_DEFAULT_GUARD_POLICY: GatewayGuardPolicy = { secret: 'redact', injection: 'warn', hidden_text: 'warn', exfil_link: 'warn' };
+
+/** Settings allowed for each category. */
+export const GATEWAY_GUARD_CHOICES: Record<keyof GatewayGuardPolicy, GatewayGuardSetting[]> = {
+  secret: ['off', 'log', 'warn', 'redact', 'block'],
+  injection: ['off', 'log', 'warn', 'block'],
+  hidden_text: ['off', 'log', 'warn', 'block'],
+  exfil_link: ['off', 'log', 'warn', 'redact', 'block'],
+};
+
+/** POST /api/gateway/guard/test: what scanning would find and do with some text. */
+export interface GatewayGuardTestResult {
+  action: GatewayGuardAction;
+  findings: { category: GatewayFindingCategory; ruleId: string; severity: GatewayFindingSeverity; action: string; count: number; excerpt: string }[];
+  /** The text the model would get (first 4,000 characters), or the refusal when blocked. */
+  output: string;
+}
 export type GatewayFindingCategory = 'injection' | 'hidden_text' | 'exfil_link' | 'secret';
 export type GatewayFindingSeverity = 'low' | 'medium' | 'high';
 
@@ -392,6 +434,10 @@ export interface GatewaySettings {
    * (always removed). Defaults: cards and SSNs on, phone numbers and emails off.
    */
   redactPii: GatewayPiiSwitches;
+  /** Result scanning: the default for every endpoint and the policy for Computer agents. */
+  guardPolicy: GatewayGuardPolicy;
+  /** Computer agents only: upstream tool names (wildcards) left out of some categories. */
+  guardExceptions: GatewayGuardException[];
 }
 
 export interface GatewayPiiSwitches {

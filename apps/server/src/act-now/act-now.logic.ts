@@ -614,6 +614,8 @@ export interface GatewayTargetIn {
   pending: string[];
   /** Endpoints that use it (names). */
   endpoints: string[];
+  /** High-severity injection / hidden-text findings in its results over the last 7 days. */
+  injection?: { count: number; rules: string[]; lastAt: Date; excerpt: string | null; actions: string[] } | null;
 }
 
 /**
@@ -649,6 +651,23 @@ export function gatewayItems(targets: GatewayTargetIn[], now: Date = new Date())
         count: t.endpoints.length,
         evidence: [{ label: t.url, note: t.lastError ?? undefined }],
         links,
+      }, now));
+    }
+    if (t.injection && t.injection.count > 0) {
+      const sig = createHash('sha256').update(t.injection.rules.slice().sort().join('\n')).digest('hex').slice(0, 10);
+      const only = t.injection.actions.every((a) => a === 'logged');
+      out.push(finish({
+        ...base,
+        tier: 3 as const,
+        key: `gateway-injection:${t.id}:${sig}`,
+        title: `MCP target “${t.name}” returned text aimed at the model`,
+        reason: [`${plural(t.injection.count, 'high-severity finding', 'high-severity findings')} in 7 days`, t.injection.rules.map((r) => r.replace(/_/g, ' ')).join(', '), used].join(' · '),
+        why: `Result scanning found instructions or hidden text in this server's tool results, the way a compromised server, or content someone planted in the data it reads, tries to steer a model.${only ? ' The policy only logged them, so the model got the text as it was.' : ' The gateway warned the model or withheld the results, as its policy says.'}`,
+        fix: 'Look at the findings under MCP Gateway → Activity (filter "With scan findings"). If the text is not something this server should ever return, disable the target and check the server and the data behind it; if it is expected, add an exception for that tool on the endpoint.',
+        since: t.injection.lastAt.toISOString(),
+        count: t.injection.count,
+        evidence: [{ label: t.injection.rules.join(', '), note: t.injection.excerpt ?? undefined }],
+        links: [{ label: 'Open Activity', to: '/gateway?tab=activity&findings=1' }, ...links],
       }, now));
     }
     const review = [...t.changed, ...t.pending];

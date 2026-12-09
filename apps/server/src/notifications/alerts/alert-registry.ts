@@ -495,6 +495,26 @@ export const ALERT_TYPES: AlertTypeDef[] = [
     defaultChannels: ['email'],
     connectorScoped: false,
   },
+  {
+    key: 'gateway.injection_seen',
+    label: 'Possible prompt injection in an MCP result',
+    description: 'Result scanning found text aimed at the model (instructions, hidden text) in a tool result. Once a day per target and rule. The alert says whether the gateway warned the model, withheld the result or only logged it.',
+    category: 'MCP Gateway',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+  },
+  {
+    key: 'gateway.result_blocked',
+    label: 'MCP result withheld',
+    description: 'Result scanning withheld a tool result under a Block policy. The tool had already run. Once a day per tool.',
+    category: 'MCP Gateway',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+  },
 
   // ── Docker ───────────────────────────────────────────────
   {
