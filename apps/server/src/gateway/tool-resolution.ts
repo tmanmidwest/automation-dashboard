@@ -121,7 +121,12 @@ export function argsPreview(args: Record<string, unknown>, extraKeys: string[] =
       }
       return o;
     }
-    if (typeof v === 'string' && v.length > 200) return `${v.slice(0, 200)}…`;
+    if (typeof v === 'string' && v.length > 200) {
+      // Cut at the end of the token running past 200 (up to 400) so a secret is never split
+      // in two: the call log's scrubber can only recognise it whole.
+      const end = v.slice(200, 400).search(/[\s"',;&]/);
+      return `${v.slice(0, end === -1 ? 400 : 200 + end)}…`;
+    }
     return v;
   };
   const out = redact(args, 0);

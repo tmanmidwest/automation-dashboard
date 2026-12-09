@@ -329,6 +329,8 @@ export interface GatewayCallView {
   resBytes: number | null;
   argsPreview: unknown;
   errorText: string | null;
+  /** Secrets and personal data removed from what was stored (preview and message). */
+  redactions: number;
 }
 
 /** Time ranges the call history offers. */
@@ -356,6 +358,33 @@ export interface GatewayHistory {
 export interface GatewaySettings {
   /** Days the call log keeps each call (1–730). */
   callRetentionDays: number;
+  /**
+   * Personal data removed from the call log, server log and audit trail, besides secrets
+   * (always removed). Defaults: cards and SSNs on, phone numbers and emails off.
+   */
+  redactPii: GatewayPiiSwitches;
+}
+
+export interface GatewayPiiSwitches {
+  /** Payment card numbers (Luhn-checked). */
+  cards: boolean;
+  /** US Social Security numbers (123-45-6789). */
+  ssn: boolean;
+  phone: boolean;
+  email: boolean;
+}
+
+/** GET /api/gateway/settings/privacy: the call log's scrubbing state. */
+export interface GatewayPrivacyStatus {
+  /** The secret rule set built into this server. */
+  rulesVersion: number;
+  /** Rule set plus personal-data switches, as stamped on each row. */
+  version: number;
+  /** Rows scrubbed under another version, waiting for the re-scrub. */
+  pending: number;
+  running: boolean;
+  lastRun: { at: string; scanned: number; changed: number; ms: number } | null;
+  redactPii: GatewayPiiSwitches;
 }
 export const GATEWAY_DEFAULT_CALL_RETENTION_DAYS = 90;
 

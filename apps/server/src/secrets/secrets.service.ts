@@ -37,6 +37,9 @@ function isJsonObject(value: string): boolean {
     return false;
   }
 }
+/** JSON fields of a stored credential that name things rather than hold the secret. */
+const NOT_SECRET_FIELD = /^(user(name)?|login|email|host(name)?|domain|url|uri|endpoint|server|port|kind|type|label|name|key_?type|token_?type|scope|scopes|expires(_?(in|at))?|issuer|client_?id|redirect_?uri)$/i;
+
 /** Only re-stamp lastUsedAt if the stored value is older than this (throttle polls). */
 const TOUCH_THROTTLE_MS = 5 * 60 * 1000;
 /** A secret with an expiry is "due" once it is within this window of expiring. */
@@ -136,6 +139,50 @@ export class SecretsService implements OnModuleInit {
   }
 
   private digestCache: { token: string; map: Map<string, string[]> } | null = null;
+
+  /**
+   * Keyed digests of every secret value Cerebro holds, for redaction (the gateway's call log
+   * scrubs any of them it finds; docs/mcp-gateway.md, "Call log privacy"). Unlike
+   * {@link digestAll} this also takes the secret fields inside JSON values (a typed
+   * credential's password, an OAuth sign-in's access and refresh tokens), but never the
+   * names around them (username, host, URL). Only values of 8+ characters. Same cache rule
+   * and, like digestAll, no lastUsedAt stamp.
+   */
+  async redactionDigests(): Promise<Set<string>> {
+    const stamp = await this.prisma.secret.aggregate({ _count: { key: true }, _max: { updatedAt: true } });
+    const token = `${stamp._count.key}:${stamp._max.updatedAt?.getTime() ?? 0}`;
+    if (this.redactionCache && this.redactionCache.token === token) return this.redactionCache.set;
+
+    const rows = await this.prisma.secret.findMany();
+    const set = new Set<string>();
+    const add = (v: string) => {
+      const t = v.trim();
+      if (t.length >= 8) set.add(this.crypto.valueDigest(t));
+    };
+    const walk = (v: unknown, depth: number) => {
+      if (depth > 4 || !v || typeof v !== 'object') return;
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+        if (typeof x === 'string') {
+          if (!NOT_SECRET_FIELD.test(k)) add(x);
+        } else walk(x, depth + 1);
+      }
+    };
+    for (const row of rows) {
+      let value: string;
+      try {
+        value = this.crypto.decrypt(row.ciphertext);
+      } catch {
+        continue;
+      }
+      const obj = parseObject(value);
+      if (obj) walk(obj, 0);
+      else add(value);
+    }
+    this.redactionCache = { token, set };
+    return set;
+  }
+
+  private redactionCache: { token: string; set: Set<string> } | null = null;
 
   async has(key: string): Promise<boolean> {
     const row = await this.prisma.secret.findUnique({ where: { key }, select: { key: true } });

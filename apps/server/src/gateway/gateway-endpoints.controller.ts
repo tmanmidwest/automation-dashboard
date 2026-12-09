@@ -6,6 +6,7 @@ import type {
   GatewayEndpointStats,
   GatewayHistory,
   GatewaySettings,
+  GatewayPrivacyStatus,
   GatewayEndpointView,
   GatewayResolvedTool,
   GatewayToolSettingInput,
@@ -15,6 +16,7 @@ import { CurrentUser, RequirePermissions, SessionOnly } from '../auth/decorators
 import { AuditService } from '../logging/audit.service';
 import { GatewayEndpointsService } from './gateway-endpoints.service';
 import { GatewayAccessService } from './gateway-access.service';
+import { GatewayRedactor } from './guard/gateway-redactor.service';
 
 /**
  * MCP Gateway endpoints (virtual MCP servers), their bound targets and per-tool settings,
@@ -28,6 +30,7 @@ export class GatewayEndpointsController {
     private readonly endpoints: GatewayEndpointsService,
     private readonly access: GatewayAccessService,
     private readonly audit: AuditService,
+    private readonly redactor: GatewayRedactor,
   ) {}
 
   @Get('endpoints')
@@ -54,6 +57,22 @@ export class GatewayEndpointsController {
     const s = await this.endpoints.setSettings(body ?? {});
     await this.record(user, 'gateway.settings_update', 'gateway', { ...s });
     return s;
+  }
+
+  /** The call log's scrubbing state: rule version, rows waiting for a re-scrub, last run. */
+  @Get('settings/privacy')
+  @RequirePermissions('gateway:read')
+  privacy(): Promise<GatewayPrivacyStatus> {
+    return this.redactor.status();
+  }
+
+  /** Re-scrub stored calls with the current rules now (runs in the background). */
+  @Post('settings/privacy/rescrub')
+  @RequirePermissions('gateway:manage')
+  async rescrub(@CurrentUser() user: SessionUser): Promise<GatewayPrivacyStatus> {
+    const started = this.redactor.startRescrub();
+    if (started) await this.record(user, 'gateway.call_log_rescrub', 'gateway', {});
+    return this.redactor.status();
   }
 
   @Get('endpoints/:id/stats')

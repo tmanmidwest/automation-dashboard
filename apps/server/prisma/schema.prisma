@@ -301,8 +301,9 @@ model GatewayEndpointTool {
   @@index([endpointId])
 }
 
-/// One gateway request (tools/list or tools/call), allowed or not. Kept 30 days. Results are
-/// never stored; arguments only as a redacted preview.
+/// One gateway request (tools/list or tools/call), allowed or not. Kept 90 days by default
+/// (configurable). Results are never stored; arguments only as a preview, and the preview and
+/// message are scrubbed of secrets and switched-on personal data before they are written.
 model GatewayCall {
   id            String   @id @default(cuid())
   at            DateTime @default(now())
@@ -327,8 +328,14 @@ model GatewayCall {
   resBytes      Int?
   argsPreview   Json?
   errorText     String?
+  /// Secrets and personal data removed from argsPreview and errorText.
+  redactions    Int      @default(0)
+  /// Rule set + personal-data switches the row was last scrubbed with (0 = never); rows from
+  /// another version are re-scrubbed nightly (guard/gateway-redactor.service.ts).
+  redactVersion Int      @default(0)
 
   @@index([at])
+  @@index([redactVersion])
   @@index([endpointId, at])
   @@index([targetId, at])
 }

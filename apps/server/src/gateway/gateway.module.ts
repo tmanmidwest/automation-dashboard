@@ -15,6 +15,7 @@ import { ConnectorsModule } from '../connectors/connectors.module';
 import { AppReplicatorModule } from '../app-replicator/app-replicator.module';
 import { SettingsModule } from '../settings/settings.module';
 import { McpModule } from '../mcp/mcp.module';
+import { GatewayRedactor } from './guard/gateway-redactor.service';
 
 /**
  * MCP Gateway (docs/mcp-gateway.md). Targets and tool pinning (PR 1); endpoints, the
@@ -26,7 +27,7 @@ import { McpModule } from '../mcp/mcp.module';
 @Module({
   imports: [AssistantModule, AuthModule, ToolsModule, NotificationsModule, ConnectorsModule, AppReplicatorModule, SettingsModule, McpModule],
   controllers: [GatewayTargetsController, GatewayEndpointsController, GatewayMcpController, GatewayCallersController],
-  providers: [GatewayEndpointsService, GatewayAccessService, GatewayHealthService, GatewayContainersService],
-  exports: [GatewayEndpointsService, GatewayAccessService],
+  providers: [GatewayEndpointsService, GatewayAccessService, GatewayHealthService, GatewayContainersService, GatewayRedactor],
+  exports: [GatewayEndpointsService, GatewayAccessService, GatewayRedactor],
 })
 export class GatewayModule {}

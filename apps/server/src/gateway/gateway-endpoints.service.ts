@@ -28,6 +28,7 @@ import { servedTools } from '../assistant/mcp-servers.service';
 import { GATEWAY_DEFAULT_CALL_RETENTION_DAYS, type McpToolInfo } from '@cerebro/shared';
 import { SettingsService } from '../settings/settings.service';
 import { resolveTools, sanitizeToolName, type CandidateTool, type ResolveBinding } from './tool-resolution';
+import { GatewayRedactor, parsePii } from './guard/gateway-redactor.service';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const ALIAS = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$/;
@@ -67,6 +68,7 @@ export class GatewayEndpointsService {
     private readonly prisma: PrismaService,
     private readonly catalog: ToolCatalogService,
     private readonly settingsStore: SettingsService,
+    private readonly redactor: GatewayRedactor,
   ) {}
 
   // ── gateway-wide settings ──────────────────────────────────────
@@ -74,7 +76,10 @@ export class GatewayEndpointsService {
   async getSettings(): Promise<GatewaySettings> {
     const raw = (await this.settingsStore.get<Partial<GatewaySettings>>(SETTINGS_KEY)) ?? {};
     const days = Number(raw.callRetentionDays);
-    return { callRetentionDays: Number.isInteger(days) && days >= 1 && days <= 730 ? days : GATEWAY_DEFAULT_CALL_RETENTION_DAYS };
+    return {
+      callRetentionDays: Number.isInteger(days) && days >= 1 && days <= 730 ? days : GATEWAY_DEFAULT_CALL_RETENTION_DAYS,
+      redactPii: parsePii(raw.redactPii),
+    };
   }
 
   async setSettings(input: Partial<GatewaySettings>): Promise<GatewaySettings> {
@@ -84,7 +89,12 @@ export class GatewayEndpointsService {
       if (!Number.isInteger(n) || n < 1 || n > 730) throw new BadRequestException('Keep calls for 1 to 730 days.');
       cur.callRetentionDays = n;
     }
+    if (input.redactPii !== undefined) {
+      if (!input.redactPii || typeof input.redactPii !== 'object') throw new BadRequestException('redactPii must be an object of switches.');
+      cur.redactPii = parsePii({ ...cur.redactPii, ...input.redactPii });
+    }
     await this.settingsStore.set(SETTINGS_KEY, cur);
+    this.redactor.invalidate();
     return cur;
   }
 
@@ -311,8 +321,26 @@ export class GatewayEndpointsService {
 
   // ── call log ───────────────────────────────────────────────────
 
+  /**
+   * Writes one call-log row, scrubbed first: secrets (and the personal data switched on) are
+   * removed from the argument preview and the message. If scrubbing fails, neither is kept.
+   */
   async logCall(data: Prisma.GatewayCallUncheckedCreateInput): Promise<void> {
-    await this.prisma.gatewayCall.create({ data }).catch((err) => this.logger.warn(`call log write failed: ${String(err)}`));
+    let row: Prisma.GatewayCallUncheckedCreateInput;
+    try {
+      const s = await this.redactor.scrubber();
+      row = {
+        ...data,
+        argsPreview: data.argsPreview === undefined || data.argsPreview === null ? data.argsPreview : (s.deep(data.argsPreview) as Prisma.InputJsonValue),
+        errorText: s.text(data.errorText),
+        redactions: s.count,
+        redactVersion: s.version,
+      };
+    } catch (err) {
+      this.logger.warn(`call log scrub failed, storing without arguments or message: ${String(err)}`);
+      row = { ...data, argsPreview: undefined, errorText: data.errorText ? '[not stored: redaction failed]' : null, redactVersion: 0 };
+    }
+    await this.prisma.gatewayCall.create({ data: row }).catch((err) => this.logger.warn(`call log write failed: ${String(err)}`));
   }
 
   async calls(q: {
@@ -718,6 +746,7 @@ function callView(c: GatewayCall): GatewayCallView {
     reqBytes: c.reqBytes,
     resBytes: c.resBytes,
     argsPreview: c.argsPreview ?? null,
+    redactions: c.redactions,
     errorText: c.errorText,
   };
 }

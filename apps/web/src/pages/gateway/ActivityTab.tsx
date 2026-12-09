@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ChevronDown, ChevronRight, Loader2, RefreshCw } from 'lucide-react';
-import type { GatewayCallPage, GatewayCallView, GatewayEndpointView, GatewaySettings, GatewayTargetView } from '@cerebro/shared';
+import { ChevronDown, ChevronRight, Loader2, Lock, RefreshCw } from 'lucide-react';
+import type { GatewayCallPage, GatewayCallView, GatewayEndpointView, GatewayPiiSwitches, GatewayPrivacyStatus, GatewaySettings, GatewayTargetView } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { Button } from '@/components/ui/button';
@@ -78,8 +78,9 @@ export function ActivityTab() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Every request through the gateway, kept <RetentionSetting />. Results are never stored; arguments only as a short preview with secrets removed.
+        Every request through the gateway, kept <RetentionSetting />. Results are never stored; arguments only as a short preview, with secrets removed before anything is written.
       </p>
+      <CallLogPrivacy />
       <div className="flex flex-wrap items-center gap-2">
         <select className={selCls} value={endpointId} onChange={(e) => setEndpointId(e.target.value)} aria-label="Endpoint">
           <option value="">All endpoints</option>
@@ -138,6 +139,11 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
           <span className={cn('truncate block', compact ? 'text-xs' : 'text-sm', c.method === 'tools/call' ? 'font-mono' : 'text-muted-foreground')}>{what}</span>
           {why && <span className="text-xs text-muted-foreground truncate block">{why}</span>}
         </span>
+        {c.redactions > 0 && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-sky-300 shrink-0" title={`${c.redactions} secret${c.redactions === 1 ? '' : 's'} or personal detail${c.redactions === 1 ? '' : 's'} removed before this was stored`}>
+            <Lock className="h-3 w-3" />{c.redactions}
+          </span>
+        )}
         {!compact && <span className="hidden md:block text-xs text-muted-foreground w-28 truncate">/gw/{c.endpointSlug}</span>}
         {!compact && <span className="hidden lg:block text-xs text-muted-foreground w-44 truncate">{c.userEmail ?? '—'}</span>}
         {!compact && <span className="text-xs text-muted-foreground tabular-nums w-16 text-right">{c.latencyMs != null ? `${c.latencyMs} ms` : ''}</span>}
@@ -152,11 +158,122 @@ export function CallRow({ c, compact = false, targetName }: { c: GatewayCallView
           <dd>{c.userEmail ?? 'unknown'} · {c.principalType === 'token' ? 'API token' : c.principalType === 'oauth' ? `OAuth client ${c.clientId ?? ''}` : 'signed-in session'}</dd>
           {(c.ip || c.userAgent) && (<><dt className="text-muted-foreground">From</dt><dd className="break-all">{[c.ip, c.userAgent].filter(Boolean).join(' · ')}</dd></>)}
           {(c.reqBytes != null || c.resBytes != null) && (<><dt className="text-muted-foreground">Size</dt><dd>{c.reqBytes ?? 0} bytes in · {c.resBytes ?? 0} bytes out</dd></>)}
-          {c.errorText && (<><dt className="text-muted-foreground">Message</dt><dd className="whitespace-pre-wrap break-all">{c.errorText}</dd></>)}
+          {c.errorText && (<><dt className="text-muted-foreground">Message</dt><dd className="whitespace-pre-wrap break-all"><Redacted text={c.errorText} /></dd></>)}
           {c.argsPreview != null && (
-            <><dt className="text-muted-foreground">Arguments</dt><dd><pre className="whitespace-pre-wrap break-all font-mono text-[11px] bg-background/60 rounded p-2">{JSON.stringify(c.argsPreview, null, 2)}</pre></dd></>
+            <><dt className="text-muted-foreground">Arguments</dt><dd><pre className="whitespace-pre-wrap break-all font-mono text-[11px] bg-background/60 rounded p-2"><Redacted text={JSON.stringify(c.argsPreview, null, 2)} /></pre></dd></>
           )}
+          {c.redactions > 0 && (<><dt className="text-muted-foreground">Removed</dt><dd>{c.redactions} secret{c.redactions === 1 ? '' : 's'} or personal detail{c.redactions === 1 ? '' : 's'}, before this was stored</dd></>)}
         </dl>
+      )}
+    </div>
+  );
+}
+
+/** Text with each `[redacted:<type>]` (and the key-name `[redacted]`) shown as a small chip. */
+function Redacted({ text }: { text: string }) {
+  const parts = text.split(/(\[redacted(?::[a-z_]+)?\])/g);
+  return (
+    <>
+      {parts.map((p, i) => {
+        const m = /^\[redacted(?::([a-z_]+))?\]$/.exec(p);
+        if (!m) return <span key={i}>{p}</span>;
+        return (
+          <span key={i} className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 text-sky-300 px-1 font-sans text-[10px] align-baseline" title="Removed before this was stored">
+            <Lock className="h-2.5 w-2.5" />{(m[1] ?? 'secret').replace(/_/g, ' ')}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
+const PII_LABELS: { key: keyof GatewayPiiSwitches; label: string }[] = [
+  { key: 'cards', label: 'Card numbers' },
+  { key: 'ssn', label: 'Social Security numbers' },
+  { key: 'phone', label: 'Phone numbers' },
+  { key: 'email', label: 'Email addresses' },
+];
+
+/**
+ * "Call log privacy": secrets are always removed from what the gateway stores about a call;
+ * these switches add personal data. Shows rows still waiting for the re-scrub, with Re-scrub now.
+ */
+export function CallLogPrivacy() {
+  const { can } = useAuth();
+  const manage = can('gateway:manage');
+  const [open, setOpen] = useState(false);
+  const [st, setSt] = useState<GatewayPrivacyStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const load = () => api.get<GatewayPrivacyStatus>('/api/gateway/settings/privacy').then(setSt).catch(() => undefined);
+  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    if (!st?.running) return;
+    const t = setTimeout(() => void load(), 3000);
+    return () => clearTimeout(t);
+  }, [st]);
+
+  async function toggle(key: keyof GatewayPiiSwitches, value: boolean) {
+    if (!st) return;
+    setErr(null);
+    setBusy(true);
+    try {
+      await api.put<GatewaySettings>('/api/gateway/settings', { redactPii: { ...st.redactPii, [key]: value } });
+      await load();
+    } catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not save.'); }
+    finally { setBusy(false); }
+  }
+  async function rescrub() {
+    setErr(null);
+    try { setSt(await api.post<GatewayPrivacyStatus>('/api/gateway/settings/privacy/rescrub', {})); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'Could not start.'); }
+  }
+
+  if (!st) return null;
+  const on = PII_LABELS.filter((p) => st.redactPii[p.key]).map((p) => p.label.toLowerCase());
+  return (
+    <div className={panelCls}>
+      <button type="button" className="w-full flex items-center gap-3 px-5 py-2.5 text-left" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
+        <Lock className="h-4 w-4 text-sky-300" />
+        <span className="text-sm font-medium">Call log privacy</span>
+        <span className="text-xs text-muted-foreground truncate">
+          Secrets always removed{on.length ? `; also ${on.join(', ')}` : ''}
+          {st.running ? ' · re-scrubbing…' : st.pending ? ` · ${st.pending.toLocaleString()} older calls waiting for tonight's re-scrub` : ''}
+        </span>
+      </button>
+      {open && (
+        <div className="px-5 pb-4 pt-1 space-y-3 text-sm border-t border-surface-border">
+          <p className="text-muted-foreground text-xs pt-3">
+            Before a call is stored, its argument preview and message are scrubbed: known token formats (GitHub, AWS, Slack, Stripe, Google, OpenAI and Anthropic keys, JWTs, private keys),
+            passwords and keys written as <span className="font-mono">password=…</span>, <span className="font-mono">Bearer …</span> or in a URL, and any value held in Cerebro's vault.
+            The same scrub applies to gateway warnings in the server log and to audit entries. Each is replaced with a label such as <Redacted text="[redacted:github_token]" />.
+          </p>
+          <div>
+            <div className="text-xs text-muted-foreground mb-1.5">Also remove personal data</div>
+            <div className="flex flex-wrap gap-x-5 gap-y-2">
+              {PII_LABELS.map((p) => (
+                <label key={p.key} className={cn('inline-flex items-center gap-2', !manage && 'opacity-70')}>
+                  <input type="checkbox" checked={st.redactPii[p.key]} disabled={!manage || busy} onChange={(e) => void toggle(p.key, e.target.checked)} />
+                  {p.label}
+                </label>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground mt-1.5">A change applies to new calls at once and to stored calls at the next re-scrub. Turning a switch off cannot bring back what was removed.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            <span>Rule set {st.rulesVersion}</span>
+            <span>{st.pending ? `${st.pending.toLocaleString()} stored calls not yet scrubbed with the current rules` : 'All stored calls scrubbed with the current rules'}</span>
+            {st.lastRun && <span>Last re-scrub {ago(st.lastRun.at)}: {st.lastRun.scanned.toLocaleString()} checked, {st.lastRun.changed.toLocaleString()} changed</span>}
+            {manage && (
+              <Button size="sm" variant="outline" className="h-7" disabled={st.running || !st.pending} onClick={() => void rescrub()}>
+                {st.running && <Loader2 className="h-3.5 w-3.5 animate-spin" />} {st.running ? 'Re-scrubbing…' : 'Re-scrub now'}
+              </Button>
+            )}
+          </div>
+          {err && <p className="text-xs text-destructive">{err}</p>}
+        </div>
       )}
     </div>
   );
