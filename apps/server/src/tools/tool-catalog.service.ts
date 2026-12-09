@@ -493,6 +493,46 @@ export class ToolCatalogService {
             error: c.errorText,
             latencyMs: c.latencyMs,
             resBytes: c.resBytes,
+            findings: c.findingCount || undefined,
+          }));
+        },
+      });
+      read({
+        name: 'list_gateway_findings',
+        description:
+          'What MCP gateway result scanning found in tool results, newest first: prompt injection (text telling the model to ignore instructions, call tools or hide things from the user), hidden text (Unicode tag characters, zero-width runs, bidi overrides), links built to leak data, and secrets. Covers gateway endpoint calls and Computer agents. Scanning is watch-only: results were not changed. Each finding has the tool, target, rule, severity, a short excerpt (secrets masked) and how many times it matched.',
+        permission: 'gateway:read',
+        inputSchema: {
+          endpoint: z.string().optional().describe('Endpoint slug, e.g. "cerebro"'),
+          category: z.enum(['injection', 'hidden_text', 'exfil_link', 'secret']).optional(),
+          severity: z.enum(['medium', 'high']).optional().describe('Minimum severity'),
+          tool: z.string().optional().describe('Tool name as called (exact)'),
+          limit: z.number().optional().describe('How many (default 50, max 200)'),
+        },
+        run: async ({ endpoint, category, severity, tool, limit }) => {
+          const n = Math.min(Math.max(Number(limit) || 50, 1), 200);
+          const rows = await this.prisma.gatewayFinding.findMany({
+            where: {
+              ...(endpoint ? { endpointSlug: String(endpoint) } : {}),
+              ...(category ? { category: String(category) } : {}),
+              ...(severity === 'high' ? { severity: 'high' } : severity === 'medium' ? { severity: { in: ['medium', 'high'] } } : {}),
+              ...(tool ? { toolName: String(tool) } : {}),
+            },
+            orderBy: { at: 'desc' },
+            take: n,
+          });
+          return rows.map((f) => ({
+            at: f.at.toISOString(),
+            via: f.via,
+            endpoint: f.endpointSlug,
+            targetId: f.targetId,
+            tool: f.toolName,
+            category: f.category,
+            rule: f.ruleId,
+            severity: f.severity,
+            action: f.action,
+            count: f.count,
+            excerpt: f.excerpt,
           }));
         },
       });

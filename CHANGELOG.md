@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Security
+- **MCP Gateway result scanning, watch-only** (docs/mcp-gateway.md, "Result scanning";
+  migration 0076). Every tool result, through an endpoint or to a Computer agent, is checked for
+  prompt injection, hidden Unicode text, data-leaking links and secrets before it is returned.
+  Findings are recorded (Activity badges, a Result scanning panel, a "With scan findings" filter,
+  the `list_gateway_findings` MCP tool); results are not changed yet.
 - **MCP Gateway call log privacy** (docs/mcp-gateway.md, "Call log privacy"; migration 0075).
   Secrets are now removed from every value the gateway stores about a call, not only from
   secret-named keys: token formats (GitHub, AWS, Slack, Stripe, OpenAI, Anthropic, Google, JWTs,

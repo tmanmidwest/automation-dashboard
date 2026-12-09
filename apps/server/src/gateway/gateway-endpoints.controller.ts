@@ -7,6 +7,7 @@ import type {
   GatewayHistory,
   GatewaySettings,
   GatewayPrivacyStatus,
+  GatewayFindingView,
   GatewayEndpointView,
   GatewayResolvedTool,
   GatewayToolSettingInput,
@@ -168,6 +169,22 @@ export class GatewayEndpointsController {
     return this.endpoints.callsCsv(callQuery(q));
   }
 
+  /** Result-scanning findings, newest first (gateway calls and Computer agents). */
+  @Get('findings')
+  @RequirePermissions('gateway:read')
+  findings(@Query() q: Record<string, string | undefined>): Promise<GatewayFindingView[]> {
+    return this.endpoints.findings({
+      endpointId: q.endpointId, targetId: q.targetId, category: q.category, severity: q.severity, via: q.via, before: q.before,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+  }
+
+  @Get('calls/:id/findings')
+  @RequirePermissions('gateway:read')
+  callFindings(@Param('id') id: string): Promise<GatewayFindingView[]> {
+    return this.endpoints.findings({ callId: id, limit: 100 });
+  }
+
   @Get('endpoints/:id/history')
   @RequirePermissions('gateway:read')
   history(@Param('id') id: string, @Query() q: Record<string, string | undefined>): Promise<GatewayHistory> {
@@ -191,6 +208,7 @@ function callQuery(q: Record<string, string | undefined>) {
     callerKey: one(q.callerKey),
     q: one(q.q),
     toolsOnly: q.toolsOnly === '1' || q.toolsOnly === 'true',
+    findings: q.findings === '1' || q.findings === 'true',
     before: one(q.before),
     since: one(q.since),
     limit: one(q.limit) ? Number(q.limit) : undefined,

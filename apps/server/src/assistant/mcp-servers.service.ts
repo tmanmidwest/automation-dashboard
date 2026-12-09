@@ -76,6 +76,9 @@ export interface TargetCheckEvent {
  * never in headless runs, and only approved definitions are ever offered.
  * See docs/mcp-gateway.md and docs/assistant-computer.md.
  */
+/** Sees each result Computer agents get from a target (the gateway's result scanner). */
+export type ResultObserver = (e: { serverId: string; tool: string; result: Awaited<ReturnType<Client['callTool']>> }) => Promise<void>;
+
 @Injectable()
 export class McpServersService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(McpServersService.name);
@@ -436,9 +439,21 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     return out;
   }
 
+  /**
+   * Set by the gateway's result scanner (GatewayGuardService) so Computer agents' calls are
+   * scanned too: it sees every result `callTool` returns. The gateway's own endpoint calls use
+   * `callToolRaw` and scan there. Never changes the result; errors in it are ignored.
+   */
+  private resultObserver: ResultObserver | null = null;
+
+  setResultObserver(fn: ResultObserver | null): void {
+    this.resultObserver = fn;
+  }
+
   /** Call one tool, reconnecting once if the session dropped. Returns the result as text. */
   async callTool(serverId: string, tool: string, args: Record<string, unknown>): Promise<string> {
     const result = await this.callToolRaw(serverId, tool, args);
+    if (this.resultObserver) await this.resultObserver({ serverId, tool, result }).catch(() => undefined);
     const text = resultText(result);
     if (result.isError) throw new Error(text || 'The MCP tool reported an error.');
     return text;
