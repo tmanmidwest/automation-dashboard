@@ -8,6 +8,7 @@ import type {
   TopoStatus,
   TopologyGraph,
 } from '@cerebro/shared';
+import { physicalMac } from '../fabric/same-box';
 
 /**
  * Pure graph builder for the architecture map. The service gathers raw connector
@@ -52,7 +53,8 @@ export interface BuildInput {
    *  Jellyfin); only used for the version CVE check. Optional so older callers keep compiling. */
   apps?: { inst: InstRef; connectorId: 'home-assistant' | 'jellyfin'; baseHost: string | null }[];
   replicator: { name: string; appName: string; project: string; dockerInstanceId: string; status: string }[];
-  fabric: { id: string; name: string; hostname: string | null; localIp: string | null; online: boolean; mode: string }[];
+  /** `macs`: the agent's NICs from its health inventory, so an agent joins its VM / client by MAC. Optional for older callers. */
+  fabric: { id: string; name: string; hostname: string | null; localIp: string | null; online: boolean; mode: string; macs?: string[] }[];
   /** Public DNS (Cloudflare zones and record names); only used for posture findings and exposure paths. */
   /** Public names you marked "Treat as internal" (settings posture.internalNames). */
   internalNames?: string[];
@@ -417,7 +419,8 @@ export function buildTopology(input: BuildInput): TopologyGraph {
     obs.push({
       key: `fabric:${a.id}`,
       names: [a.hostname, a.name].filter(Boolean) as string[],
-      macs: [],
+      // Physical MACs only: Docker bridges and other locally administered MACs are shared by many boxes.
+      macs: [...new Set((a.macs ?? []).map(physicalMac).filter((m): m is string => !!m))],
       ips: a.localIp ? [a.localIp] : [],
       prio: 30,
       label: a.hostname || a.name,

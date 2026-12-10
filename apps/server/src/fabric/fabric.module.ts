@@ -26,6 +26,6 @@ import { SameBoxService } from './same-box.service';
   imports: [PrismaModule, LoggingModule, NotificationsModule, SettingsModule],
   controllers: [FabricController],
   providers: [FabricService, FabricSftpService, FabricCaService, FabricUpdateSigningService, FabricEnrollmentService, AgentRegistryService, FabricSessionService, FabricGuacService, RemoteBrowserService, FabricApprovalService, SameBoxService],
-  exports: [AgentRegistryService, FabricSessionService, FabricGuacService, RemoteBrowserService, FabricUpdateSigningService, SameBoxService],
+  exports: [FabricService, AgentRegistryService, FabricSessionService, FabricGuacService, RemoteBrowserService, FabricUpdateSigningService, SameBoxService],
 })
 export class FabricModule {}
