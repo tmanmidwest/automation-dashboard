@@ -13,6 +13,7 @@ import { buildImageFixes } from './image-fix';
 import { CandidateScanService } from './candidate-scan.service';
 import { KevService } from '../vuln-intel/kev.service';
 import { coverageFindings } from '../health/coverage.findings';
+import { transportFindings } from '../fabric/agent-transport';
 import { buildFindings, ctDomains, npmNameGuards, sortFindings, eolProducts, productVersions, wanIps, type CtInput, type VersionCveInput } from './posture';
 import { PostureTrackingService } from './posture-tracking.service';
 import { OutsideInService } from './outside-in.service';
@@ -331,7 +332,7 @@ export class TopologyService {
             void this.candidates.refresh(graph.imageFixes, (id) => !!kevMap?.has(id.toUpperCase())).then((changed) => { if (changed) this.cache = null; }).catch(() => undefined);
           // Exposure paths use the findings for their hops; path combos become a finding too.
           graph.exposure = buildExposure(graph, graph.findings, npmNameGuards(input));
-          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture()), ...(await this.coveragePosture(graph))]);
+          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture()), ...(await this.coveragePosture(graph)), ...(await this.agentTransportPosture())]);
           this.step('findings', 'done', `${graph.findings.length} finding${graph.findings.length === 1 ? '' : 's'}`);
         } catch (err) {
           graph.imageFixes = undefined;
@@ -398,6 +399,19 @@ export class TopologyService {
       return findings;
     } catch {
       return []; // table missing before migration
+    }
+  }
+
+  /** Agents whose connection to Cerebro is plaintext (docs/fabric-remote-access.md#encrypted-connection). */
+  private async agentTransportPosture() {
+    try {
+      const rows = await this.prisma.agent.findMany({
+        where: { status: { notIn: ['pending', 'revoked', 'deleting'] }, transportSecure: false },
+        select: { id: true, name: true, transportSecure: true, transportVia: true, transportPeer: true, urlScheme: true },
+      });
+      return transportFindings(rows);
+    } catch {
+      return []; // columns missing before migration
     }
   }
 

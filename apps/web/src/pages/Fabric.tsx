@@ -26,6 +26,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
+import { ConnectionChip } from '@/components/health/ConnectionChip';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -730,6 +731,7 @@ export function Fabric() {
             )}
             <dt className="text-muted-foreground">OS</dt><dd className="truncate text-foreground/80">{osLabel(a.os, a.osVersion)}</dd>
             {a.agentVersion && (<><dt className="text-muted-foreground">Agent</dt><dd className="text-foreground/80">v{a.agentVersion}</dd></>)}
+            {a.connection?.secure != null && (<><dt className="text-muted-foreground">Link</dt><dd><ConnectionChip c={a.connection} /></dd></>)}
           </dl>
 
           {a.targets.length > 0 && (

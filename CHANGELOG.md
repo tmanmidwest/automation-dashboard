@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Security
+- **Agents must connect encrypted** (docs/fabric-remote-access.md, "Encrypted connection"; agent
+  0.13.0, migration 0082). Installers and new enrollments refuse a plain `http://` Cerebro URL
+  unless `CEREBRO_ALLOW_INSECURE=1`; already-enrolled agents keep working but warn. Cerebro now
+  records whether each agent's connection was encrypted (from the tunnel/proxy headers and the
+  agent's own URL scheme) and shows an **Unencrypted** chip on Health and Fabric, a Connection line
+  on the machine page, and a high `agent-unencrypted` Posture finding that lands on Act Now.
 - **MCP Gateway tool-definition scanning** (docs/mcp-gateway.md, "Definition scanning";
   migration 0078). Every check scans each upstream tool's description and schema for text aimed
   at the model (tool poisoning): injection and hidden text, credential file paths, names of other

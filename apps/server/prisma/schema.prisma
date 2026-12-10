@@ -1125,6 +1125,18 @@ model Agent {
   /// (from the agent's ca-result). Null = not trusted; drives the green shield
   /// and the "auto-trust once" gate.
   caTrustedAt DateTime?
+
+  /// How the agent's current/last connection reached Cerebro (docs/fabric-remote-access.md#encrypted-connection).
+  /// true = TLS end to end from the agent (wss:// to Cerebro or to the tunnel/proxy in front),
+  /// false = plaintext ws:// somewhere between the agent and Cerebro. Null = not seen since this was added.
+  transportSecure Boolean?
+  /// Human label: "Cloudflare (HTTPS)", "proxy (HTTPS)", "direct TLS", "direct HTTP", "proxy (HTTP)".
+  transportVia    String?
+  /// Socket peer address of the connection as Cerebro saw it (the proxy/tunnel host when proxied).
+  transportPeer   String?
+  /// Scheme of the agent's own CEREBRO_URL as it reports it ("https" | "http"); agent 0.13+.
+  urlScheme       String?
+  transportAt     DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 

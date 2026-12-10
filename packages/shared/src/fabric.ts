@@ -92,6 +92,19 @@ export interface FabricRouteInput {
   webAutofill?: FabricWebAutofillMode;
 }
 
+/** How an agent reaches Cerebro (docs/fabric-remote-access.md#encrypted-connection). Null fields = not seen yet. */
+export interface AgentConnectionDto {
+  /** true = encrypted (wss/https) all the way from the agent; false = plaintext somewhere. */
+  secure: boolean | null;
+  /** e.g. "Cloudflare (HTTPS)", "direct HTTP". */
+  via: string | null;
+  /** Address Cerebro saw the connection come from (the tunnel/proxy host when proxied). */
+  peer: string | null;
+  /** Scheme of the agent's own CEREBRO_URL (agent 0.13+). */
+  urlScheme: string | null;
+  at: string | null;
+}
+
 export interface FabricAgentDto {
   id: string;
   name: string;
@@ -117,6 +130,7 @@ export interface FabricAgentDto {
   caTrusted: boolean;
   /** Set (ISO) when removal was requested; the row is a tombstone awaiting the
    *  box's self-uninstall + ack. Drives the "Removal pending" UI. */
+  connection?: AgentConnectionDto;
   pendingUninstallAt?: string | null;
   /** Email of the user who requested removal. */
   pendingUninstallBy?: string | null;
@@ -234,6 +248,8 @@ export interface FabricHelloFrame {
   targets: Array<{ kind: FabricTargetKind; host: string; port: number; label?: string }>;
   /** When the machine booted, unix seconds (agent 0.12+). Tells a real restart from a dropped connection. */
   bootTime?: number;
+  /** Scheme of the agent's configured CEREBRO_URL: "https" (dials wss://) or "http" (plaintext ws://). Agent 0.13+. */
+  urlScheme?: 'https' | 'http' | '';
 }
 
 /** agent → broker: periodic liveness beat (~15s). */
@@ -521,7 +537,7 @@ export const FABRIC_STREAM_HEADER_BYTES = 4;
 /** Latest agent version the broker serves. **Keep in sync with `agentVersion`
  * in agent/main.go** — the broker sends this in hello-ack and an older agent
  * self-updates from `/api/fabric/agent/binary`. */
-export const FABRIC_AGENT_VERSION = '0.12.0';
+export const FABRIC_AGENT_VERSION = '0.13.0';
 
 /** Default cadence/liveness constants, shared so agent and broker agree. */
 export const FABRIC_HEARTBEAT_MS = 15_000;

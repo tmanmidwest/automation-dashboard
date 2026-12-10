@@ -38,7 +38,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const agentVersion = "0.12.0"
+const agentVersion = "0.13.0"
 
 // Connection-loop sentinels. errAgentGone means the broker positively reported
 // this agent was removed (HTTP 410) — we self-uninstall. errAuthRejected means
@@ -73,6 +73,9 @@ type config struct {
 	OSUpdates string
 	// ProxyRescue is CEREBRO_PROXY_RESCUE: on (default) or off. See proxyrescue.go.
 	ProxyRescue string
+	// AllowInsecure is CEREBRO_ALLOW_INSECURE: permits a plaintext http:// CEREBRO_URL
+	// for a new install. See transport.go.
+	AllowInsecure string
 }
 
 func (c config) isWaypoint() bool { return c.Mode == "waypoint" }
@@ -143,12 +146,21 @@ func agentMain(stop <-chan struct{}) {
 		log.Print("CEREBRO_URL is not set (env or config.env).")
 		return
 	}
+	_, credErr := os.Stat(filepath.Join(cfg.StateDir, "credential"))
+	transportWarn, err := checkTransport(cfg.URL, credErr == nil, allowInsecure(cfg.AllowInsecure))
+	if err != nil {
+		log.Print(err)
+		return
+	}
 	cred, err := ensureCredential(cfg)
 	if err != nil {
 		log.Printf("enrollment failed: %v", err)
 		return
 	}
 	log.Printf("cerebro-agent v%s starting; endpoint=%s", agentVersion, cfg.URL)
+	if transportWarn != "" {
+		log.Printf("WARNING: %s", transportWarn)
+	}
 	// Resource health runs independently of the connection so a box that drops
 	// off the network still records what happened and reports it on reconnect.
 	go health.run()
@@ -288,6 +300,7 @@ func run(cfg config, cred string, stop <-chan struct{}) (bool, error) {
 		"hostname":     hostname(),
 		"localIp":      localIP(),
 		"bootTime":     bootTimeSec(),
+		"urlScheme":    urlScheme(cfg.URL),
 		"mode":         cfg.Mode,
 		"targets":      targets,
 	})
@@ -1068,12 +1081,13 @@ func loadConfig() config {
 		stateDir = configDir
 	}
 	return config{
-		URL:         strings.TrimRight(get("CEREBRO_URL"), "/"),
-		Enroll:      get("ENROLL"),
-		StateDir:    stateDir,
-		Mode:        mode,
-		OSUpdates:   get("CEREBRO_OS_UPDATES"),
-		ProxyRescue: get("CEREBRO_PROXY_RESCUE"),
+		URL:           strings.TrimRight(get("CEREBRO_URL"), "/"),
+		Enroll:        get("ENROLL"),
+		StateDir:      stateDir,
+		Mode:          mode,
+		OSUpdates:     get("CEREBRO_OS_UPDATES"),
+		ProxyRescue:   get("CEREBRO_PROXY_RESCUE"),
+		AllowInsecure: get("CEREBRO_ALLOW_INSECURE"),
 	}
 }
 

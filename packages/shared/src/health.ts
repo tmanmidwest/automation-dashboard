@@ -2,6 +2,7 @@
 // See docs/health-monitoring.md.
 
 import type { OsUpdateStatus } from './os-updates';
+import type { AgentConnectionDto } from './fabric';
 
 /** One filesystem in a health sample. */
 export interface HealthDisk {
@@ -167,6 +168,8 @@ export interface HealthMachine {
   latestAt?: string | null;
   inventory: HealthInventory | null;
   agentVersion?: string | null;
+  /** Encrypted or plaintext link to Cerebro (docs/fabric-remote-access.md#encrypted-connection). */
+  connection?: AgentConnectionDto;
   /** Last 24 h of CPU / memory, ~48 points, for sparklines. */
   spark: { at: string; cpu: number | null; mem: number | null }[];
   availability: { day: HealthAvailability; week: HealthAvailability; month: HealthAvailability };

@@ -46,6 +46,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../logging/audit.service';
 import { SecretsService } from '../secrets/secrets.service';
 import { AgentRegistryService } from './agent-registry.service';
+import { agentConnection } from './agent-transport';
 import { FabricSessionService } from './fabric-session.service';
 import { FabricGuacService } from './fabric-guac.service';
 import { RemoteBrowserService, normalizeRemoteBrowserGeometry } from './remote-browser.service';
@@ -1268,6 +1269,7 @@ export class FabricService implements OnModuleInit {
       lastSeenAt: agent.lastSeenAt?.toISOString() ?? null,
       createdAt: agent.createdAt.toISOString(),
       caTrusted: !!agent.caTrustedAt,
+      connection: agentConnection(agent),
       pendingUninstallAt: agent.pendingUninstallAt?.toISOString() ?? null,
       pendingUninstallBy: agent.pendingUninstallBy,
       targets: targets.map(

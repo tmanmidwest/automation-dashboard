@@ -23,6 +23,21 @@ set -eu
 : "\${CEREBRO_URL:?Set CEREBRO_URL, e.g. https://cerebro.example}"
 : "\${ENROLL:?Set ENROLL to the one-time enrollment token}"
 
+# Encrypted only: over plain http:// the agent binary, its credential and every byte
+# it carries would cross the network in the clear (docs/fabric-remote-access.md#encrypted-connection).
+case "$CEREBRO_URL" in
+  https://*) ;;
+  http://localhost*|http://127.*|http://\\[::1\\]*) ;;
+  http://*)
+    if [ "\${CEREBRO_ALLOW_INSECURE:-}" != "1" ]; then
+      echo "Refusing to install over plain http:// ($CEREBRO_URL): the agent download, its credential and all its traffic would be unencrypted. Use Cerebro's https:// address, or re-run with CEREBRO_ALLOW_INSECURE=1 if you really mean it." >&2
+      exit 1
+    fi
+    echo "WARNING: installing over plain http:// because CEREBRO_ALLOW_INSECURE=1. This agent's connection will NOT be encrypted." >&2
+    ;;
+  *) echo "CEREBRO_URL must start with https:// (got $CEREBRO_URL)." >&2; exit 1 ;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "Please run as root (sudo)." >&2
   exit 1
@@ -86,6 +101,7 @@ cat > "$CFG/config.env" <<EOF
 CEREBRO_URL=\${CEREBRO_URL}
 ENROLL=\${ENROLL}
 CEREBRO_MODE=\${MODE}
+CEREBRO_ALLOW_INSECURE=\${CEREBRO_ALLOW_INSECURE:-}
 EOF
 chmod 0600 "$CFG/config.env"
 
@@ -329,6 +345,19 @@ $ErrorActionPreference = 'Stop'
 if (-not $env:CEREBRO_URL) { throw 'Set $env:CEREBRO_URL, e.g. https://cerebro.example' }
 if (-not $env:ENROLL)      { throw 'Set $env:ENROLL to the one-time enrollment token' }
 
+# Encrypted only (docs/fabric-remote-access.md#encrypted-connection).
+$cerebroUrl = $env:CEREBRO_URL
+if ($cerebroUrl -notmatch '^https://') {
+  if ($cerebroUrl -match '^http://(localhost|127\\.|\\[::1\\])') { }
+  elseif ($cerebroUrl -match '^http://' -and $env:CEREBRO_ALLOW_INSECURE -eq '1') {
+    Write-Warning 'Installing over plain http:// because CEREBRO_ALLOW_INSECURE=1. This agent''s connection will NOT be encrypted.'
+  }
+  elseif ($cerebroUrl -match '^http://') {
+    throw "Refusing to install over plain http:// ($cerebroUrl): the agent download, its credential and all its traffic would be unencrypted. Use Cerebro's https:// address, or set \`$env:CEREBRO_ALLOW_INSECURE='1' if you really mean it."
+  }
+  else { throw "CEREBRO_URL must start with https:// (got $cerebroUrl)." }
+}
+
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
   throw 'Please run this in an elevated (Administrator) PowerShell.'
@@ -355,7 +384,7 @@ Move-Item -Force -Path $tmp -Destination $bin
 
 # Config is read from ProgramData\\$name next to the exe.
 $cfg = Join-Path $dir 'config.env'
-"CEREBRO_URL=$($env:CEREBRO_URL)\`nENROLL=$($env:ENROLL)\`nCEREBRO_MODE=$mode" | Set-Content -Path $cfg -Encoding ASCII
+"CEREBRO_URL=$($env:CEREBRO_URL)\`nENROLL=$($env:ENROLL)\`nCEREBRO_MODE=$mode\`nCEREBRO_ALLOW_INSECURE=$($env:CEREBRO_ALLOW_INSECURE)" | Set-Content -Path $cfg -Encoding ASCII
 
 # Register the service if new; a re-install just reuses the existing one.
 if (-not $existing) {
