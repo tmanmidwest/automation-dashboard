@@ -13,6 +13,7 @@ import { RoleIcon, fmtAgo, osLabel } from './health-ui';
 import {
   InstallDialog, RebootDialog, REBOOT_LABEL, RunDialog, RunStatus, SCOPE_LABEL, ScheduleDialog, SigningNote, UpdatesChip, daysSince, managerLabel, priorityLine, runWhat, runWhen,
 } from './updates-ui';
+import { restartActive } from './restart-ui';
 
 const REFRESH_MS = 15_000;
 type Filter = 'updates' | 'security' | 'restart' | 'kev' | null;
@@ -49,7 +50,10 @@ export function UpdatesTab() {
       setErr(e instanceof ApiError ? e.message : 'Failed to load updates.');
     } finally { setLoading(false); }
   }
-  useEffect(() => { load(); const t = setInterval(load, REFRESH_MS); return () => clearInterval(t); }, []);
+  // Faster while a machine is restarting, so its steps show as they happen.
+  const restarting = !!data?.machines.some((m) => restartActive(m.lastRun));
+  useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  useEffect(() => { const t = setInterval(load, restarting ? 4000 : REFRESH_MS); return () => clearInterval(t); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [restarting]);
 
   const query = q.trim().toLowerCase();
   const visible = useMemo(() => (data?.machines ?? [])

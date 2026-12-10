@@ -21,6 +21,7 @@ import { cn } from '@/lib/utils';
 import { fmtAgo } from './health-ui';
 import { TimeZoneNote } from '@/components/TimeZoneNote';
 import { fromZonedInput, tomorrowAt } from '@/lib/timezone';
+import { RestartBadge, RestartTracker } from './restart-ui';
 
 /** OS updates UI pieces shared by the Health pages. docs/os-updates.md */
 
@@ -31,6 +32,7 @@ export const RUN_STYLE: Record<OsUpdateRunStatus, { label: string; text: string 
   snapshot: { label: 'Taking snapshot', text: 'text-sky-300' },
   sent: { label: 'Starting', text: 'text-sky-300' },
   running: { label: 'Installing', text: 'text-sky-300' },
+  restarting: { label: 'Restarting', text: 'text-sky-300' },
   succeeded: { label: 'Done', text: 'text-emerald-400' },
   failed: { label: 'Failed', text: 'text-red-400' },
   refused: { label: 'Refused', text: 'text-red-400' },
@@ -39,7 +41,7 @@ export const RUN_STYLE: Record<OsUpdateRunStatus, { label: string; text: string 
   unknown: { label: 'No answer', text: 'text-amber-400' },
 };
 
-export const ACTIVE: OsUpdateRunStatus[] = ['scheduled', 'snapshot', 'sent', 'running'];
+export const ACTIVE: OsUpdateRunStatus[] = ['scheduled', 'snapshot', 'sent', 'running', 'restarting'];
 
 export const SCOPE_LABEL: Record<OsUpdateScope, string> = { security: 'Security only', all: 'All updates', full: 'All updates + held back (full upgrade)' };
 
@@ -134,6 +136,9 @@ export function UpdatesChip({ u, className }: { u: OsUpdateStatus | null | undef
 }
 
 export function RunStatus({ r }: { r: OsUpdateRun }) {
+  // A run following its machine through a restart says where it is ("Restarting 0:52"),
+  // and a finished one that didn't restart cleanly says so.
+  if (r.restartPhase && (r.status === 'restarting' || !['done'].includes(r.restartPhase))) return <RestartBadge r={r} />;
   const s = RUN_STYLE[r.status];
   return (
     <span className={cn('inline-flex items-center gap-1', s.text)}>
@@ -438,8 +443,9 @@ export function RunDialog({ runId, canManage, onClose, onChanged }: { runId: str
               <span className="text-muted-foreground">{runWhen(run)}</span>
               {run.installed != null && run.installed > 0 && <span>{run.installed} installed</span>}
               {run.pendingBefore != null && <span className="text-muted-foreground">{run.pendingBefore} pending when started</span>}
-              {run.rebooting && <span className="text-amber-300 inline-flex items-center gap-1"><RotateCw className="h-3.5 w-3.5" /> restarting</span>}
+              {run.rebooting && !run.restartPhase && <span className="text-amber-300 inline-flex items-center gap-1"><RotateCw className="h-3.5 w-3.5" /> restarting</span>}
             </div>
+            {run.restartPhase && <RestartTracker r={run} />}
             {run.message && <p className={cn(['failed', 'refused'].includes(run.status) ? 'text-red-300' : 'text-foreground')}>{run.message}</p>}
             {(run.snapshotNote || run.snapshotName) && <p className="text-xs text-muted-foreground flex items-center gap-1"><Camera className="h-3.5 w-3.5" /> {run.snapshotNote ?? run.snapshotName}</p>}
             {run.kind !== 'reboot' && (

@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import { fmtAgo } from './health-ui';
 import { ACTIVE, HELD_BACK_HELP, InstallDialog, RebootDialog, RepairDialog, RunDialog, RunStatus, UpdatesChip, daysSince, managerLabel, priorityLine, runWhat, runWhen } from './updates-ui';
+import { RestartTracker, restartActive } from './restart-ui';
 import { UpdatesPackages } from './UpdatesPackages';
 
 /** The Updates card on a machine's Health page. docs/os-updates.md */
@@ -54,6 +55,12 @@ export function UpdatesCard({ agentId, canManage }: { agentId: string; canManage
   const why = priorityLine(m, 4);
   const lookingUp = m.checkedAt && pkgs.length > 0 && (!m.enrichedAt || new Date(m.enrichedAt) < new Date(m.checkedAt));
   const heldPkgs = pkgs.filter((p) => p.heldBack).length;
+  // The latest run's restart: followed live while it happens, and shown for a while after.
+  const latest = d.runs[0];
+  const restarting = restartActive(latest);
+  const sinceDone = latest?.finishedAt ? Date.now() - new Date(latest.finishedAt).getTime() : 0;
+  // A clean restart stays up for 30 minutes; one that went wrong for a day.
+  const recentRestart = !!latest?.restartPhase && (restarting || sinceDone < (latest.restartPhase === 'done' ? 30 * 60_000 : 24 * 3_600_000));
   return (
     <Card className="mb-4">
       <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
@@ -72,8 +79,8 @@ export function UpdatesCard({ agentId, canManage }: { agentId: string; canManage
           </Button>
           {canManage && (
             <>
-              <Button size="sm" onClick={() => setInstall(true)} disabled={m.agentTooOld || m.mode !== 'on' || !!m.installing}><Download className="h-4 w-4" /> Install…</Button>
-              <Button variant="outline" size="sm" onClick={() => setReboot(true)} disabled={m.agentTooOld || m.mode !== 'on' || !!m.installing}><RotateCw className="h-4 w-4" /> Restart…</Button>
+              <Button size="sm" onClick={() => setInstall(true)} disabled={m.agentTooOld || m.mode !== 'on' || !!m.installing || restarting}><Download className="h-4 w-4" /> Install…</Button>
+              <Button variant="outline" size="sm" onClick={() => setReboot(true)} disabled={m.agentTooOld || m.mode !== 'on' || !!m.installing || restarting}><RotateCw className="h-4 w-4" /> Restart…</Button>
               {m.canRepair && (
                 <Button variant="outline" size="sm" onClick={() => setRepair(true)} disabled={m.mode !== 'on' || !!m.installing || !m.online} title="Stop a stuck apt and finish half-done package setup">
                   <Wrench className="h-4 w-4" /> Repair…
@@ -85,11 +92,16 @@ export function UpdatesCard({ agentId, canManage }: { agentId: string; canManage
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
         {err && <p className="text-destructive">{err}</p>}
+        {recentRestart && latest && (
+          <button type="button" onClick={() => setRunId(latest.id)} className="block w-full text-left" title="Open the run">
+            <RestartTracker r={latest} />
+          </button>
+        )}
         {m.checkedAt && (
           <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
             <UpdatesChip u={m} className="text-base" />
             {m.security > 0 && secDays != null && <span className={cn('text-xs', secDays >= 7 ? 'text-red-300' : 'text-muted-foreground')}>security updates waiting {secDays === 0 ? 'since today' : `${secDays} day${secDays === 1 ? '' : 's'}`}</span>}
-            {m.rebootRequired && <span className="text-xs text-amber-300">{m.rebootReason ?? 'Restart needed'}{m.rebootSince ? ` · since ${fmtAgo(m.rebootSince)}` : ''}. Restart to finish; this clears once the machine is back.</span>}
+            {m.rebootRequired && !restarting && <span className="text-xs text-amber-300">{m.rebootReason ?? 'Restart needed'}{m.rebootSince ? ` · since ${fmtAgo(m.rebootSince)}` : ''}. Restart to finish; this clears once the machine is back.</span>}
           </div>
         )}
         {why && (

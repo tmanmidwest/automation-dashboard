@@ -144,6 +144,7 @@ export function sanitizeAgentRun(raw: unknown): OsUpdateAgentRun | null {
     startedAt: int(r.startedAt, 0, 8_640_000_000_000),
     finishedAt: int(r.finishedAt, 0, 8_640_000_000_000),
     rebooting: r.rebooting === true,
+    restartAt: int(r.restartAt, 0, 8_640_000_000_000) || undefined,
     installed: typeof r.installed === 'number' && r.installed >= 0 ? Math.round(r.installed) : undefined,
   };
 }
