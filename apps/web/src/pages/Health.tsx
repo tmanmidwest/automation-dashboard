@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { HeartPulse, Loader2, RefreshCw, Search, Settings2, X } from 'lucide-react';
-import type { HealthFleet, HealthMachine, HealthSettings, HealthStatus, HealthThresholds, OsUpdateRun } from '@cerebro/shared';
+import type { CoverageOverview, HealthFleet, HealthMachine, HealthSettings, HealthStatus, HealthThresholds, OsUpdateRun } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
@@ -16,6 +16,7 @@ import {
 } from '@/components/health/health-ui';
 import { UpdatesChip } from '@/components/health/updates-ui';
 import { UpdatesTab } from '@/components/health/UpdatesTab';
+import { CoverageTab } from '@/components/health/CoverageTab';
 import { RestartBadge, restartActive } from '@/components/health/restart-ui';
 import { useUpdatesLive } from '@/components/health/useUpdatesLive';
 
@@ -34,8 +35,18 @@ export function Health() {
   const [filter, setFilter] = useState<Filter>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [params, setParams] = useSearchParams();
-  const tab = params.get('tab') === 'updates' ? 'updates' : 'machines';
-  const setTab = (t: 'machines' | 'updates') => setParams(t === 'updates' ? { tab: 'updates' } : {}, { replace: true });
+  type Tab = 'machines' | 'updates' | 'coverage';
+  const tabParam = params.get('tab');
+  const tab: Tab = tabParam === 'updates' || tabParam === 'coverage' ? tabParam : 'machines';
+  const setTab = (t: Tab) => setParams(t === 'machines' ? {} : { tab: t }, { replace: true });
+  // Machines on the network that should have an agent but don't (Coverage tab badge + banner).
+  const [needsAgent, setNeedsAgent] = useState(0);
+  useEffect(() => {
+    const get = () => api.get<CoverageOverview>('/api/machine-health/coverage').then((c) => setNeedsAgent(c.counts.needs_agent)).catch(() => undefined);
+    get();
+    const t = setInterval(get, 5 * 60_000);
+    return () => clearInterval(t);
+  }, []);
 
   const [restarts, setRestarts] = useState<Map<string, OsUpdateRun>>(new Map());
   async function load() {
@@ -79,8 +90,8 @@ export function Health() {
 
   return (
     <>
-      <PageHeader title="Health" description={tab === 'updates' ? 'OS updates the Cerebro agent found on each machine, with installs, restarts and schedules.' : 'CPU, memory, disks and uptime reported by the Cerebro agent on each machine. Worst first.'}
-        actions={tab === 'updates' ? undefined :
+      <PageHeader title="Health" description={tab === 'updates' ? 'OS updates the Cerebro agent found on each machine, with installs, restarts and schedules.' : tab === 'coverage' ? 'Machines on your network and whether a Cerebro agent watches them.' : 'CPU, memory, disks and uptime reported by the Cerebro agent on each machine. Worst first.'}
+        actions={tab !== 'machines' ? undefined :
           <div className="flex items-center gap-2">
             {can('fabric:manage') && (
               <Button variant="outline" onClick={() => setShowSettings(true)}><Settings2 className="h-4 w-4" /> Settings</Button>
@@ -92,8 +103,8 @@ export function Health() {
         } />
 
       <div className="flex gap-1 mb-4 border-b border-border">
-        {([['machines', 'Machines'], ['updates', 'Updates']] as const).map(([k, label]) => {
-          const n = k === 'updates' ? (fleet?.machines ?? []).filter((m) => (m.updates?.security ?? 0) > 0).length : 0;
+        {([['machines', 'Machines'], ['updates', 'Updates'], ['coverage', 'Coverage']] as const).map(([k, label]) => {
+          const n = k === 'updates' ? (fleet?.machines ?? []).filter((m) => (m.updates?.security ?? 0) > 0).length : k === 'coverage' ? needsAgent : 0;
           return (
             <button key={k} onClick={() => setTab(k)}
               className={cn('px-3 py-2 text-sm -mb-px border-b-2 transition-colors', tab === k ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground')}>
@@ -104,7 +115,14 @@ export function Health() {
       </div>
 
       {tab === 'updates' && <UpdatesTab />}
+      {tab === 'coverage' && <CoverageTab onCounts={setNeedsAgent} />}
       {tab === 'machines' && <>
+      {needsAgent > 0 && (
+        <button onClick={() => setTab('coverage')}
+          className="mb-4 w-full text-left text-sm rounded-md px-3 py-2 border border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/15">
+          {needsAgent} machine{needsAgent === 1 ? '' : 's'} on your network {needsAgent === 1 ? 'has' : 'have'} no agent but should. <span className="underline">See Coverage</span>
+        </button>
+      )}
       {err && <div className="mb-4 text-sm rounded-md px-3 py-2 border border-destructive/40 bg-destructive/10 text-destructive">{err}</div>}
       {!fleet && !err && <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>}
 

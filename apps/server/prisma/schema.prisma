@@ -1790,6 +1790,45 @@ model NetworkDevice {
   @@index([status])
 }
 
+/// Health → Coverage (docs/health-coverage.md): one machine Cerebro can see on the network and
+/// whether a Health agent covers it. The state is worked out every few minutes from the
+/// architecture map (health/coverage.logic.ts); the decision fields are yours and are kept.
+model MachineCoverage {
+  /// Stable key: "pve:<instanceId>:<vmid>", "pvenode:<instanceId>:<node>", "mac:<mac>",
+  /// "docker:<instanceId>", "ip:<ip>", "name:<name>" or "agent:<agentId>".
+  key            String    @id
+  /// Other keys this machine has been known by, so a decision follows it (NIC re-created, VM moved).
+  aliases        String[]  @default([])
+  label          String
+  /// vm | lxc | pve_node | docker_host | service_host | client | agent
+  kind           String
+  /// managed | agent_silent | needs_agent | review | not_needed | off | gone
+  state          String
+  /// The rule that set the state, e.g. "depends:vm", "type:Smart TV", "you".
+  rule           String?
+  agentId        String?
+  /// The last computed row (CoverageMachine fields), so the page loads without a rebuild.
+  snapshot       Json
+  firstSeenAt    DateTime  @default(now())
+  lastSeenAt     DateTime  @default(now())
+  stateSince     DateTime  @default(now())
+
+  /// Your decision: needs_agent | not_needed | later (null = automatic).
+  decision       String?
+  /// appliance | managed_elsewhere | cant_run_agent | decommissioned | other
+  decisionReason String?
+  /// "later" only: it comes back then.
+  until          DateTime?
+  note           String?
+  setBy          String?
+  setAt          DateTime?
+  /// Pending agent made with Enroll; the row turns Managed when that agent checks in.
+  enrollAgentId  String?
+  enrollAt       DateTime?
+
+  @@index([state])
+}
+
 /// A posture finding Cerebro has seen, keyed by the finding's stable id, so the Posture
 /// page can say when it first appeared and when it went away. Findings themselves are still
 /// computed on each map build (topology/posture.ts); this only remembers their history.

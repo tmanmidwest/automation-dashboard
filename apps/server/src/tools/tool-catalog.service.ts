@@ -32,6 +32,7 @@ import { StackRestoreService } from '../stack-backup/stack-restore.service';
 import { OsUpdatesService } from '../os-updates/os-updates.service';
 import { ActNowService } from '../act-now/act-now.service';
 import { TopologyService } from '../topology/topology.service';
+import { CoverageService } from '../health/coverage.service';
 
 /**
  * One tool in the shared catalog: a name, an LLM-facing description, a zod input shape,
@@ -92,6 +93,7 @@ export class ToolCatalogService {
     private readonly topology: TopologyService,
     private readonly portainerImport: PortainerImportService,
     private readonly prisma: PrismaService,
+    private readonly coverage: CoverageService,
   ) {}
 
   /** Every tool the given user is permitted to use. */
@@ -554,6 +556,48 @@ export class ToolCatalogService {
           if (!q) return fixes.map((f) => ({ key: f.key, image: f.image, containers: f.containers.length, hosts: f.hosts, exposed: f.exposed, counts: f.counts, action: f.plan.action, risk: f.plan.risk }));
           const hit = fixes.find((f) => f.key.toLowerCase() === q || f.image.toLowerCase() === q) ?? fixes.find((f) => f.image.toLowerCase().includes(q));
           return hit ?? { message: `No fix card for "${image}". Call get_image_fix without an image to list them.` };
+        },
+      });
+    }
+
+    // ── Health coverage (fabric:read / fabric:manage) — docs/health-coverage.md ──
+    if (has('fabric:read')) {
+      read({
+        name: 'list_machine_coverage',
+        description:
+          'Health → Coverage: every machine Cerebro can see on the network (UniFi clients, Proxmox VMs/containers/nodes, Docker hosts, DNS) and whether a Cerebro Health agent covers it. States: needs_agent (no agent, and Cerebro depends on it: a VM, hypervisor, Docker host, service host, or you said so), agent_silent (has an agent that stopped reporting), review (no agent, looks like a computer), managed, not_needed (phones, TVs, IoT, appliances, or you said so), off (stopped VM), gone (no source has seen it for a day). Each machine has why, what it is, IPs, MACs, evidence (which sources see it), exposed (reachable from the internet), its agent and how it was matched (mac, ip, name, enroll), and your decision. Also counts and "servers covered". Pass state to filter.',
+        permission: 'fabric:read',
+        inputSchema: {
+          state: z.enum(['needs_agent', 'agent_silent', 'review', 'managed', 'not_needed', 'off', 'gone']).optional().describe('Only machines in this state'),
+        },
+        run: async ({ state }) => {
+          const o = await this.coverage.overview();
+          return { ...o, machines: state ? o.machines.filter((m) => m.state === state) : o.machines };
+        },
+      });
+    }
+    if (has('fabric:manage')) {
+      action({
+        name: 'set_machine_coverage',
+        description:
+          'Record what you decided about a machine in Health → Coverage: needs_agent (it should have a Health agent), not_needed (it does not; give a reason: appliance, managed_elsewhere, cant_run_agent, decommissioned, other), later (hide it for `days`), or clear (back to automatic). Pass the machine key from list_machine_coverage, or its exact name or IP.',
+        permission: 'fabric:manage',
+        confirm: false,
+        inputSchema: {
+          machine: z.string().describe('Machine key, exact name or IP from list_machine_coverage'),
+          decision: z.enum(['needs_agent', 'not_needed', 'later', 'clear']),
+          reason: z.enum(['appliance', 'managed_elsewhere', 'cant_run_agent', 'decommissioned', 'other']).optional(),
+          days: z.number().optional().describe('later only: days to hide it (default 7)'),
+          note: z.string().optional(),
+        },
+        run: async ({ machine, decision, reason, days, note }) => {
+          const row = await this.coverage.find(String(machine ?? ''));
+          return this.coverage.decide(row.key, {
+            decision: decision === 'clear' ? null : (decision as 'needs_agent' | 'not_needed' | 'later'),
+            reason: (reason as never) ?? null,
+            days: days as number | undefined,
+            note: (note as string | undefined) ?? null,
+          }, user);
         },
       });
     }

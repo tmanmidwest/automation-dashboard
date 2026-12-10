@@ -524,7 +524,7 @@ export class TopologyService {
       feeds.push({ name: 'App Replicator', connectorId: 'replicator', ok: false, message: String(err) });
     }
     try {
-      const agents = await this.prisma.agent.findMany({ select: { id: true, name: true, hostname: true, localIp: true, lastSeenAt: true, mode: true } });
+      const agents = await this.prisma.agent.findMany({ select: { id: true, name: true, hostname: true, localIp: true, lastSeenAt: true, mode: true, health: { select: { inventory: true } } } });
       const now = Date.now();
       input.fabric = agents.map((a) => ({
         id: a.id,
@@ -532,6 +532,7 @@ export class TopologyService {
         hostname: a.hostname,
         localIp: a.localIp,
         mode: a.mode,
+        macs: ((a.health?.inventory as { macs?: unknown } | null)?.macs as string[] | undefined)?.filter((m) => typeof m === 'string') ?? [],
         online: !!a.lastSeenAt && now - a.lastSeenAt.getTime() < AGENT_ONLINE_MS,
       }));
       feeds.push({ name: 'Fabric', connectorId: 'fabric', ok: true });
