@@ -126,7 +126,7 @@ export function RestartBadge({ r, className }: { r: OsUpdateRun; className?: str
   const l = restartLine(r, now, tz);
   if (!l) return null;
   return (
-    <span className={cn('inline-flex items-center gap-1 tabular-nums', TONE[l.tone], className)} title={l.text}>
+    <span className={cn('inline-flex items-center gap-1 tabular-nums', TONE[l.tone], className)} title={`Update restart: ${l.text}`}>
       <ToneIcon tone={l.tone} className="h-3 w-3" />{l.short}
     </span>
   );

@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Post, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, MessageEvent, Param, Post, Put, Sse } from '@nestjs/common';
+import { Observable, interval, map, merge } from 'rxjs';
 import type {
   OsUpdateInstallRequest,
   OsUpdateMachineDetail,
@@ -21,6 +22,26 @@ export class OsUpdatesController {
   @RequirePermissions('fabric:read')
   overview(): Promise<OsUpdateOverview> {
     return this.updates.overview();
+  }
+
+  /**
+   * Live stream: `{ agentId, what }` whenever a machine's updates, runs or online
+   * state change (the page then reloads what it shows). Pings every 20 s keep it
+   * open behind proxies; clients ignore messages without an agentId.
+   */
+  @Sse('live')
+  @RequirePermissions('fabric:read')
+  live(): Observable<MessageEvent> {
+    const events = this.updates.changes$.pipe(map((c): MessageEvent => ({ data: c })));
+    const heartbeat = interval(20_000).pipe(map((): MessageEvent => ({ data: { ping: Date.now() } })));
+    return merge(events, heartbeat);
+  }
+
+  /** Runs following a restart now, and ones that finished in the last 30 minutes (Health list chips). */
+  @Get('restarts')
+  @RequirePermissions('fabric:read')
+  restarts(): Promise<OsUpdateRun[]> {
+    return this.updates.restarts();
   }
 
   @Get('machines/:agentId')

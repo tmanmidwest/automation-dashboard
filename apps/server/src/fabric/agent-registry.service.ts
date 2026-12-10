@@ -784,6 +784,8 @@ export class AgentRegistryService {
     await this.prisma.agent
       .update({ where: { id: agentId }, data: { status: 'offline' } })
       .catch(() => undefined);
+    // Live pages (Health, Updates) learn about it now rather than on their next poll.
+    this.updates?.connection(agentId, false);
     await this.audit.record({
       action: 'fabric.agent.offline',
       target: agentId,

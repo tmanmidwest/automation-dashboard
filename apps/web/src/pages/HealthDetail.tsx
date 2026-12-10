@@ -13,6 +13,7 @@ import { UpdatesCard } from '@/components/health/UpdatesCard';
 import {
   AvailabilityLine, PctBar, RoleIcon, STATUS_STYLE, StatusDot, fmtAgo, fmtBitRate, fmtByteRate, fmtBytes, fmtDuration, fmtPct, osLabel,
 } from '@/components/health/health-ui';
+import { useUpdatesLive } from '@/components/health/useUpdatesLive';
 
 const RANGES: { key: HealthRange; label: string }[] = [
   { key: '1h', label: '1 hour' },
@@ -59,6 +60,8 @@ export function HealthDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentId]);
   useEffect(() => { loadSeries(range); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [agentId, range]);
+  // Online / offline (e.g. an update restart) shows as it happens.
+  useUpdatesLive(loadMachine, { agentId });
 
   async function refreshNow() {
     setRefreshing(true);

@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { randomUUID } from 'crypto';
+import { Subject, type Observable } from 'rxjs';
 import type { AgentUpdateRun, Prisma, UpdateSchedule } from '@prisma/client';
 import {
   OS_UPDATE_PATCH_NOW_GRACE_DAYS,
@@ -114,6 +115,13 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
   private readonly frameChains = new Map<string, Promise<void>>();
   /** Agents Cerebro expects to drop for an update restart (restart phase scheduled / down). */
   private readonly restartExpected = new Set<string>();
+  /** Something about a machine's updates changed (feeds GET /api/os-updates/live). */
+  private readonly changes = new Subject<{ agentId: string; what: 'report' | 'run' | 'online' | 'offline' }>();
+  readonly changes$: Observable<{ agentId: string; what: string }> = this.changes.asObservable();
+
+  private changed(agentId: string, what: 'report' | 'run' | 'online' | 'offline'): void {
+    this.changes.next({ agentId, what });
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -133,7 +141,10 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       log: (agentId, frame) => this.inOrder(agentId, () => this.onLog(agentId, frame)),
       result: (agentId, frame) => this.inOrder(agentId, () => this.onResult(agentId, frame)),
       expectsRestart: (agentId) => this.restartExpected.has(agentId),
-      connection: (agentId, up) => void this.inOrder(agentId, () => this.onConnection(agentId, up)).catch((e) => this.logger.warn(`Restart tracking: ${e instanceof Error ? e.message : e}`)),
+      connection: (agentId, up) =>
+        void this.inOrder(agentId, () => this.onConnection(agentId, up))
+          .catch((e) => this.logger.warn(`Restart tracking: ${e instanceof Error ? e.message : e}`))
+          .finally(() => this.changed(agentId, up ? 'online' : 'offline')),
     });
     await this.loadRestartExpected().catch(() => undefined);
     this.flushTimer = setInterval(() => void this.flushLogs(), 2000);
@@ -201,6 +212,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
     }
     // A result we may have missed (sent while Cerebro was down, or before a restart).
     if (rep.lastRun) await this.applyResult(agentId, rep.lastRun, true);
+    this.changed(agentId, 'report');
   }
 
   private async onLog(agentId: string, frame: FabricUpdatesLogFrame): Promise<void> {
@@ -213,6 +225,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
     if (buf.length === lines.length) {
       // First output for this run: it's running.
       await this.prisma.agentUpdateRun.updateMany({ where: { id: frame.runId, agentId, status: { in: ['sent', 'scheduled'] } }, data: { status: 'running' } });
+      this.changed(agentId, 'run');
     }
   }
 
@@ -267,6 +280,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       include: { agent: { select: { name: true } } },
     });
     if (fromReport) this.logger.log(`Run ${run.id} on ${run.agent.name} finished while Cerebro wasn't listening: ${status}`);
+    this.changed(agentId, 'run');
     await this.notifyRun(updated);
     // A finished install frees the machine for the next ring / queued run.
     void this.dispatch();
@@ -342,6 +356,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       },
     });
     this.setExpected(run.agentId, phase);
+    this.changed(run.agentId, 'run');
     if (alreadyBack) this.registry.requestUpdatesCheck(run.agentId);
     this.logger.log(`${run.agent.name}: restart ${alreadyBack ? 'already done, checking' : `due ${restartAt.toISOString()}`} (run ${run.id})`);
   }
@@ -426,6 +441,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       include: { agent: { select: { name: true } } },
     });
     this.setExpected(run.agentId, phase);
+    this.changed(run.agentId, 'run');
     this.logger.log(`${updated.agent.name}: restart ${phase} (run ${run.id}).`);
     await this.notifyRun(updated);
     void this.dispatch();
@@ -443,6 +459,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
         // Offline past the due time, but Cerebro never saw it drop (Cerebro restarted meanwhile).
         await this.prisma.agentUpdateRun.update({ where: { id: run.id }, data: { restartPhase: 'down', wentDownAt: run.restartAt } });
         this.setExpected(run.agentId, 'down');
+        this.changed(run.agentId, 'run');
       } else if (t === 'not-restarted') {
         await this.finishRestart(run, run.kind === 'reboot' ? 'failed' : 'succeeded', 'not-restarted', `${prefix}The restart was due 3 minutes ago, but the machine never went offline. Restart it again, or check it by hand.`);
       } else if (t === 'not-back') {
@@ -636,6 +653,20 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
     const r = await this.prisma.agentUpdateRun.findUnique({ where: { id }, include: { agent: { select: { name: true } } } });
     if (!r) throw new NotFoundException('Run not found.');
     return this.toRun(r, await this.scheduleNames(), true, await this.usualByAgent([r.agentId]));
+  }
+
+  /** Runs following a restart now, plus ones that finished in the last 30 minutes. */
+  async restarts(): Promise<OsUpdateRun[]> {
+    const rows = await this.prisma.agentUpdateRun.findMany({
+      where: { restartPhase: { not: null }, OR: [{ status: 'restarting' }, { finishedAt: { gt: new Date(Date.now() - 30 * 60_000) } }, { cameBackAt: { gt: new Date(Date.now() - 30 * 60_000) } }] },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+      include: { agent: { select: { name: true } } },
+    });
+    const latest = new Map<string, RunWithAgent>();
+    for (const r of rows) if (!latest.has(r.agentId)) latest.set(r.agentId, r);
+    const [names, usual] = await Promise.all([this.scheduleNames(), this.usualByAgent([...latest.keys()])]);
+    return [...latest.values()].map((r) => this.toRun(r, names, false, usual));
   }
 
   // ── Commands ──────────────────────────────────────────────────────────────
@@ -886,6 +917,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
         where: { id: run.id },
         data: { status: 'sent', startedAt: run.startedAt ?? new Date(), snapshotName: snapName, snapshotNote: note },
       });
+      this.changed(run.agentId, 'run');
       const res =
         run.kind === 'reboot' || run.kind === 'repair'
           ? await this.registry.sendUpdatesCommand(run.agentId, { runId: run.id, action: run.kind })
@@ -907,6 +939,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       data: { status, message, finishedAt: new Date(), ...extra },
       include: { agent: { select: { name: true } } },
     });
+    this.changed(run.agentId, 'run');
     await this.notifyRun(updated);
   }
 

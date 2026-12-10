@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils';
 import { fmtAgo } from './health-ui';
 import { ACTIVE, HELD_BACK_HELP, InstallDialog, RebootDialog, RepairDialog, RunDialog, RunStatus, UpdatesChip, daysSince, managerLabel, priorityLine, runWhat, runWhen } from './updates-ui';
 import { RestartTracker, restartActive } from './restart-ui';
+import { useUpdatesLive } from './useUpdatesLive';
 import { UpdatesPackages } from './UpdatesPackages';
 
 /** The Updates card on a machine's Health page. docs/os-updates.md */
@@ -27,11 +28,13 @@ export function UpdatesCard({ agentId, canManage }: { agentId: string; canManage
   }
   const busy = !!d && (d.machine.checking || !!d.machine.installing || d.runs.some((r) => ACTIVE.includes(r.status) && r.status !== 'scheduled'));
   useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [agentId]);
+  // Pushed changes for this machine reload right away; polling is the fallback.
+  const live = useUpdatesLive(load, { agentId });
   useEffect(() => {
-    const t = setInterval(load, busy ? 4000 : 30_000);
+    const t = setInterval(load, busy ? (live ? 15_000 : 4000) : 30_000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId, busy]);
+  }, [agentId, busy, live]);
 
   async function checkNow() {
     setChecking(true);
