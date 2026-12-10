@@ -938,12 +938,14 @@ model NotificationLog {
   detail      String?
   /// The alert's dedupe key, so "already sent" survives restarts.
   dedupeKey   String?
-  /// Message body, kept only for rows held for a later roll-up.
+  /// Message body, so a roll-up or the digest can show it.
   body        String?
-  /// Why a 'held' row is waiting: 'quiet' (quiet hours) or 'storm' (burst guard).
+  /// Why a 'held' row is waiting: 'quiet' (quiet hours), 'storm' (burst guard) or 'digest' (morning digest).
   heldFor     String?
-  /// When a held row went out in a roll-up.
+  /// When a held row went out in a roll-up or the digest.
   releasedAt  DateTime?
+  /// What the alert is about (connector, monitor, stack…), so the digest can pair a failure with its recovery.
+  subject     String?
   createdAt   DateTime @default(now())
 
   @@index([createdAt])

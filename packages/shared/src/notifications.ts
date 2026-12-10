@@ -33,6 +33,8 @@ export interface NotificationMessage {
    * within the throttle window are suppressed. Defaults to the title.
    */
   dedupeKey?: string;
+  /** Where in Cerebro to act on it; email shows it as a button (path joined to APP_URL). */
+  link?: { label: string; path: string };
 }
 
 /**
@@ -69,6 +71,8 @@ export interface AlertTypeDef {
    * image digest). Default: once per throttle window.
    */
   repeat?: 'once';
+  /** Sent right away ('now') or saved for the morning digest ('digest', the default). */
+  defaultDelivery?: NotificationDelivery;
 }
 
 /** Per-type user configuration (overrides the type's defaults). */
@@ -77,7 +81,11 @@ export interface AlertRule {
   severity: NotificationSeverity;
   /** Which channels this alert is delivered to (the routing matrix row). */
   channels: NotificationChannelId[];
+  /** 'now' = sent right away; 'digest' = held for the morning digest. */
+  delivery: NotificationDelivery;
 }
+
+export type NotificationDelivery = 'now' | 'digest';
 
 /** An alert type merged with its current (possibly overridden) rule — for the UI. */
 export type AlertView = AlertTypeDef & AlertRule;

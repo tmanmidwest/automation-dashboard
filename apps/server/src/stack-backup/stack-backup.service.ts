@@ -883,6 +883,7 @@ export class StackBackupService {
         : data.message,
       dedupeKey: `stack-backup:${policyId}:${data.status}`,
       connectorId: policy?.connectorInstanceId,
+      subject: `stack-backup:${policyId}`,
     }).catch(() => { /* a notification failure must never fail the run */ });
   }
 

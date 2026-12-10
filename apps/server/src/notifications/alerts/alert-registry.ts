@@ -13,6 +13,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── Backups ──────────────────────────────────────────────
   {
     key: 'backup.failure',
+    defaultDelivery: 'now',
     label: 'Backup failed',
     description: 'A scheduled or manual backup finished with an error.',
     category: 'Backups',
@@ -33,6 +34,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'backup.success',
+    clears: 'backup.failure',
     label: 'Backup succeeded',
     description: 'A scheduled or manual backup completed successfully.',
     category: 'Backups',
@@ -43,6 +45,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'restore.failure',
+    defaultDelivery: 'now',
     label: 'Restore failed',
     description: 'A restore from backup finished with an error.',
     category: 'Backups',
@@ -114,6 +117,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── Connections ──────────────────────────────────────────
   {
     key: 'connection.down',
+    defaultDelivery: 'now',
     holdSec: 600,
     label: 'Connector unreachable',
     description: 'A connector failed its connection check (was previously reachable).',
@@ -435,6 +439,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── Monitors ─────────────────────────────────────────────
   {
     key: 'monitor.down',
+    defaultDelivery: 'now',
     holdSec: 600,
     label: 'Monitor down',
     description: 'An uptime monitor failed its checks (after retries) and is now down.',
@@ -473,6 +478,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── MCP Gateway ──────────────────────────────────────────
   {
     key: 'gateway.target_down',
+    defaultDelivery: 'now',
     holdSec: 600,
     label: 'MCP target down',
     description: 'An upstream MCP server behind the gateway failed 3 health checks in a row. Calls to its tools fail fast until it answers again.',
@@ -600,6 +606,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'docker.plumbing_update_failed',
+    defaultDelivery: 'now',
     label: 'Socket proxy update rolled back or failed',
     description: 'A guarded update of a Docker socket proxy failed its checks. Cerebro rolled it back, or (rarely) left a test proxy running so the host stays reachable.',
     category: 'Docker',
@@ -767,6 +774,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── Automations ──────────────────────────────────────────
   {
     key: 'automation.notify',
+    defaultDelivery: 'now',
     label: 'Automation notification',
     description: 'A notification sent by an automation rule\'s "notify" action.',
     category: 'Automations',
@@ -820,6 +828,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'fabric.approval_requested',
+    defaultDelivery: 'now',
     label: 'Fabric session approval requested',
     description: 'An operator requested a session through an agent that requires approval (four-eyes).',
     category: 'Fabric',
@@ -892,6 +901,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'updates.known_exploited',
+    defaultDelivery: 'now',
     repeat: 'once',
     label: 'Known-exploited CVE updates waiting',
     description: 'A machine has had an update that fixes a CVE on CISA\'s Known Exploited Vulnerabilities list waiting for more than 2 days. Sent once per machine until it is installed.',

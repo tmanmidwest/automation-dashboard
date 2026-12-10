@@ -2,6 +2,7 @@ import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { severityRank } from '@cerebro/shared';
 import type {
+  NotificationDelivery,
   AlertRule,
   AlertTypeDef,
   AlertView,
@@ -21,6 +22,8 @@ import { NotificationChannel } from './channels/notification-channel';
 import { ALERT_TYPES, getAlertType } from './alerts/alert-registry';
 import { METRIC_THRESHOLDS } from './alerts/metric-thresholds';
 import { releaseDue, rollUp, stormActive, type HeldRow } from './delivery-logic';
+import { buildDigest, digestDue, linkFor, localDayKey, type DigestRow } from './digest-logic';
+import { renderDigest } from './email-templates';
 
 type RoutableChannelId = 'email' | 'textbelt' | 'signal';
 const ROUTABLE_CHANNELS: RoutableChannelId[] = ['email', 'textbelt', 'signal'];
@@ -32,6 +35,15 @@ const CHANNEL_LABELS: Record<RoutableChannelId, string> = {
 
 const DEFAULT_THROTTLE_SEC = 300;
 const DEFAULT_DOWN_HOLD_SEC = 600;
+const DEFAULT_DIGEST: DigestConfig = { time: '07:00', days: 'daily', skipEmpty: true };
+
+/** The morning digest's schedule (Cerebro's time zone). */
+export interface DigestConfig {
+  time: string; // 'HH:MM'
+  days: 'daily' | 'weekdays';
+  /** Skip the email when nothing needs the person and no update is waiting. */
+  skipEmpty: boolean;
+}
 const DEFAULT_QUIET: QuietConfig = {
   enabled: false,
   start: '22:00',
@@ -68,6 +80,7 @@ export interface NotificationConfigView {
   /** Seconds a connector/monitor/gateway "down" alert waits; a recovery inside it sends nothing. */
   downHoldSec: number;
   quiet: QuietConfig;
+  digest: DigestConfig & { lastSentAt: string | null };
 }
 
 /** Shape accepted from the settings UI on save. */
@@ -78,6 +91,7 @@ export interface SaveNotificationConfig {
   throttleWindowSec: number;
   downHoldSec?: number;
   quiet: QuietConfig;
+  digest?: DigestConfig;
 }
 
 /** Minutes-since-midnight for 'HH:MM'. */
@@ -115,6 +129,7 @@ export interface SaveAlertRule {
   enabled: boolean;
   severity: NotificationSeverity;
   channels: NotificationChannelId[];
+  delivery?: NotificationDelivery;
 }
 
 /** A connector-scoped alert with its global effective rule + this connector's mute state. */
@@ -141,6 +156,8 @@ export interface ConnectorAlertView {
 @Injectable()
 export class NotificationsService implements OnModuleDestroy {
   private readonly channels: Record<RoutableChannelId, NotificationChannel>;
+  private readonly email: EmailChannel;
+  private digesting = false;
   /**
    * Fast-path dedupe: `${channelId}:${dedupeKey}` → epoch ms of last send. The
    * database (NotificationLog.dedupeKey) is the lasting record; this covers alerts
@@ -165,6 +182,7 @@ export class NotificationsService implements OnModuleDestroy {
     signal: SignalChannel,
   ) {
     this.channels = { email, textbelt, signal };
+    this.email = email;
   }
 
   /** Append a delivery outcome to the history table. Best-effort; never throws. */
@@ -176,7 +194,8 @@ export class NotificationsService implements OnModuleDestroy {
     connectorId?: string;
     recipients?: number;
     detail?: string;
-    heldFor?: 'quiet' | 'storm';
+    heldFor?: 'quiet' | 'storm' | 'digest';
+    subject?: string;
   }): Promise<void> {
     return this.prisma.notificationLog
       .create({
@@ -191,7 +210,8 @@ export class NotificationsService implements OnModuleDestroy {
           connectorId: p.connectorId ?? null,
           detail: p.detail ?? null,
           dedupeKey: p.msg.dedupeKey ?? null,
-          body: p.status === 'held' ? p.msg.body : null,
+          body: p.msg.body ? p.msg.body.slice(0, 4000) : null,
+          subject: p.subject ?? null,
           heldFor: p.status === 'held' ? (p.heldFor ?? 'quiet') : null,
         },
       })
@@ -251,6 +271,16 @@ export class NotificationsService implements OnModuleDestroy {
         (await this.settings.get<number>('notify.throttle.windowSec')) ?? DEFAULT_THROTTLE_SEC,
       downHoldSec: (await this.settings.get<number>('notify.downHoldSec')) ?? DEFAULT_DOWN_HOLD_SEC,
       quiet: await this.quietConfig(),
+      digest: { ...(await this.digestConfig()), lastSentAt: (await this.settings.get<string>('notify.digest.lastAt')) ?? null },
+    };
+  }
+
+  private async digestConfig(): Promise<DigestConfig> {
+    const days = await this.settings.get<string>('notify.digest.days');
+    return {
+      time: (await this.settings.get<string>('notify.digest.time')) ?? DEFAULT_DIGEST.time,
+      days: days === 'weekdays' ? 'weekdays' : 'daily',
+      skipEmpty: (await this.settings.get<boolean>('notify.digest.skipEmpty')) ?? DEFAULT_DIGEST.skipEmpty,
     };
   }
 
@@ -284,6 +314,11 @@ export class NotificationsService implements OnModuleDestroy {
     await this.settings.set('notify.signal.recipients', this.parseRecipients(cfg.signal.recipients));
 
     await this.settings.set('notify.throttle.windowSec', Math.max(0, cfg.throttleWindowSec));
+    if (cfg.digest) {
+      if (/^\d{2}:\d{2}$/.test(cfg.digest.time)) await this.settings.set('notify.digest.time', cfg.digest.time);
+      await this.settings.set('notify.digest.days', cfg.digest.days === 'weekdays' ? 'weekdays' : 'daily');
+      await this.settings.set('notify.digest.skipEmpty', !!cfg.digest.skipEmpty);
+    }
     if (cfg.downHoldSec !== undefined) {
       await this.settings.set('notify.downHoldSec', Math.max(0, Math.min(3600, Number(cfg.downHoldSec) || 0)));
     }
@@ -311,6 +346,10 @@ export class NotificationsService implements OnModuleDestroy {
       channels:
         (await this.settings.get<NotificationChannelId[]>(`notify.alert.${def.key}.channels`)) ??
         def.defaultChannels,
+      delivery:
+        (await this.settings.get<NotificationDelivery>(`notify.alert.${def.key}.delivery`)) ??
+        def.defaultDelivery ??
+        'digest',
     };
   }
 
@@ -337,6 +376,9 @@ export class NotificationsService implements OnModuleDestroy {
         `notify.alert.${r.key}.channels`,
         r.channels.filter((c): c is RoutableChannelId => ROUTABLE_CHANNELS.includes(c as RoutableChannelId)),
       );
+      if (r.delivery === 'now' || r.delivery === 'digest') {
+        await this.settings.set(`notify.alert.${r.key}.delivery`, r.delivery);
+      }
     }
   }
 
@@ -486,8 +528,10 @@ export class NotificationsService implements OnModuleDestroy {
       source: def.category,
       dedupeKey: payload.dedupeKey ?? typeKey,
     };
-    const meta = { alertKey: def.key, connectorId: payload.connectorId };
     const subject = payload.subject ?? payload.connectorId ?? payload.monitorId ?? payload.dedupeKey ?? typeKey;
+    const link = linkFor(def.key, payload.connectorId ?? null, payload.subject ?? payload.monitorId ?? null);
+    if (link) msg.link = link;
+    const meta = { alertKey: def.key, connectorId: payload.connectorId, subject };
 
     // A recovery cancels its held "down". If that "down" never went out, the recovery doesn't either.
     if (def.clears) {
@@ -506,6 +550,12 @@ export class NotificationsService implements OnModuleDestroy {
         }
         return;
       }
+    }
+
+    // Digest alerts wait for the morning email; the digest pairs downs with recoveries itself.
+    if (rule.delivery === 'digest') {
+      await this.queueForDigest(msg, rule.channels, meta, def);
+      return;
     }
 
     // A "down" waits out its hold (default 10 min) unless it already went out for this subject.
@@ -528,6 +578,25 @@ export class NotificationsService implements OnModuleDestroy {
     await this.sendToChannels(msg, rule.channels, meta, def);
   }
 
+  /** Save an alert for the morning digest on each of its channels (deduped like a send). */
+  private async queueForDigest(
+    msg: NotificationMessage,
+    channelIds: NotificationChannelId[],
+    meta: { alertKey?: string; connectorId?: string; subject?: string },
+    def: AlertTypeDef,
+  ): Promise<void> {
+    const windowSec = (await this.settings.get<number>('notify.throttle.windowSec')) ?? DEFAULT_THROTTLE_SEC;
+    for (const id of channelIds) {
+      if (!ROUTABLE_CHANNELS.includes(id as RoutableChannelId)) continue;
+      const channelId = id as RoutableChannelId;
+      const cfg = await this.channelConfig(channelId);
+      if (!cfg.enabled || cfg.recipients.length === 0) continue;
+      if (await this.isDuplicate(channelId, msg, windowSec, def)) continue;
+      this.markSent(channelId, msg);
+      void this.recordHistory({ channel: channelId, status: 'held', msg, ...meta, recipients: cfg.recipients.length, detail: 'Saved for the morning digest', heldFor: 'digest' });
+    }
+  }
+
   onModuleDestroy(): void {
     for (const t of this.holds.values()) clearTimeout(t);
     this.holds.clear();
@@ -537,7 +606,7 @@ export class NotificationsService implements OnModuleDestroy {
   private async sendToChannels(
     msg: NotificationMessage,
     channelIds: NotificationChannelId[],
-    meta: { alertKey?: string; connectorId?: string } = {},
+    meta: { alertKey?: string; connectorId?: string; subject?: string } = {},
     def?: AlertTypeDef,
   ): Promise<void> {
     const windowSec =
@@ -605,6 +674,138 @@ export class NotificationsService implements OnModuleDestroy {
    * doesn't lose them.
    */
   @Interval(60_000)
+  async tick(): Promise<void> {
+    await this.sendDigest().catch(() => undefined);
+    await this.releaseHeld();
+  }
+
+  /**
+   * The morning digest. Once a day at the digest time (Cerebro's time zone), or now
+   * when `force` is set ("Send a digest now"): everything saved for the digest,
+   * plus the alerts that went out right away since the last one as a recap, grouped
+   * into Needs you / Updates ready / Handled on their own, in one email. SMS and
+   * Signal get one short summary line instead.
+   */
+  async sendDigest(force = false): Promise<{ sent: boolean; message: string }> {
+    if (this.digesting) return { sent: false, message: 'A digest is already being sent.' };
+    this.digesting = true;
+    try {
+      const cfg = await this.digestConfig();
+      const now = new Date();
+      const lastDay = (await this.settings.get<string>('notify.digest.lastDay')) ?? null;
+      if (!force && !digestDue(now, cfg.time, lastDay, cfg.days)) return { sent: false, message: 'Not due yet.' };
+      const lastAtRaw = await this.settings.get<string>('notify.digest.lastAt');
+      const since = lastAtRaw ? new Date(lastAtRaw) : new Date(now.getTime() - 24 * 3600_000);
+
+      const held = await this.prisma.notificationLog.findMany({
+        where: { status: 'held', releasedAt: null, heldFor: { in: ['digest', 'quiet'] } },
+        orderBy: { createdAt: 'asc' },
+        take: 2000,
+      });
+      const recap = await this.prisma.notificationLog.findMany({
+        where: {
+          channel: 'email',
+          status: 'sent',
+          createdAt: { gt: since },
+          alertKey: { notIn: ['rollup', 'digest', 'adhoc'] },
+          NOT: { alertKey: null },
+        },
+        orderBy: { createdAt: 'asc' },
+        take: 2000,
+      });
+      if (!force) {
+        await this.settings.set('notify.digest.lastDay', localDayKey(now));
+      }
+      await this.settings.set('notify.digest.lastAt', now.toISOString());
+
+      const toRow = (r: (typeof held)[number], wentOut: boolean): DigestRow => ({
+        alertKey: r.alertKey ?? 'adhoc',
+        title: r.title,
+        body: r.body,
+        severity: r.severity,
+        subject: r.subject,
+        connectorId: r.connectorId,
+        createdAt: r.createdAt,
+        wentOut,
+      });
+      const emailRows = [...held.filter((r) => r.channel === 'email').map((r) => toRow(r, false)), ...recap.map((r) => toRow(r, true))];
+      const digest = buildDigest(emailRows, ALERT_TYPES, now);
+      const nothing = digest.needs === 0 && digest.updates === 0;
+      const release = async (ids: string[], detail: string) => {
+        if (ids.length) await this.prisma.notificationLog.updateMany({ where: { id: { in: ids } }, data: { releasedAt: now, detail } });
+      };
+
+      if (!force && cfg.skipEmpty && nothing) {
+        await release(held.map((r) => r.id), 'Digest skipped: nothing needed you');
+        await this.logging.info('notify', `Morning digest skipped: nothing needs you (${emailRows.length} alert(s) handled on their own).`);
+        return { sent: false, message: 'Nothing needs you, so the digest was skipped.' };
+      }
+
+      const results: string[] = [];
+      const emailCfg = await this.channelConfig('email');
+      if (emailCfg.enabled && emailCfg.recipients.length) {
+        const next = cfg.days === 'weekdays' && (now.getDay() === 5 || now.getDay() === 6) ? `Monday at ${this.clock(cfg.time)}` : `tomorrow at ${this.clock(cfg.time)}`;
+        const mail = renderDigest(digest, { since, next });
+        try {
+          await this.email.sendRendered(emailCfg.recipients, mail.subject, mail.html, mail.text);
+          await release(held.filter((r) => r.channel === 'email').map((r) => r.id), 'Sent in the morning digest');
+          await this.recordHistory({
+            channel: 'email', status: 'sent', alertKey: 'digest', recipients: emailCfg.recipients.length,
+            msg: { title: mail.subject, body: mail.text, severity: digest.needs ? 'warning' : 'info', source: 'digest' },
+            detail: `Digest of ${digest.events} alert(s): ${digest.needs} need you, ${digest.updates} updates, ${digest.fyi} handled`,
+          });
+          results.push(`email to ${emailCfg.recipients.length}`);
+        } catch (err) {
+          const m = err instanceof Error ? err.message : 'Unknown error';
+          await this.logging.error('notify', `Morning digest email failed: ${m}`);
+          await this.recordHistory({ channel: 'email', status: 'failed', alertKey: 'digest', msg: { title: mail.subject, body: '', source: 'digest' }, detail: m });
+          if (!force) await this.settings.set('notify.digest.lastDay', lastDay); // try again next minute
+          return { sent: false, message: `The digest email failed: ${m}` };
+        }
+      }
+
+      for (const channelId of ['textbelt', 'signal'] as RoutableChannelId[]) {
+        const mine = held.filter((r) => r.channel === channelId);
+        if (!mine.length) continue;
+        const cc = await this.channelConfig(channelId);
+        if (!cc.enabled || cc.recipients.length === 0) {
+          await release(mine.map((r) => r.id), 'Held, then dropped: the channel was turned off');
+          continue;
+        }
+        const d = buildDigest(mine.map((r) => toRow(r, false)), ALERT_TYPES, now);
+        const top = d.items.filter((i) => i.section !== 'fyi').slice(0, 3).map((i) => `• ${i.title}`);
+        const msg: NotificationMessage = {
+          title: d.subject,
+          body: [...top, emailCfg.enabled ? 'Details in the email digest.' : ''].filter(Boolean).join('\n'),
+          severity: d.needs ? 'warning' : 'info',
+          source: 'digest',
+        };
+        try {
+          await this.channels[channelId].send(msg, cc.recipients);
+          await release(mine.map((r) => r.id), 'Sent in the morning digest');
+          await this.recordHistory({ channel: channelId, status: 'sent', alertKey: 'digest', msg, recipients: cc.recipients.length });
+          results.push(CHANNEL_LABELS[channelId]);
+        } catch (err) {
+          await this.logging.error('notify', `${channelId} digest failed: ${err instanceof Error ? err.message : err}`);
+        }
+      }
+      const message = results.length
+        ? `Digest sent (${results.join(', ')}): ${digest.needs} need you, ${digest.updates} updates, ${digest.fyi} handled.`
+        : 'No channel is set up to receive the digest.';
+      await this.logging.info('notify', message);
+      return { sent: results.length > 0, message };
+    } finally {
+      this.digesting = false;
+    }
+  }
+
+  private clock(hm: string): string {
+    const [h, m] = hm.split(':').map((n) => parseInt(n, 10));
+    const d = new Date();
+    d.setHours(h || 0, m || 0, 0, 0);
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+
   async releaseHeld(): Promise<void> {
     if (this.releasing) return;
     this.releasing = true;
