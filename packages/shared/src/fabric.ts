@@ -128,6 +128,10 @@ export interface FabricAgentDto {
   createdAt: string; // ISO
   /** True when this host has installed + validated the SSH CA trust. */
   caTrusted: boolean;
+  /** Why the last SSH CA trust install on this host failed, in plain words (e.g. Remote Login
+   *  is off on a Mac). Cleared when an install succeeds. Kept in memory on the server, so it
+   *  reappears after a restart once the agent reconnects and auto-trust tries again. */
+  caTrustError?: string | null;
   /** Set (ISO) when removal was requested; the row is a tombstone awaiting the
    *  box's self-uninstall + ack. Drives the "Removal pending" UI. */
   connection?: AgentConnectionDto;

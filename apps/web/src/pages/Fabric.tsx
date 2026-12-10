@@ -450,9 +450,20 @@ export function Fabric() {
     try {
       await api.post(`/api/fabric/agents/${a.id}/trust-ca`);
       setErr(null);
-      // The agent installs + validates, then reports back; refresh to catch the green shield.
-      setTimeout(load, 2500);
-      setTimeout(load, 6000);
+      // The agent installs + validates, then reports back; refresh to catch the green shield,
+      // or say why it failed instead of leaving the shield grey with no feedback.
+      const check = async (final: boolean) => {
+        try {
+          const list = await api.get<FabricAgentDto[]>('/api/fabric/agents');
+          setAgents(list);
+          const now = list.find((x) => x.id === a.id);
+          if (now?.caTrusted) return true;
+          if (now?.caTrustError) { setErr(`${a.name}: ${now.caTrustError}`); return true; }
+          if (final) setErr(`${a.name}: no answer from the agent yet about SSH CA trust. Check again in a minute.`);
+        } catch { /* next tick or the page's own refresh will catch it */ }
+        return false;
+      };
+      setTimeout(async () => { if (!(await check(false))) setTimeout(() => void check(true), 4000); }, 2500);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : 'Failed to request CA trust.');
     }
@@ -646,10 +657,18 @@ export function Fabric() {
         <Button
           variant="ghost" size="icon" className={iconBtn}
           disabled={!online}
-          title={a.caTrusted ? 'SSH CA trust installed & validated — click to re-install' : online ? 'Install SSH CA trust on this host' : 'Agent offline — CA trust not installed'}
+          title={
+            a.caTrusted
+              ? 'SSH CA trust installed & validated — click to re-install'
+              : a.caTrustError
+                ? `SSH CA trust failed: ${a.caTrustError}`
+                : online
+                  ? 'Install SSH CA trust on this host'
+                  : 'Agent offline — CA trust not installed'
+          }
           onClick={() => trustCa(a)}
         >
-          <ShieldCheck className={`h-4 w-4 ${a.caTrusted ? 'text-emerald-400' : ''}`} />
+          <ShieldCheck className={`h-4 w-4 ${a.caTrusted ? 'text-emerald-400' : a.caTrustError ? 'text-amber-400' : ''}`} />
         </Button>
         {a.status !== 'revoked' && (
           <Button variant="ghost" size="icon" className={iconBtn} title="Revoke" onClick={() => revoke(a)}>
@@ -733,6 +752,10 @@ export function Fabric() {
             {a.agentVersion && (<><dt className="text-muted-foreground">Agent</dt><dd className="text-foreground/80">v{a.agentVersion}</dd></>)}
             {a.connection?.secure != null && (<><dt className="text-muted-foreground">Link</dt><dd><ConnectionChip c={a.connection} /></dd></>)}
           </dl>
+
+          {!a.caTrusted && a.caTrustError && (
+            <p className="mt-2 text-[0.7rem] text-amber-400 border-l-2 border-amber-400/60 pl-2">{a.caTrustError}</p>
+          )}
 
           {a.targets.length > 0 && (
             <div className="mt-3 space-y-1.5">

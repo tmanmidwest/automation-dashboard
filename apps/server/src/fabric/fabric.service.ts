@@ -1269,6 +1269,7 @@ export class FabricService implements OnModuleInit {
       lastSeenAt: agent.lastSeenAt?.toISOString() ?? null,
       createdAt: agent.createdAt.toISOString(),
       caTrusted: !!agent.caTrustedAt,
+      caTrustError: agent.caTrustedAt ? null : this.registry.caTrustError(agent.id),
       connection: agentConnection(agent),
       pendingUninstallAt: agent.pendingUninstallAt?.toISOString() ?? null,
       pendingUninstallBy: agent.pendingUninstallBy,
