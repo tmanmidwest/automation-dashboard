@@ -24,6 +24,7 @@ interface NotifCfg {
   textbelt: { enabled: boolean; recipients: string; endpoint: string; keySet: boolean };
   signal: { enabled: boolean; recipients: string };
   throttleWindowSec: number;
+  downHoldSec: number;
   quiet: QuietCfg;
 }
 
@@ -61,6 +62,7 @@ export function Notifications() {
         textbelt: { ...cfg!.textbelt, key: textbeltKey || undefined },
         signal: cfg!.signal,
         throttleWindowSec: Number(cfg!.throttleWindowSec),
+        downHoldSec: Number(cfg!.downHoldSec),
         quiet: cfg!.quiet,
       });
       setTextbeltKey('');
@@ -298,7 +300,7 @@ export function Notifications() {
               </div>
               <p className="text-xs text-muted-foreground mt-1.5">
                 During quiet hours, only alerts at the “still deliver” level and above go to these
-                channels. Others (e.g. Email) are unaffected.
+                channels. The rest are held and go out together in one roll-up when quiet hours end.
               </p>
             </div>
           </CardContent>
@@ -309,10 +311,11 @@ export function Notifications() {
           <CardHeader>
             <CardTitle className="text-base">Delivery</CardTitle>
             <CardDescription>
-              Rate-limiting protects you from alert storms (and SMS costs).
+              Rate-limiting protects you from alert storms (and SMS costs). If more than 5 alerts would
+              go to one channel within 10 minutes, the rest arrive together in one roll-up.
             </CardDescription>
           </CardHeader>
-          <CardContent>
+          <CardContent className="grid gap-4 sm:grid-cols-2">
             <div className="max-w-xs">
               <Label>Dedupe window (seconds)</Label>
               <Input
@@ -323,7 +326,23 @@ export function Notifications() {
                 onChange={(e) => setCfg({ ...cfg, throttleWindowSec: Number(e.target.value) })}
               />
               <p className="text-xs text-muted-foreground mt-1">
-                Identical alerts within this window are sent once. 0 disables throttling.
+                Identical alerts within this window are sent once. 0 disables throttling. Update alerts
+                (new images, fixes, certificates) are sent once per version regardless.
+              </p>
+            </div>
+            <div className="max-w-xs">
+              <Label>Wait before “down” alerts (minutes)</Label>
+              <Input
+                type="number"
+                min={0}
+                max={60}
+                value={Math.round(cfg.downHoldSec / 60)}
+                disabled={!writable}
+                onChange={(e) => setCfg({ ...cfg, downHoldSec: Math.max(0, Number(e.target.value)) * 60 })}
+              />
+              <p className="text-xs text-muted-foreground mt-1">
+                Connectors, monitors and MCP targets must stay down this long before you hear about it. If
+                they come back first, neither the down nor the recovery alert is sent. 0 sends at once.
               </p>
             </div>
           </CardContent>

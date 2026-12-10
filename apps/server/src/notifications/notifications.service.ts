@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
 import { severityRank } from '@cerebro/shared';
 import type {
   AlertRule,
@@ -19,6 +20,7 @@ import { SignalChannel } from './channels/signal.channel';
 import { NotificationChannel } from './channels/notification-channel';
 import { ALERT_TYPES, getAlertType } from './alerts/alert-registry';
 import { METRIC_THRESHOLDS } from './alerts/metric-thresholds';
+import { releaseDue, rollUp, stormActive, type HeldRow } from './delivery-logic';
 
 type RoutableChannelId = 'email' | 'textbelt' | 'signal';
 const ROUTABLE_CHANNELS: RoutableChannelId[] = ['email', 'textbelt', 'signal'];
@@ -29,6 +31,7 @@ const CHANNEL_LABELS: Record<RoutableChannelId, string> = {
 };
 
 const DEFAULT_THROTTLE_SEC = 300;
+const DEFAULT_DOWN_HOLD_SEC = 600;
 const DEFAULT_QUIET: QuietConfig = {
   enabled: false,
   start: '22:00',
@@ -62,6 +65,8 @@ export interface NotificationConfigView {
   textbelt: ChannelView & { endpoint: string; keySet: boolean };
   signal: ChannelView;
   throttleWindowSec: number;
+  /** Seconds a connector/monitor/gateway "down" alert waits; a recovery inside it sends nothing. */
+  downHoldSec: number;
   quiet: QuietConfig;
 }
 
@@ -71,6 +76,7 @@ export interface SaveNotificationConfig {
   textbelt: ChannelView & { endpoint?: string; key?: string };
   signal: ChannelView;
   throttleWindowSec: number;
+  downHoldSec?: number;
   quiet: QuietConfig;
 }
 
@@ -133,10 +139,21 @@ export interface ConnectorAlertView {
  * stop the others or the caller.
  */
 @Injectable()
-export class NotificationsService {
+export class NotificationsService implements OnModuleDestroy {
   private readonly channels: Record<RoutableChannelId, NotificationChannel>;
-  /** In-memory dedupe: `${channelId}:${dedupeKey}` → epoch ms of last send. Cleared on restart. */
+  /**
+   * Fast-path dedupe: `${channelId}:${dedupeKey}` → epoch ms of last send. The
+   * database (NotificationLog.dedupeKey) is the lasting record; this covers alerts
+   * raised together before their history rows are written.
+   */
   private readonly lastSent = new Map<string, number>();
+  /** Held "down" alerts waiting out their hold: `${type}|${subject}` → timer. */
+  private readonly holds = new Map<string, NodeJS.Timeout>();
+  /** Held "down" alerts whose hold ran out and that went out, so their recovery should too. */
+  private readonly downSent = new Set<string>();
+  /** Burst guard: per channel, epoch ms of recent sends. */
+  private readonly recentSends = new Map<RoutableChannelId, number[]>();
+  private releasing = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -153,14 +170,15 @@ export class NotificationsService {
   /** Append a delivery outcome to the history table. Best-effort; never throws. */
   private recordHistory(p: {
     channel: RoutableChannelId;
-    status: 'sent' | 'failed' | 'held' | 'throttled';
+    status: 'sent' | 'failed' | 'held' | 'throttled' | 'suppressed';
     msg: NotificationMessage;
     alertKey?: string;
     connectorId?: string;
     recipients?: number;
     detail?: string;
-  }): void {
-    void this.prisma.notificationLog
+    heldFor?: 'quiet' | 'storm';
+  }): Promise<void> {
+    return this.prisma.notificationLog
       .create({
         data: {
           alertKey: p.alertKey ?? null,
@@ -172,6 +190,9 @@ export class NotificationsService {
           recipients: p.recipients ?? 0,
           connectorId: p.connectorId ?? null,
           detail: p.detail ?? null,
+          dedupeKey: p.msg.dedupeKey ?? null,
+          body: p.status === 'held' ? p.msg.body : null,
+          heldFor: p.status === 'held' ? (p.heldFor ?? 'quiet') : null,
         },
       })
       .then((row) => this.bus.publish(mapNotificationRow(row)))
@@ -228,6 +249,7 @@ export class NotificationsService {
       signal: this.view(signal),
       throttleWindowSec:
         (await this.settings.get<number>('notify.throttle.windowSec')) ?? DEFAULT_THROTTLE_SEC,
+      downHoldSec: (await this.settings.get<number>('notify.downHoldSec')) ?? DEFAULT_DOWN_HOLD_SEC,
       quiet: await this.quietConfig(),
     };
   }
@@ -262,6 +284,9 @@ export class NotificationsService {
     await this.settings.set('notify.signal.recipients', this.parseRecipients(cfg.signal.recipients));
 
     await this.settings.set('notify.throttle.windowSec', Math.max(0, cfg.throttleWindowSec));
+    if (cfg.downHoldSec !== undefined) {
+      await this.settings.set('notify.downHoldSec', Math.max(0, Math.min(3600, Number(cfg.downHoldSec) || 0)));
+    }
 
     await this.settings.set('notify.quiet.enabled', cfg.quiet.enabled);
     await this.settings.set('notify.quiet.start', cfg.quiet.start);
@@ -418,7 +443,15 @@ export class NotificationsService {
    */
   async dispatchAlert(
     typeKey: string,
-    payload: { title: string; body: string; dedupeKey?: string; connectorId?: string; monitorId?: string },
+    payload: {
+      title: string;
+      body: string;
+      dedupeKey?: string;
+      connectorId?: string;
+      monitorId?: string;
+      /** What the alert is about, so a recovery can cancel its held "down". Default: connector, monitor, else dedupe key. */
+      subject?: string;
+    },
   ): Promise<void> {
     const def = getAlertType(typeKey);
     if (!def) {
@@ -453,7 +486,51 @@ export class NotificationsService {
       source: def.category,
       dedupeKey: payload.dedupeKey ?? typeKey,
     };
-    await this.sendToChannels(msg, rule.channels, { alertKey: def.key, connectorId: payload.connectorId });
+    const meta = { alertKey: def.key, connectorId: payload.connectorId };
+    const subject = payload.subject ?? payload.connectorId ?? payload.monitorId ?? payload.dedupeKey ?? typeKey;
+
+    // A recovery cancels its held "down". If that "down" never went out, the recovery doesn't either.
+    if (def.clears) {
+      const k = `${def.clears}|${subject}`;
+      const pending = this.holds.get(k);
+      if (pending) {
+        clearTimeout(pending);
+        this.holds.delete(k);
+      }
+      const downWent = this.downSent.delete(k);
+      if (pending && !downWent) {
+        await this.logging.debug('notify', `"${msg.title}" recovered inside the hold; neither alert sent.`);
+        const first = rule.channels.find((c): c is RoutableChannelId => ROUTABLE_CHANNELS.includes(c as RoutableChannelId));
+        if (first) {
+          void this.recordHistory({ channel: first, status: 'suppressed', msg, ...meta, detail: 'Recovered before the down alert was due; neither sent' });
+        }
+        return;
+      }
+    }
+
+    // A "down" waits out its hold (default 10 min) unless it already went out for this subject.
+    if (def.holdSec && def.holdSec > 0) {
+      const k = `${def.key}|${subject}`;
+      const holdSec = (await this.settings.get<number>('notify.downHoldSec')) ?? def.holdSec;
+      if (holdSec > 0 && !this.downSent.has(k)) {
+        if (this.holds.has(k)) return; // already waiting
+        const timer = setTimeout(() => {
+          this.holds.delete(k);
+          this.downSent.add(k);
+          void this.sendToChannels(msg, rule.channels, meta, def).catch(() => undefined);
+        }, holdSec * 1000);
+        timer.unref?.();
+        this.holds.set(k, timer);
+        return;
+      }
+    }
+
+    await this.sendToChannels(msg, rule.channels, meta, def);
+  }
+
+  onModuleDestroy(): void {
+    for (const t of this.holds.values()) clearTimeout(t);
+    this.holds.clear();
   }
 
   /** Deliver a message to the given channels, applying enablement, quiet hours + throttling. */
@@ -461,6 +538,7 @@ export class NotificationsService {
     msg: NotificationMessage,
     channelIds: NotificationChannelId[],
     meta: { alertKey?: string; connectorId?: string } = {},
+    def?: AlertTypeDef,
   ): Promise<void> {
     const windowSec =
       (await this.settings.get<number>('notify.throttle.windowSec')) ?? DEFAULT_THROTTLE_SEC;
@@ -483,27 +561,91 @@ export class NotificationsService {
           'notify',
           `Quiet hours: held ${channelId} for "${msg.title}" (${severity})`,
         );
-        this.recordHistory({ channel: channelId, status: 'held', msg, ...meta, recipients: cfg.recipients.length, detail: 'Held by quiet hours' });
+        if (await this.isDuplicate(channelId, msg, windowSec, def)) continue;
+        this.markSent(channelId, msg);
+        void this.recordHistory({ channel: channelId, status: 'held', msg, ...meta, recipients: cfg.recipients.length, detail: 'Held by quiet hours; sent in one roll-up when they end', heldFor: 'quiet' });
         continue;
       }
-      if (this.isThrottled(channelId, msg, windowSec)) {
+      if (await this.isDuplicate(channelId, msg, windowSec, def)) {
         await this.logging.debug('notify', `Throttled ${channelId} for "${msg.title}"`);
-        this.recordHistory({ channel: channelId, status: 'throttled', msg, ...meta, recipients: cfg.recipients.length, detail: 'Suppressed by dedupe window' });
+        void this.recordHistory({
+          channel: channelId, status: 'throttled', msg, ...meta, recipients: cfg.recipients.length,
+          detail: def?.repeat === 'once' ? 'Already sent once for this' : 'Suppressed by dedupe window',
+        });
+        continue;
+      }
+      // Burst guard: past the limit, hold the rest for one roll-up.
+      const sends = this.recentSends.get(channelId) ?? [];
+      this.recentSends.set(channelId, sends);
+      if (stormActive(sends, Date.now())) {
+        this.markSent(channelId, msg);
+        void this.recordHistory({ channel: channelId, status: 'held', msg, ...meta, recipients: cfg.recipients.length, detail: 'Held by the burst guard; sent in one roll-up', heldFor: 'storm' });
         continue;
       }
       try {
         await this.channels[channelId].send(msg, cfg.recipients);
         this.markSent(channelId, msg);
+        sends.push(Date.now());
         await this.logging.info(
           'notify',
           `Sent "${msg.title}" via ${channelId} to ${cfg.recipients.length} recipient(s)`,
         );
-        this.recordHistory({ channel: channelId, status: 'sent', msg, ...meta, recipients: cfg.recipients.length });
+        void this.recordHistory({ channel: channelId, status: 'sent', msg, ...meta, recipients: cfg.recipients.length });
       } catch (err) {
         const m = err instanceof Error ? err.message : 'Unknown error';
         await this.logging.error('notify', `${channelId} send failed for "${msg.title}": ${m}`);
-        this.recordHistory({ channel: channelId, status: 'failed', msg, ...meta, recipients: cfg.recipients.length, detail: m });
+        void this.recordHistory({ channel: channelId, status: 'failed', msg, ...meta, recipients: cfg.recipients.length, detail: m });
       }
+    }
+  }
+
+  /**
+   * Every minute: send held alerts as one roll-up per channel, once quiet hours are
+   * over or a burst has settled. Held rows live in the database, so a restart
+   * doesn't lose them.
+   */
+  @Interval(60_000)
+  async releaseHeld(): Promise<void> {
+    if (this.releasing) return;
+    this.releasing = true;
+    try {
+      const rows = await this.prisma.notificationLog.findMany({
+        where: { status: 'held', releasedAt: null, heldFor: { not: null } },
+        orderBy: { createdAt: 'asc' },
+        take: 500,
+      });
+      if (!rows.length) return;
+      const quiet = await this.quietConfig();
+      const now = new Date();
+      for (const channelId of ROUTABLE_CHANNELS) {
+        const mine = rows.filter((r) => r.channel === channelId);
+        if (!mine.length) continue;
+        const quietNow = quiet.enabled && quiet.channels.includes(channelId) && inQuietWindow(now, quiet.start, quiet.end);
+        const due = releaseDue(mine as (HeldRow & { id: string })[], now.getTime(), quietNow) as (HeldRow & { id: string })[];
+        if (!due.length) continue;
+        const cfg = await this.channelConfig(channelId);
+        const ids = due.map((r) => r.id);
+        if (!cfg.enabled || cfg.recipients.length === 0) {
+          await this.prisma.notificationLog.updateMany({ where: { id: { in: ids } }, data: { releasedAt: now, detail: 'Held, then dropped: the channel was turned off' } });
+          continue;
+        }
+        const msg = rollUp(due);
+        try {
+          await this.channels[channelId].send(msg, cfg.recipients);
+          (this.recentSends.get(channelId) ?? []).push(Date.now());
+          await this.prisma.notificationLog.updateMany({ where: { id: { in: ids } }, data: { releasedAt: now } });
+          await this.recordHistory({ channel: channelId, status: 'sent', msg, alertKey: 'rollup', recipients: cfg.recipients.length, detail: `Roll-up of ${due.length} held alert${due.length === 1 ? '' : 's'}` });
+          await this.logging.info('notify', `Sent a roll-up of ${due.length} held alert(s) via ${channelId}`);
+        } catch (err) {
+          const m = err instanceof Error ? err.message : 'Unknown error';
+          await this.logging.error('notify', `${channelId} roll-up failed: ${m}`);
+          // Keep them held; the next minute tries again.
+        }
+      }
+    } catch (err) {
+      await this.logging.warn('notify', `Releasing held alerts failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      this.releasing = false;
     }
   }
 
@@ -511,10 +653,30 @@ export class NotificationsService {
     return `${id}:${msg.dedupeKey ?? msg.title}`;
   }
 
-  private isThrottled(id: string, msg: NotificationMessage, windowSec: number): boolean {
-    if (windowSec <= 0) return false;
+  /**
+   * Was this already delivered (or held for a roll-up) on this channel? 'once' alerts:
+   * ever. Others: within the throttle window. Checked in memory first, then in the
+   * history table, so a restart doesn't send it again.
+   */
+  private async isDuplicate(id: RoutableChannelId, msg: NotificationMessage, windowSec: number, def?: AlertTypeDef): Promise<boolean> {
+    const once = def?.repeat === 'once';
+    if (!once && windowSec <= 0) return false;
     const last = this.lastSent.get(this.throttleKey(id, msg));
-    return last !== undefined && Date.now() - last < windowSec * 1000;
+    if (last !== undefined && (once || Date.now() - last < windowSec * 1000)) return true;
+    const key = msg.dedupeKey;
+    if (!key) return false;
+    const row = await this.prisma.notificationLog
+      .findFirst({
+        where: {
+          channel: id,
+          dedupeKey: key,
+          status: { in: ['sent', 'held'] },
+          ...(once ? {} : { createdAt: { gte: new Date(Date.now() - windowSec * 1000) } }),
+        },
+        select: { id: true },
+      })
+      .catch(() => null);
+    return !!row;
   }
 
   private markSent(id: string, msg: NotificationMessage): void {

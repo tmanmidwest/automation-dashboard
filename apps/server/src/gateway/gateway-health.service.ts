@@ -91,6 +91,7 @@ export class GatewayHealthService implements OnModuleInit, OnModuleDestroy {
           'MCP Gateway → Targets.',
         ].join('\n'),
         dedupeKey: `gateway:target:${t.id}:down`,
+        subject: `gateway:${t.id}`,
       });
     } else if (e.prevStatus === 'down' && (now === 'up' || now === 'degraded')) {
       const last = await this.prisma.gatewayHealthSample.findFirst({ where: { targetId: t.id, ok: true }, orderBy: { at: 'desc' }, select: { at: true } });
@@ -99,6 +100,7 @@ export class GatewayHealthService implements OnModuleInit, OnModuleDestroy {
         title: `MCP target back up: ${t.name}`,
         body: `${t.url}\nAnswering again${outage ? ` after ${outage}` : ''}${t.latencyMs != null ? ` (${t.latencyMs} ms)` : ''}.`,
         dedupeKey: `gateway:target:${t.id}:up`,
+        subject: `gateway:${t.id}`,
       });
     }
 

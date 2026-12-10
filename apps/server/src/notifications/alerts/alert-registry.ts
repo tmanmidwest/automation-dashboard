@@ -114,6 +114,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── Connections ──────────────────────────────────────────
   {
     key: 'connection.down',
+    holdSec: 600,
     label: 'Connector unreachable',
     description: 'A connector failed its connection check (was previously reachable).',
     category: 'Connections',
@@ -124,6 +125,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'connection.recovered',
+    clears: 'connection.down',
     label: 'Connector recovered',
     description: 'A previously-unreachable connector is responding again.',
     category: 'Connections',
@@ -311,6 +313,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── UniFi Network ────────────────────────────────────────
   {
     key: 'unifi.new_device',
+    repeat: 'once',
     label: 'New device on the network',
     description: 'A client Cerebro has never seen before joined the network (by MAC address). Review it on the Architecture Map: mark it as known or block it. Devices using a private (randomized) MAC only alert if that is turned on for the UniFi connector.',
     category: 'UniFi Network',
@@ -432,6 +435,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── Monitors ─────────────────────────────────────────────
   {
     key: 'monitor.down',
+    holdSec: 600,
     label: 'Monitor down',
     description: 'An uptime monitor failed its checks (after retries) and is now down.',
     category: 'Monitors',
@@ -443,6 +447,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'monitor.up',
+    clears: 'monitor.down',
     label: 'Monitor recovered',
     description: 'A previously-down uptime monitor is passing again.',
     category: 'Monitors',
@@ -454,6 +459,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'monitor.cert_expiring',
+    repeat: 'once',
     label: 'Certificate expiring',
     description: "An HTTPS monitor's TLS certificate expires within its warning window.",
     category: 'Monitors',
@@ -467,6 +473,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   // ── MCP Gateway ──────────────────────────────────────────
   {
     key: 'gateway.target_down',
+    holdSec: 600,
     label: 'MCP target down',
     description: 'An upstream MCP server behind the gateway failed 3 health checks in a row. Calls to its tools fail fast until it answers again.',
     category: 'MCP Gateway',
@@ -477,6 +484,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'gateway.target_up',
+    clears: 'gateway.target_down',
     label: 'MCP target back up',
     description: 'A gateway target that was down is answering again.',
     category: 'MCP Gateway',
@@ -487,6 +495,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'gateway.tool_drift',
+    repeat: 'once',
     label: 'MCP tools changed',
     description: 'An upstream MCP server added tools or changed a tool\'s description or schema. The change waits for your review; callers keep getting the approved version.',
     category: 'MCP Gateway',
@@ -569,6 +578,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'docker.image_fix_available',
+    repeat: 'once',
     label: 'Image fix published',
     description: 'A container image on Act Now had no newer image that fixed its known-exploited or critical CVEs, and now one does: Cerebro scanned it and it clears them. Sent once per fix.',
     category: 'Docker',
@@ -579,6 +589,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'docker.plumbing_update_available',
+    repeat: 'once',
     label: 'Socket proxy update available',
     description: 'A newer image exists for the Docker socket proxy Cerebro reaches a host through. Checked hourly; one email lists every host with the new image, sent once per image (remembered across restarts) while the Cerebro plumbing policy is "Notify". Update it from Docker Fleet → Cerebro plumbing, which tests it first.',
     category: 'Docker',
@@ -881,6 +892,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'updates.known_exploited',
+    repeat: 'once',
     label: 'Known-exploited CVE updates waiting',
     description: 'A machine has had an update that fixes a CVE on CISA\'s Known Exploited Vulnerabilities list waiting for more than 2 days. Sent once per machine until it is installed.',
     category: 'Health',
@@ -891,6 +903,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   {
     key: 'updates.security_waiting',
+    repeat: 'once',
     label: 'Security updates waiting',
     description: 'A server has had security updates waiting for longer than a week. Sent once per machine until they are installed.',
     category: 'Health',

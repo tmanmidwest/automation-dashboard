@@ -57,6 +57,18 @@ export interface AlertTypeDef {
   connectorScoped: boolean;
   /** True if this alert originates from an uptime monitor, so it can be muted per monitor. */
   monitorScoped?: boolean;
+  /**
+   * Wait this long before sending (a "down" alert). If the alert named by a
+   * recovery type's `clears` arrives for the same subject first, neither is sent.
+   */
+  holdSec?: number;
+  /** This is a recovery alert for that type: it cancels a held one, and is skipped if that one never went out. */
+  clears?: string;
+  /**
+   * 'once': a dedupe key is delivered once, ever (the key names the thing, e.g. an
+   * image digest). Default: once per throttle window.
+   */
+  repeat?: 'once';
 }
 
 /** Per-type user configuration (overrides the type's defaults). */
