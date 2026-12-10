@@ -54,7 +54,7 @@ type healthDisk struct {
 	InodesPct  *float64 `json:"inodesPct,omitempty"`
 	// Kind: "main" (the OS disk), "extra" (other writable local disk), "network"
 	// (NAS share) or "virtual" (read-only / disk image / simulator runtime). Health
-	// only scores and alerts on main + extra. Agent 0.13+.
+	// only scores and alerts on main + extra. Agent 0.14+.
 	Kind     string `json:"kind,omitempty"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
 }

@@ -15,7 +15,7 @@ machine, use **Fabric → Add machine**.
 | --- | --- | --- |
 | CPU | Average and peak % over each report window, load 1/5/15 (Linux/macOS) | Peak comes from ~10 s sub-samples, so short spikes show up |
 | Memory | Used % (total − available, so cache counts as free), swap used % | |
-| Filesystems | Used %, free, size, filesystem type, device, inodes % (Linux), read-only flag and kind (agent 0.13+) | Pseudo filesystems (tmpfs, overlay, snap, Docker layers, macOS system helper volumes) are skipped. Bind mounts of one device are listed once. See [Disks](#disks) |
+| Filesystems | Used %, free, size, filesystem type, device, inodes % (Linux), read-only flag and kind (agent 0.14+) | Pseudo filesystems (tmpfs, overlay, snap, Docker layers, macOS system helper volumes) are skipped. Bind mounts of one device are listed once. See [Disks](#disks) |
 | Disk I/O | Read and write bytes/s across physical disks | Partitions and stacked devices aren't double-counted |
 | Network | Download and upload across real interfaces | Loopback, Docker, veth and VPN tunnels are skipped |
 | Uptime, processes | Seconds since boot and process count | |
@@ -125,7 +125,7 @@ disk has a kind:
 | Network | NAS shares: CIFS/SMB/NFS/AFP mounts, Windows network drives | No (the space belongs to the NAS) |
 | Virtual | Read-only volumes, disk images, loop devices, macOS cryptex mounts (Xcode iOS Simulator runtimes under `/private/var/run/com.apple.security.cryptexd/mnt/…`), CoreSimulator volumes | No (full by design) |
 
-Agent 0.13+ sends the kind and a read-only flag. For older agents the server guesses from mount,
+Agent 0.14+ sends the kind and a read-only flag. For older agents the server guesses from mount,
 filesystem and device (`classifyDisk` in `packages/shared/src/health.ts`); it can't see the
 read-only flag, so a mounted `.dmg` under `/Volumes` counts as Extra until the agent updates.
 

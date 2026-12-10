@@ -14,9 +14,9 @@ export interface HealthDisk {
   pct: number;
   /** Linux only: inodes used %. */
   inodesPct?: number;
-  /** Agent 0.13+: what kind of disk this is (older agents: guessed by the server). */
+  /** Agent 0.14+: what kind of disk this is (older agents: guessed by the server). */
   kind?: DiskKind;
-  /** Agent 0.13+: mounted read-only (a disk image, a cryptex, a recovery volume…). */
+  /** Agent 0.14+: mounted read-only (a disk image, a cryptex, a recovery volume…). */
   readOnly?: boolean;
   /** Server-added: you ignored this disk ('ignore') or turned alerts on for it ('watch'). */
   override?: DiskOverrideMode;
