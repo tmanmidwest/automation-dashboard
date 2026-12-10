@@ -52,6 +52,11 @@ type healthDisk struct {
 	UsedBytes  uint64   `json:"usedBytes"`
 	Pct        float64  `json:"pct"`
 	InodesPct  *float64 `json:"inodesPct,omitempty"`
+	// Kind: "main" (the OS disk), "extra" (other writable local disk), "network"
+	// (NAS share) or "virtual" (read-only / disk image / simulator runtime). Health
+	// only scores and alerts on main + extra. Agent 0.13+.
+	Kind     string `json:"kind,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
 }
 
 type healthSample struct {
@@ -403,6 +408,7 @@ func collectDisks() []healthDisk {
 			continue
 		}
 		d := healthDisk{Mount: p.Mountpoint, Device: p.Device, FS: p.Fstype, TotalBytes: u.Total, UsedBytes: u.Used, Pct: round1(u.UsedPercent)}
+		d.ReadOnly = hasOpt(p.Opts, "ro") || hasOpt(p.Opts, "rdonly") || hasOpt(p.Opts, "read-only")
 		if u.InodesTotal > 0 && runtime.GOOS == "linux" {
 			ip := round1(u.InodesUsedPercent)
 			d.InodesPct = &ip
@@ -428,13 +434,69 @@ func collectDisks() []healthDisk {
 		if runtime.GOOS == "darwin" && hasData && d.Mount == "/" {
 			continue
 		}
+		d.Kind = diskKind(runtime.GOOS, d, isRemoteDrive(d.Mount))
 		out = append(out, d)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Mount < out[j].Mount })
+	// Real disks first so the 32-entry cap never drops one in favour of a disk image.
+	rank := map[string]int{"main": 0, "extra": 1, "network": 2, "virtual": 3}
+	sort.Slice(out, func(i, j int) bool {
+		if rank[out[i].Kind] != rank[out[j].Kind] {
+			return rank[out[i].Kind] < rank[out[j].Kind]
+		}
+		return out[i].Mount < out[j].Mount
+	})
 	if len(out) > 32 {
 		out = out[:32]
 	}
 	return out
+}
+
+func hasOpt(opts []string, o string) bool {
+	for _, x := range opts {
+		if strings.EqualFold(x, o) {
+			return true
+		}
+	}
+	return false
+}
+
+var networkFS = map[string]bool{
+	"cifs": true, "smb": true, "smb2": true, "smb3": true, "smbfs": true, "nfs": true, "nfs4": true,
+	"afpfs": true, "webdav": true, "davfs": true, "fuse.sshfs": true, "sshfs": true, "ncpfs": true, "9p": true,
+	"fuse.rclone": true, "glusterfs": true, "fuse.glusterfs": true, "ceph": true, "fuse.ceph": true,
+}
+
+// Synthetic mounts whatever their flags say: macOS cryptex mounts (Xcode iOS Simulator
+// runtimes live under …/cryptexd/mnt/com.apple.iPhoneOS.Simulator…, ~100% full by
+// design), CoreSimulator runtime images, and anything under /var/run.
+var virtualMount = regexp.MustCompile(`(?i)(/com\.apple\.security\.cryptexd/|/Developer/CoreSimulator/|/Cryptexes/|^/(private/)?var/run/|^/snap/)`)
+
+// diskKind sorts a volume into main / extra / network / virtual. Mirrors classifyDisk
+// in packages/shared/src/health.ts (the server's guess for older agents).
+func diskKind(goos string, d healthDisk, remote bool) string {
+	fs := strings.ToLower(d.FS)
+	dev := strings.ToLower(d.Device)
+	switch {
+	case virtualMount.MatchString(d.Mount):
+		return "virtual"
+	case remote || networkFS[fs] || strings.HasPrefix(dev, "//") || (strings.Contains(dev, ":/") && !strings.HasPrefix(dev, "/")) || strings.HasPrefix(dev, `\\`):
+		return "network"
+	case isMainMount(goos, d.Mount):
+		return "main" // before read-only: macOS "/" is a sealed read-only volume
+	case d.ReadOnly, fs == "iso9660", fs == "udf", fs == "squashfs", strings.HasPrefix(dev, "/dev/loop"):
+		return "virtual"
+	}
+	return "extra"
+}
+
+func isMainMount(goos, m string) bool {
+	switch goos {
+	case "windows":
+		return strings.EqualFold(strings.TrimRight(m, `\`), systemDrive())
+	case "darwin":
+		return m == "/System/Volumes/Data" || m == "/"
+	}
+	return m == "/"
 }
 
 func skipMount(m string) bool {

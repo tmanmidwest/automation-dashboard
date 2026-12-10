@@ -1,7 +1,7 @@
 import { BadRequestException, Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import type {
   CoverageDecisionInput, CoverageEnrollInput, CoverageMachine, CoverageOverview, CoverageSettings, FabricEnrollmentDto,
-  HealthFleet, HealthMachine, HealthRange, HealthSeries, HealthSettings, SessionUser,
+  DiskOverrideMode, HealthDiskOverride, HealthFleet, HealthMachine, HealthRange, HealthSeries, HealthSettings, SessionUser,
 } from '@cerebro/shared';
 import { CurrentUser, RequirePermissions } from '../auth/decorators';
 import { HealthService } from './health.service';
@@ -34,6 +34,13 @@ export class HealthController {
   updateSettings(@Body() body: Partial<HealthSettings>): Promise<HealthSettings> {
     if (!body || typeof body !== 'object') throw new BadRequestException('Body required.');
     return this.health.updateSettings(body);
+  }
+
+  /** Every disk you ignored (or chose to watch), for Settings → Health → Ignored disks. */
+  @Get('disk-overrides')
+  @RequirePermissions('fabric:read')
+  diskOverrides(): Promise<HealthDiskOverride[]> {
+    return this.health.listDiskOverrides();
   }
 
   // ── Coverage: machines on the network and whether an agent covers them (docs/health-coverage.md) ──
@@ -94,6 +101,18 @@ export class HealthController {
   setRole(@Param('agentId') agentId: string, @Body() body: { role?: 'server' | 'workstation' | null }): Promise<HealthMachine> {
     if (!body || !('role' in body)) throw new BadRequestException('role is required (server, workstation or null).');
     return this.health.setRole(agentId, body.role ?? null);
+  }
+
+  /** Ignore a disk, watch it, or (mode null) go back to the default for its kind. */
+  @Put(':agentId/disks')
+  @RequirePermissions('fabric:manage')
+  setDisk(
+    @Param('agentId') agentId: string,
+    @Body() body: { mount?: string; mode?: DiskOverrideMode | null },
+    @CurrentUser() user: SessionUser,
+  ): Promise<HealthMachine> {
+    if (!body || typeof body.mount !== 'string' || !('mode' in body)) throw new BadRequestException('mount and mode ("ignore", "watch" or null) are required.');
+    return this.health.setDiskOverride(agentId, body.mount, body.mode ?? null, user?.displayName || user?.email || null);
   }
 
   /** Ask the agent for a fresh sample now. */

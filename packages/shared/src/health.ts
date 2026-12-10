@@ -14,6 +14,111 @@ export interface HealthDisk {
   pct: number;
   /** Linux only: inodes used %. */
   inodesPct?: number;
+  /** Agent 0.13+: what kind of disk this is (older agents: guessed by the server). */
+  kind?: DiskKind;
+  /** Agent 0.13+: mounted read-only (a disk image, a cryptex, a recovery volume…). */
+  readOnly?: boolean;
+  /** Server-added: you ignored this disk ('ignore') or turned alerts on for it ('watch'). */
+  override?: DiskOverrideMode;
+  /** Server-added: counts toward the score, the fleet row and alerts. */
+  watched?: boolean;
+}
+
+/**
+ * What a volume is, so Health can tell your real disks from noise
+ * (docs/health-monitoring.md → Disks):
+ * - main: the disk the OS lives on (`/`, macOS `/System/Volumes/Data`, Windows `C:`)
+ * - extra: any other writable local disk (data disks, /home, USB drives, `D:`)
+ * - network: a NAS share (CIFS/SMB/NFS/AFP, Windows network drive) — the space belongs to the NAS
+ * - virtual: read-only or synthetic (disk images, macOS cryptex / Xcode simulator runtimes, loop devices)
+ */
+export type DiskKind = 'main' | 'extra' | 'network' | 'virtual';
+export const DISK_KINDS: DiskKind[] = ['main', 'extra', 'network', 'virtual'];
+
+/** Per-disk choice you made: ignore it, or watch a disk its kind wouldn't watch. */
+export type DiskOverrideMode = 'ignore' | 'watch';
+
+/** One saved per-disk choice (Settings → Health → Ignored disks). */
+export interface HealthDiskOverride {
+  agentId: string;
+  machineName: string;
+  mount: string;
+  mode: DiskOverrideMode;
+  /** Disk size when the choice was made; the page flags a later size change. */
+  totalBytes: number | null;
+  /** ISO time. */
+  createdAt: string;
+  createdBy: string | null;
+}
+
+const NETWORK_FS = new Set([
+  'cifs', 'smb', 'smb2', 'smb3', 'smbfs', 'nfs', 'nfs4', 'afpfs', 'webdav', 'davfs', 'fuse.sshfs', 'sshfs', 'ncpfs', '9p',
+  'fuse.rclone', 'glusterfs', 'fuse.glusterfs', 'ceph', 'fuse.ceph',
+]);
+
+/**
+ * Mounts that are synthetic whatever the agent says: macOS cryptex mounts (Xcode iOS
+ * Simulator runtimes live under cryptexd/mnt/com.apple.iPhoneOS.Simulator…, read-only,
+ * ~100% full by design), CoreSimulator runtime images, and Linux loop/snap images.
+ */
+const VIRTUAL_MOUNT = [
+  /\/com\.apple\.security\.cryptexd\//i,
+  /\/Developer\/CoreSimulator\//i,
+  /\/Cryptexes\//i,
+  /^\/(private\/)?var\/run\//i,
+  /^\/snap\//,
+];
+
+function isMainMount(mount: string, os: string): boolean {
+  if (os === 'windows') return /^c:\\?$/i.test(mount);
+  if (os === 'darwin') return mount === '/System/Volumes/Data' || mount === '/';
+  return mount === '/';
+}
+
+/**
+ * The disk's kind: the agent's own tag when it sent one (0.13+), else a guess from
+ * mount, filesystem and device. Main beats read-only (macOS `/` is sealed read-only).
+ */
+export function classifyDisk(d: Pick<HealthDisk, 'mount' | 'fs' | 'device' | 'kind' | 'readOnly'>, os?: string | null): DiskKind {
+  const o = (os ?? '').toLowerCase();
+  const fs = (d.fs ?? '').toLowerCase();
+  const dev = (d.device ?? '').toLowerCase();
+  if (VIRTUAL_MOUNT.some((re) => re.test(d.mount))) return 'virtual';
+  if (d.kind && DISK_KINDS.includes(d.kind)) return d.kind;
+  if (NETWORK_FS.has(fs) || dev.startsWith('//') || dev.startsWith('\\\\') || /^[^/]+:\//.test(dev)) return 'network';
+  if (isMainMount(d.mount, o)) return 'main';
+  if (d.readOnly) return 'virtual';
+  if (fs === 'iso9660' || fs === 'udf' || fs === 'squashfs' || dev.startsWith('/dev/loop')) return 'virtual';
+  return 'extra';
+}
+
+/** Does this disk count toward score, fleet row and alerts? Your choice beats its kind. */
+export function isDiskWatched(kind: DiskKind, override?: DiskOverrideMode | null): boolean {
+  if (override === 'ignore') return false;
+  if (override === 'watch') return true;
+  return kind === 'main' || kind === 'extra';
+}
+
+/** Annotate a sample's disks with kind + watched, given your saved choices (mount → mode). */
+export function annotateDisks(disks: HealthDisk[] | undefined, os: string | null | undefined, overrides?: Map<string, DiskOverrideMode> | null): HealthDisk[] | undefined {
+  if (!disks) return disks;
+  return disks.map((d) => {
+    const kind = classifyDisk(d, os);
+    const override = overrides?.get(d.mount);
+    return { ...d, kind, ...(override ? { override } : {}), watched: isDiskWatched(kind, override) };
+  });
+}
+
+/** Friendly name for a mount: "Macintosh HD" for the macOS Data volume, the volume name under /Volumes. */
+export function diskLabel(d: Pick<HealthDisk, 'mount'>, os?: string | null): string {
+  const o = (os ?? '').toLowerCase();
+  if (o === 'darwin') {
+    if (d.mount === '/System/Volumes/Data' || d.mount === '/') return 'Macintosh HD';
+    const m = /^\/Volumes\/([^/]+)$/.exec(d.mount);
+    if (m) return m[1];
+  }
+  if (o === 'windows' && /^[a-z]:\\?$/i.test(d.mount)) return d.mount.slice(0, 2).toUpperCase();
+  return d.mount;
 }
 
 /** One sample as the agent sends it. Absent fields = the OS doesn't expose it. */

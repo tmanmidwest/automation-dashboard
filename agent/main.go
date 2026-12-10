@@ -38,7 +38,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const agentVersion = "0.12.0"
+const agentVersion = "0.13.0"
 
 // Connection-loop sentinels. errAgentGone means the broker positively reported
 // this agent was removed (HTTP 410) — we self-uninstall. errAuthRejected means

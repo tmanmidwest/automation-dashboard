@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Health disks: every disk shown, only real ones alert** (docs/health-monitoring.md, "Disks";
+  migration 0082; agent 0.13.0). Disks are sorted into Main / Extra / Network / Virtual; only Main
+  and Extra (or disks you choose to Watch) score, drive the fleet row and send `health.disk`
+  alerts. macOS cryptex mounts (Xcode iOS Simulator runtimes), disk images and read-only volumes
+  no longer alert. New per-disk Ignore / Watch on the machine page, listed with Undo in Health
+  settings. The fleet column is now **Disks** (fullest watched disk + count chip) and the machine
+  page has a grouped Disks panel.
+
 ### Security
 - **MCP Gateway tool-definition scanning** (docs/mcp-gateway.md, "Definition scanning";
   migration 0078). Every check scans each upstream tool's description and schema for text aimed

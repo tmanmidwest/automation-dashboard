@@ -11,9 +11,10 @@ import { cn } from '@/lib/utils';
 import { MetricChart, type ChartSeries } from '@/components/health/MetricChart';
 import { UpdatesCard } from '@/components/health/UpdatesCard';
 import {
-  AvailabilityLine, PctBar, RoleIcon, STATUS_STYLE, StatusDot, fmtAgo, fmtBitRate, fmtByteRate, fmtBytes, fmtDuration, fmtPct, osLabel,
+  AvailabilityLine, RoleIcon, STATUS_STYLE, StatusDot, fmtAgo, fmtBitRate, fmtByteRate, fmtBytes, fmtDuration, fmtPct, osLabel,
 } from '@/components/health/health-ui';
 import { useUpdatesLive } from '@/components/health/useUpdatesLive';
+import { DisksPanel } from '@/components/health/DisksPanel';
 
 const RANGES: { key: HealthRange; label: string }[] = [
   { key: '1h', label: '1 hour' },
@@ -80,12 +81,14 @@ export function HealthDetail() {
   const times = pts.map((p) => p.at);
   const t = settings?.thresholds;
   const diskSeries = useMemo<ChartSeries[]>(() => {
-    const mounts = [...new Set(pts.flatMap((p) => Object.keys(p.disks ?? {})))].sort();
+    // Only disks Health watches: a 100% simulator image or NAS share would sit on top of the chart.
+    const unwatched = new Set((m?.latest?.disks ?? []).filter((d) => d.watched === false).map((d) => d.mount));
+    const mounts = [...new Set(pts.flatMap((p) => Object.keys(p.disks ?? {})))].filter((x) => !unwatched.has(x)).sort();
     return mounts.slice(0, DISK_COLORS.length).map((mount, i) => ({
       key: mount, label: mount, stroke: DISK_COLORS[i][0], swatch: DISK_COLORS[i][1],
       values: pts.map((p) => p.disks?.[mount] ?? null),
     }));
-  }, [series]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [series, m]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (err && !m) return <div className="text-sm rounded-md px-3 py-2 border border-destructive/40 bg-destructive/10 text-destructive">{err}</div>;
   if (!m) return <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>;
@@ -230,32 +233,9 @@ export function HealthDetail() {
         </ChartCard>
       </div>
 
-      <div className="grid gap-3 lg:grid-cols-2">
-        {/* Filesystems */}
-        <Card>
-          <CardHeader><CardTitle>Filesystems</CardTitle></CardHeader>
-          <CardContent>
-            {s?.disks?.length ? (
-              <div className="space-y-3">
-                {[...s.disks].sort((a, b) => b.pct - a.pct).map((d) => (
-                  <div key={d.mount}>
-                    <div className="flex items-baseline justify-between gap-2 text-sm">
-                      <span className="font-mono truncate">{d.mount}</span>
-                      <span className="tabular-nums">{Math.round(d.pct)}%</span>
-                    </div>
-                    <PctBar pct={d.pct} warn={t?.diskWarnPct} crit={t?.diskCritPct} className="my-1" />
-                    <div className="text-xs text-muted-foreground">
-                      {fmtBytes(Math.max(0, d.totalBytes - d.usedBytes))} free of {fmtBytes(d.totalBytes)}
-                      {d.fs ? ` · ${d.fs}` : ''}{d.device ? ` · ${d.device}` : ''}
-                      {d.inodesPct != null ? ` · inodes ${Math.round(d.inodesPct)}%` : ''}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : <p className="text-sm text-muted-foreground">No filesystems reported yet.</p>}
-          </CardContent>
-        </Card>
+      <DisksPanel m={m} t={t} canManage={can('fabric:manage')} onChanged={setM} />
 
+      <div className="grid gap-3 lg:grid-cols-2">
         {/* Inventory */}
         <Card>
           <CardHeader><CardTitle>Machine</CardTitle></CardHeader>
