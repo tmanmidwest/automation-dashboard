@@ -15,6 +15,7 @@ import {
 } from '@/components/health/health-ui';
 import { useUpdatesLive } from '@/components/health/useUpdatesLive';
 import { DisksPanel } from '@/components/health/DisksPanel';
+import { connectionText } from '@/components/health/ConnectionChip';
 
 const RANGES: { key: HealthRange; label: string }[] = [
   { key: '1h', label: '1 hour' },
@@ -253,6 +254,7 @@ export function HealthDetail() {
               <Fact k="IPs" v={inv?.ips?.join(', ')} />
               <Fact k="MACs" v={inv?.macs?.join(', ')} mono />
               <Fact k="Agent" v={m.agentVersion ?? undefined} />
+              <Fact k="Connection" v={connectionText(m.connection)} />
             </dl>
           </CardContent>
         </Card>

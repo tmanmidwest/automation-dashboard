@@ -23,6 +23,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 import { AgentRegistryService } from '../fabric/agent-registry.service';
 import { SameBoxService } from '../fabric/same-box.service';
+import { agentConnection } from '../fabric/agent-transport';
 import {
   assess,
   availability,
@@ -442,6 +443,7 @@ export class HealthService implements OnModuleInit {
         latestAt: latestAt?.toISOString() ?? null,
         inventory,
         agentVersion: a.agentVersion,
+        connection: agentConnection(a),
         spark: sparkBy.get(a.id) ?? [],
         availability: {
           day: availability(86_400, dayBy.get(a.id) ?? 0, now, a.createdAt),

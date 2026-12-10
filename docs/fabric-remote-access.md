@@ -354,6 +354,41 @@ iwr https://cerebro.example/api/fabric/install.ps1 -UseBasicParsing | iex   # pr
 
 ---
 
+## Encrypted connection
+
+The agent's link to Cerebro carries its bearer credential, health reports, update commands and
+every byte of every Fabric session, so it must be TLS. The agent picks its scheme from
+`CEREBRO_URL` in its `config.env`: `https://` → `wss://` (encrypted), `http://` → `ws://` (plaintext).
+Cerebro itself listens on plain HTTP (port 3000); TLS normally ends at the tunnel or reverse proxy in
+front of it (Cloudflare tunnel, NPM, Traefik).
+
+**What enforces it (agent 0.14.0, migration `0082_agent_transport`):**
+
+- **Installers** (`install.sh`, `install.ps1`) refuse an `http://` `CEREBRO_URL` unless it is
+  localhost or `CEREBRO_ALLOW_INSECURE=1` is set.
+- **The agent** refuses to *enroll* over `http://` (same exceptions). An agent that is *already*
+  enrolled on `http://` keeps connecting, so a self-update never strands a machine Cerebro can no
+  longer reach, but it logs a warning on every start and reports its URL scheme in `hello`.
+- **Cerebro** records, for every connection, whether it was encrypted (`Agent.transportSecure`,
+  `transportVia`, `transportPeer`, `urlScheme`, `transportAt`). It reads `CF-Visitor` /
+  `X-Forwarded-Proto` from the tunnel or proxy; a connection with neither came straight to port
+  3000 and counts as plaintext. The agent saying its URL is `http://` also counts as plaintext. Older
+  agents are judged by the headers alone.
+- **Where you see it:** an **Unencrypted** chip on the Health list and the Fabric agent card, a
+  *Connection* line on the machine page, an `agent-unencrypted` Posture finding (high, so it is on
+  Act Now), and `fabric.agent.transport_plaintext` / `transport_encrypted` entries in the Ship's Log.
+
+**Fixing a plaintext agent:** set `CEREBRO_URL` in `/etc/cerebro-agent/config.env` (Waypoint:
+`/etc/cerebro-waypoint/`, Windows: `C:\ProgramData\CerebroAgent\config.env`, macOS: also the
+LaunchDaemon plist) to Cerebro's `https://` address and restart the service. Then stop Cerebro answering
+plain HTTP on the LAN: publish port 3000 only to the tunnel/proxy host (firewall the `DOCKER-USER`
+chain) or bind it to `127.0.0.1` when the proxy runs on the same host. Turn on "Always Use HTTPS" in
+Cloudflare so an `http://` URL can't reach Cerebro through the tunnel either.
+
+The headers are only as trustworthy as the path: an agent on the LAN could claim
+`X-Forwarded-Proto: https`. Only something holding a valid agent credential can connect at all, and
+closing port 3000 to everything but the proxy removes that path.
+
 ## Data model (migration `0022_fabric`)
 
 ```prisma

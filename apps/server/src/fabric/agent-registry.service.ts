@@ -21,6 +21,7 @@ import { AuditService } from '../logging/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { fabricHostAlias } from '@cerebro/shared';
 import { parseCredential, safeEqualHex, sha256 } from './fabric-credentials';
+import { combineTransport, type DetectedTransport } from './agent-transport';
 import { StreamMux, type TunnelStream } from './stream-mux';
 import { fabricConfig } from './fabric-config';
 import { FabricCaService } from './fabric-ca.service';
@@ -28,6 +29,8 @@ import { FabricUpdateSigningService } from './fabric-update-signing.service';
 
 interface LiveAgent {
   ws: WebSocket;
+  /** How this connection reached Cerebro (agent-transport.ts); null for connections registered without it. */
+  transport: DetectedTransport | null;
   lastBeat: number;
   offlineTimer: NodeJS.Timeout;
   mux: StreamMux;
@@ -251,7 +254,7 @@ export class AgentRegistryService {
    * mark it online (so a socket that connects but never identifies never flips
    * the agent green). Wires close/error to teardown.
    */
-  register(agentId: string, ws: WebSocket): void {
+  register(agentId: string, ws: WebSocket, transport: DetectedTransport | null = null): void {
     // Reconnected within the offline grace window — swallow the blip: cancel the
     // pending-offline timer so no status change or "offline" alert ever fires.
     const pending = this.pendingOffline.get(agentId);
@@ -277,6 +280,7 @@ export class AgentRegistryService {
 
     const entry: LiveAgent = {
       ws,
+      transport,
       lastBeat: Date.now(),
       offlineTimer: this.armOfflineTimer(agentId),
       mux: new StreamMux(
@@ -393,6 +397,31 @@ export class AgentRegistryService {
     }
   }
 
+  /** Agent columns recording how this connection reached Cerebro (docs/fabric-remote-access.md#encrypted-connection). */
+  private transportFields(t: DetectedTransport | null, urlScheme: string | undefined) {
+    const scheme = urlScheme === 'https' || urlScheme === 'http' ? urlScheme : null;
+    const c = combineTransport(t, scheme);
+    if (c.secure == null) return {};
+    return { transportSecure: c.secure, transportVia: c.via, transportPeer: t?.peer || null, urlScheme: scheme, transportAt: new Date() };
+  }
+
+  /** Audit + log when an agent's connection turns unencrypted (or back). */
+  private async noteTransportChange(
+    agentId: string,
+    before: { name: string; transportSecure?: boolean | null },
+    t: DetectedTransport | null,
+    urlScheme: string | undefined,
+  ): Promise<void> {
+    const c = combineTransport(t, urlScheme === 'https' || urlScheme === 'http' ? urlScheme : null);
+    if (c.secure == null || c.secure === before.transportSecure) return;
+    if (!c.secure) this.logger.warn(`Agent ${before.name} (${agentId}) is connected WITHOUT encryption: ${c.via}${t?.peer ? ` from ${t.peer}` : ''}.`);
+    await this.audit.record({
+      action: c.secure ? 'fabric.agent.transport_encrypted' : 'fabric.agent.transport_plaintext',
+      target: agentId,
+      meta: { name: before.name, via: c.via, peer: t?.peer ?? null, urlScheme: urlScheme ?? null },
+    });
+  }
+
   private async onHello(agentId: string, frame: FabricHelloFrame): Promise<void> {
     const entry = this.live.get(agentId);
     if (!entry) return;
@@ -427,8 +456,10 @@ export class AgentRegistryService {
         agentVersion: frame.agentVersion ?? before.agentVersion,
         localIp: frame.localIp ?? before.localIp,
         lastSeenAt: new Date(),
+        ...this.transportFields(entry.transport, frame.urlScheme),
       },
     });
+    await this.noteTransportChange(agentId, before, entry.transport, frame.urlScheme);
 
     // A Waypoint self-discovers nothing — its targets are operator-curated, so we
     // never let its self-report touch the allow-list. An endpoint agent reconciles

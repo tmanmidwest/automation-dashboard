@@ -21,6 +21,7 @@ import { UpdatesTab } from '@/components/health/UpdatesTab';
 import { CoverageTab } from '@/components/health/CoverageTab';
 import { RestartBadge, restartActive } from '@/components/health/restart-ui';
 import { useUpdatesLive } from '@/components/health/useUpdatesLive';
+import { ConnectionChip } from '@/components/health/ConnectionChip';
 
 const REFRESH_MS = 30_000;
 type Filter = HealthStatus | 'attention' | null;
@@ -211,7 +212,10 @@ function Identity({ m }: { m: HealthMachine }) {
       <StatusDot status={m.status} />
       <RoleIcon role={m.role} className="text-muted-foreground shrink-0" />
       <div className="min-w-0">
-        <div className="font-medium truncate">{m.name}</div>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="font-medium truncate">{m.name}</span>
+          <ConnectionChip c={m.connection} compact />
+        </div>
         <div className="text-xs text-muted-foreground truncate">
           {osLabel(m.os)}{m.hostname && m.hostname !== m.name ? ` · ${m.hostname}` : ''}{m.localIp ? ` · ${m.localIp}` : ''}
           {!m.online && ` · seen ${fmtAgo(m.lastSeenAt)}`}

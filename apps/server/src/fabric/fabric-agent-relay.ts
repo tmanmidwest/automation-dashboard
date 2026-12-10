@@ -3,6 +3,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { Logger } from '@nestjs/common';
 import type { FabricControlFrame } from '@cerebro/shared';
 import { AgentRegistryService } from './agent-registry.service';
+import { detectTransport } from './agent-transport';
 
 const AGENT_PATH = '/api/fabric/agent/ws';
 const logger = new Logger('FabricAgentRelay');
@@ -55,8 +56,14 @@ export function attachFabricAgentRelay(server: Server, registry: AgentRegistrySe
           return;
         }
         const agentId = outcome.agentId;
+        // Was this connection encrypted between the agent and Cerebro (or the tunnel in front)?
+        const transport = detectTransport({
+          encrypted: (req.socket as { encrypted?: boolean }).encrypted,
+          headers: req.headers,
+          remoteAddress: req.socket?.remoteAddress,
+        });
         wss.handleUpgrade(req, socket, head, (client) => {
-          registry.register(agentId, client);
+          registry.register(agentId, client, transport);
           wireAgentSocket(agentId, client, registry);
         });
       })
