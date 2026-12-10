@@ -74,8 +74,8 @@ export class AgentRegistryService {
      * alert. The OS Updates module alerts if it doesn't come back.
      */
     expectsRestart: (agentId: string) => boolean;
-    /** The agent's control connection came up (after hello) or went down. */
-    connection: (agentId: string, up: boolean) => void;
+    /** The agent's control connection came up (after hello, with its boot time when it sends one) or went down. */
+    connection: (agentId: string, up: boolean, bootTimeSec?: number) => void;
   } | null = null;
 
   constructor(
@@ -477,7 +477,7 @@ export class AgentRegistryService {
     // caTrustedAt flag stops this from firing again).
     if (!before.caTrustedAt) void this.maybeAutoTrustCa(agentId);
     // OS Updates follows machines back from an update restart.
-    this.updates?.connection(agentId, true);
+    this.updates?.connection(agentId, true, typeof frame.bootTime === 'number' && frame.bootTime > 0 ? frame.bootTime : undefined);
   }
 
   /** The set of LAN host:port a Waypoint is permitted to dial (its routes). */

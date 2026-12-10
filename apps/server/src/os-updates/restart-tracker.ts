@@ -21,7 +21,7 @@ export const VERIFY_TIMEOUT_MS = 5 * 60_000;
 /** Restarts that count toward "usually back in". */
 export const USUAL_SAMPLES = 5;
 /** A boot time this close before the machine went down still counts as the new boot (clock skew). */
-const BOOT_SKEW_MS = 2 * 60_000;
+export const BOOT_SKEW_MS = 2 * 60_000;
 
 export interface RestartState {
   restartPhase: string | null;
@@ -46,11 +46,17 @@ export function onDisconnect(s: RestartState): OsUpdateRestartPhase | null {
  * The machine reconnected. 'blip' = the connection dropped before the restart was
  * even due (a proxy recycling the socket): go back to waiting for the restart.
  */
-export function onReconnect(s: RestartState, now: Date): 'back' | 'blip' | 'back-late' | null {
+export function onReconnect(s: RestartState, now: Date, bootTimeSec?: number): 'back' | 'blip' | 'back-late' | null {
   if (s.restartPhase === 'not-back') return 'back-late';
   if (s.restartPhase !== 'down' && s.restartPhase !== 'scheduled') return null;
   // The agent waits until restartAt to restart, so it can't be back before then.
   if (s.restartAt && now.getTime() < s.restartAt.getTime() - 5_000) return s.restartPhase === 'down' ? 'blip' : null;
+  // Agent 0.12+ says when it booted: a boot from before the restart was due means
+  // it hasn't restarted (yet). Keep waiting; the "didn't restart" timeout still applies.
+  const dueAt = s.restartAt ?? s.wentDownAt;
+  if (bootTimeSec && dueAt && bootTimeSec * 1000 < dueAt.getTime() - BOOT_SKEW_MS) {
+    return s.restartPhase === 'down' ? 'blip' : null;
+  }
   // Still "scheduled" past the due time: the drop was missed (Cerebro restarted, say). Count it.
   return 'back';
 }
