@@ -849,6 +849,18 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   },
   // ── Health (agent-reported resource health, docs/health-monitoring.md) ──
   {
+    key: 'health.coverage_new',
+    repeat: 'once',
+    label: 'Machine should have an agent',
+    description: 'Health → Coverage found a machine Cerebro depends on (or that is internet-facing) with no Cerebro agent, after its first day. Enroll it from the Coverage tab, or mark it as not needing one.',
+    category: 'Health',
+    defaultSeverity: 'warning',
+    defaultEnabled: true,
+    defaultChannels: ['email'],
+    connectorScoped: false,
+    defaultDelivery: 'digest',
+  },
+  {
     key: 'health.disk',
     label: 'Disk filling up',
     description: 'A filesystem on a machine with the Cerebro agent crossed the disk warning or critical limit (or ran low on inodes).',

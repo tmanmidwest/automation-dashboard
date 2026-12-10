@@ -63,6 +63,29 @@ code path) and shows its one-line installer for Linux/macOS or Windows. The OS i
 the machine and can be changed. The row shows "Waiting for the agent…" and turns Covered as soon
 as that agent checks in, even before its MAC is known.
 
+## Posture, Act Now and the map
+
+Each map build turns the stored rows into Posture findings (`apps/server/src/health/coverage.findings.ts`).
+Rows still in their first day, or that you asked to be reminded about later, are left out.
+
+| Finding | Severity | Holds |
+|---|---|---|
+| `no-agent-exposed` | High | Internet-facing machines that should have an agent. High means it also gets an **Act Now** card. |
+| `no-agent` | Medium | The other machines that should have an agent. |
+| `agent-silent` | Medium | Machines whose agent stopped reporting. |
+
+Act Now cards for these link to the Coverage tab, where Enroll is. On the architecture map, those
+machines get a **No agent** (or **Agent quiet**) pill on their tile and open row. The pill is red when
+the machine is internet-facing, and clicking it opens the machine on the Coverage tab.
+`/health?tab=coverage&m=<key>` opens a machine's panel directly.
+
+## Digest
+
+When a machine starts needing an agent, alert `health.coverage_new` fires once for it. That happens
+when a known machine moves into "Should have an agent", or when a new machine's first day runs out.
+It goes to the morning digest by default (Settings → Notifications), and its button opens the
+machine on the Coverage tab. It never fires on the first run or for machines you marked yourself.
+
 ## API and MCP
 
 - `GET /api/machine-health/coverage`: the list, counts and "servers covered" (`fabric:read`).

@@ -194,6 +194,9 @@ const isOpen = (a: PostureFinding['affected'][number]) => !a.status || a.status 
 /** Image CVE findings that fix cards replace on the list (they stay on the Posture page). */
 export const IMAGE_FIX_REPLACES = new Set(['image-cve-kev', 'image-cve-critical']);
 
+/** Health → Coverage findings: their card also links to the Coverage tab, where Enroll is. */
+const COVERAGE_FINDINGS = new Set(['no-agent-exposed', 'no-agent', 'agent-silent']);
+
 export function postureItems(findings: PostureFinding[], exposedNodes: Set<string>, now: Date = new Date(), skip: Set<string> = new Set()): { items: ActNowItem[]; setAside: ActNowItem[]; lowerSeverity: number } {
   const items: ActNowItem[] = [];
   const setAside: ActNowItem[] = [];
@@ -250,7 +253,10 @@ export function postureItems(findings: PostureFinding[], exposedNodes: Set<strin
       count: pool.length,
       hosts: f.hosts ?? [],
       evidence,
-      links: [{ label: 'Open in Posture', to: `/posture?f=${encodeURIComponent(f.id)}` }],
+      links: [
+        ...(COVERAGE_FINDINGS.has(f.id) ? [{ label: 'Open Health coverage', to: '/health?tab=coverage' }] : []),
+        { label: 'Open in Posture', to: `/posture?f=${encodeURIComponent(f.id)}` },
+      ],
       snooze: { kind: 'posture', findingId: f.id, labels: pool.map((a) => a.label) },
     }, now);
 

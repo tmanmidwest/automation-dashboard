@@ -61,6 +61,11 @@ export interface TopoNode {
   /** Merged key/value details from every source, grouped by source name. */
   details: { source: string; items: { label: string; value: string }[] }[];
   sources: TopoSource[];
+  /**
+   * Set on a machine that Health → Coverage says should have a Cerebro agent and has none,
+   * or whose agent stopped reporting (docs/health-coverage.md). key opens it on the Coverage tab.
+   */
+  coverage?: { state: 'needs_agent' | 'agent_silent'; key: string; exposed: boolean };
 }
 
 export type TopoEdgeType =
