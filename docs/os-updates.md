@@ -290,7 +290,7 @@ Types are in `packages/shared/src/os-updates.ts`.
     scores and priority per update.
   - `apps/server/src/vuln-intel/`: shared CISA KEV (also used by Posture), OSV.dev, CVE scores + EPSS.
 - **Tables:** `AgentUpdateStatus`, `AgentUpdateRun` and `UpdateSchedule`. Migration `0056_os_updates`; `0058_os_update_cves` adds the
-  priority summary and the `OsVulnLookup` / `OsAdvisory` / `OsCve` caches; `0078_update_run_restart` adds
+  priority summary and the `OsVulnLookup` / `OsAdvisory` / `OsCve` caches; `0079_update_run_restart` adds
   the restart steps to `AgentUpdateRun`.
 - **Web:**
   - `apps/web/src/components/health/UpdatesTab.tsx`
