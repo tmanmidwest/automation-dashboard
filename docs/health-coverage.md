@@ -17,7 +17,7 @@ banner that links there.
 | Agent stopped reporting | It has an agent, but the agent hasn't reported for an hour (laptops and desktops: 14 days) | Yes (against you) |
 | Worth a look | No agent; looks like a computer (UniFi says Computer, Desktop/Laptop, Raspberry Pi…), or it's an appliance-looking VM | No |
 | Covered | Its agent reports | Yes (for you), unless the agent is a laptop or desktop |
-| Doesn't need one | Phones, TVs, cameras, IoT, printers, network gear, private-MAC devices, appliances (HAOS, UNAS, TrueNAS…), or you said so | No |
+| Doesn't need one | Phones, TVs, cameras, IoT, printers, network gear, private-MAC phones and tablets (a private-MAC laptop goes to Worth a look), appliances (HAOS, UNAS, TrueNAS…), or you said so | No |
 | Off | A stopped VM or container | No |
 | Gone | No source has seen it for a day. Deleted after 30 days unless you made a decision about it | No |
 
