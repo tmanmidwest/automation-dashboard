@@ -41,9 +41,14 @@ const (
 	updatesCheckTimeout   = 20 * time.Minute
 	updatesInstallTimeout = 3 * time.Hour
 	// Log lines are batched onto the socket at this cadence while an install runs.
-	updatesLogFlush   = time.Second
-	updatesLogLineMax = 400
-	lastRunFile       = "updates-last-run.json"
+	updatesLogFlush = time.Second
+	// The machine restarts this long after the agent reports (where the OS can do
+	// seconds; see rebootDelay). Long enough for the result to reach Cerebro.
+	restartDelay = 15 * time.Second
+	// Pause between sending the result and scheduling the restart.
+	restartReportPause = 3 * time.Second
+	updatesLogLineMax  = 400
+	lastRunFile        = "updates-last-run.json"
 )
 
 type pkgUpdate struct {
@@ -88,7 +93,9 @@ type updatesRun struct {
 	StartedAt  int64  `json:"startedAt"`
 	FinishedAt int64  `json:"finishedAt"`
 	Rebooting  bool   `json:"rebooting,omitempty"`
-	Installed  int    `json:"installed,omitempty"`
+	// RestartAt: unix ms when the machine is due to go down (Cerebro counts from it).
+	RestartAt int64 `json:"restartAt,omitempty"`
+	Installed int   `json:"installed,omitempty"`
 }
 
 type updatesReport struct {
@@ -125,6 +132,8 @@ type osUpdater interface {
 	// installed when known (-1 when not), and an error when it failed.
 	install(ctx context.Context, scope string, logf func(string)) (int, error)
 	reboot() error
+	// rebootDelay: how long after reboot() the machine goes down.
+	rebootDelay() time.Duration
 }
 
 type updater struct {
@@ -386,7 +395,9 @@ func (u *updater) install(runID, scope, reboot string) {
 		res.Message += " A restart is needed to finish."
 	}
 	if res.Rebooting {
-		lw.line("Restarting in about a minute to finish.")
+		delay := u.impl.rebootDelay()
+		res.RestartAt = time.Now().Add(restartReportPause + delay).UnixMilli()
+		lw.line(fmt.Sprintf("Restarting in about %s to finish.", humanDelay(restartReportPause+delay)))
 		lw.flush()
 	}
 	res.FinishedAt = time.Now().UnixMilli()
@@ -402,7 +413,7 @@ func (u *updater) install(runID, scope, reboot string) {
 	log.Printf("update run %s finished: ok=%v %s", runID, res.OK, res.Message)
 
 	if res.Rebooting {
-		time.Sleep(3 * time.Second) // let the result reach Cerebro
+		time.Sleep(restartReportPause) // let the result reach Cerebro
 		if err := u.impl.reboot(); err != nil {
 			log.Printf("restart after updates failed: %v", err)
 			u.mu.Lock()
@@ -504,9 +515,11 @@ func (u *updater) restart(runID string) {
 	} else if err := u.impl.reboot(); err != nil {
 		res.Message = "Restart failed: " + err.Error()
 	} else {
+		delay := u.impl.rebootDelay()
 		res.OK = true
 		res.Rebooting = true
-		res.Message = "Restarting in about a minute."
+		res.RestartAt = time.Now().Add(delay).UnixMilli()
+		res.Message = fmt.Sprintf("Restarting in about %s.", humanDelay(delay))
 	}
 	res.FinishedAt = time.Now().UnixMilli()
 	if !res.OK {
@@ -738,4 +751,15 @@ func lastLines(s string, n int) string {
 		out = out[:400] + "…"
 	}
 	return out
+}
+
+// humanDelay: "15 seconds", "a minute".
+func humanDelay(d time.Duration) string {
+	if d < 50*time.Second {
+		return fmt.Sprintf("%d seconds", int(d.Round(time.Second).Seconds()))
+	}
+	if d < 90*time.Second {
+		return "a minute"
+	}
+	return fmt.Sprintf("%d minutes", int(d.Round(time.Minute).Minutes()))
 }

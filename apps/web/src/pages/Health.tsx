@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { HeartPulse, Loader2, RefreshCw, Search, Settings2, X } from 'lucide-react';
-import type { HealthFleet, HealthMachine, HealthSettings, HealthStatus, HealthThresholds } from '@cerebro/shared';
+import type { HealthFleet, HealthMachine, HealthSettings, HealthStatus, HealthThresholds, OsUpdateRun } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/PageHeader';
@@ -16,6 +16,8 @@ import {
 } from '@/components/health/health-ui';
 import { UpdatesChip } from '@/components/health/updates-ui';
 import { UpdatesTab } from '@/components/health/UpdatesTab';
+import { RestartBadge, restartActive } from '@/components/health/restart-ui';
+import { useUpdatesLive } from '@/components/health/useUpdatesLive';
 
 const REFRESH_MS = 30_000;
 type Filter = HealthStatus | 'attention' | null;
@@ -35,10 +37,16 @@ export function Health() {
   const tab = params.get('tab') === 'updates' ? 'updates' : 'machines';
   const setTab = (t: 'machines' | 'updates') => setParams(t === 'updates' ? { tab: 'updates' } : {}, { replace: true });
 
+  const [restarts, setRestarts] = useState<Map<string, OsUpdateRun>>(new Map());
   async function load() {
     setLoading(true);
     try {
-      setFleet(await api.get<HealthFleet>('/api/machine-health'));
+      const [f, r] = await Promise.all([
+        api.get<HealthFleet>('/api/machine-health'),
+        api.get<OsUpdateRun[]>('/api/os-updates/restarts').catch(() => [] as OsUpdateRun[]),
+      ]);
+      setFleet(f);
+      setRestarts(new Map(r.map((x) => [x.agentId, x])));
       setErr(null);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : 'Failed to load health.');
@@ -47,6 +55,8 @@ export function Health() {
     }
   }
   useEffect(() => { load(); const t = setInterval(load, REFRESH_MS); return () => clearInterval(t); }, []);
+  // Machines going offline / coming back (an update restart, say) show as it happens.
+  useUpdatesLive(load, { debounceMs: 1000 });
 
   const t = fleet?.settings.thresholds;
   const oses = useMemo(() => [...new Set((fleet?.machines ?? []).map((m) => m.os ?? 'unknown'))].sort(), [fleet]);
@@ -152,7 +162,7 @@ export function Health() {
                 </tr>
               </thead>
               <tbody>
-                {visible.map((m) => <Row key={m.agentId} m={m} t={t} onOpen={() => navigate(`/health/${m.agentId}`)} />)}
+                {visible.map((m) => <Row key={m.agentId} m={m} t={t} restart={restarts.get(m.agentId)} onOpen={() => navigate(`/health/${m.agentId}`)} />)}
               </tbody>
             </table>
             {!visible.length && <p className="p-4 text-sm text-muted-foreground">Nothing matches.</p>}
@@ -160,7 +170,7 @@ export function Health() {
 
           {/* Mobile / tablet: cards */}
           <div className="lg:hidden grid gap-2">
-            {visible.map((m) => <MobileCard key={m.agentId} m={m} t={t} onOpen={() => navigate(`/health/${m.agentId}`)} />)}
+            {visible.map((m) => <MobileCard key={m.agentId} m={m} t={t} restart={restarts.get(m.agentId)} onOpen={() => navigate(`/health/${m.agentId}`)} />)}
             {!visible.length && <p className="text-sm text-muted-foreground">Nothing matches.</p>}
           </div>
         </>
@@ -204,7 +214,11 @@ function Score({ m }: { m: HealthMachine }) {
   );
 }
 
-function IssueText({ m }: { m: HealthMachine }) {
+function IssueText({ m, restart }: { m: HealthMachine; restart?: OsUpdateRun }) {
+  // An update restart in progress (or one that just went wrong) says so instead of a bare "Offline".
+  if (restart && (restartActive(restart) || restart.restartPhase !== 'done')) {
+    return <RestartBadge r={restart} className="flex-wrap" />;
+  }
   if (m.status === 'offline') return <span className="text-muted-foreground">Offline (normal for a {roleLabel(m.role).toLowerCase()})</span>;
   if (m.status === 'unknown') {
     return <span className="text-muted-foreground">{m.online ? `Waiting for first report${m.agentVersion ? ` (agent ${m.agentVersion} updates itself)` : ''}` : 'No data yet'}</span>;
@@ -218,7 +232,7 @@ function IssueText({ m }: { m: HealthMachine }) {
   );
 }
 
-function Row({ m, t, onOpen }: { m: HealthMachine; t?: HealthThresholds; onOpen: () => void }) {
+function Row({ m, t, restart, onOpen }: { m: HealthMachine; t?: HealthThresholds; restart?: OsUpdateRun; onOpen: () => void }) {
   const d = worstDisk(m);
   const live = m.status !== 'offline';
   return (
@@ -250,12 +264,12 @@ function Row({ m, t, onOpen }: { m: HealthMachine; t?: HealthThresholds; onOpen:
         <span className="text-muted-foreground"> on · {fmtDuration(m.availability.week.offlineSec)} off</span>
       </td>
       <td className="px-3 py-2.5 text-xs"><UpdatesChip u={m.updates} /></td>
-      <td className="px-3 py-2.5 text-xs"><IssueText m={m} /></td>
+      <td className="px-3 py-2.5 text-xs"><IssueText m={m} restart={restart} /></td>
     </tr>
   );
 }
 
-function MobileCard({ m, t, onOpen }: { m: HealthMachine; t?: HealthThresholds; onOpen: () => void }) {
+function MobileCard({ m, t, restart, onOpen }: { m: HealthMachine; t?: HealthThresholds; restart?: OsUpdateRun; onOpen: () => void }) {
   const d = worstDisk(m);
   const live = m.status !== 'offline';
   return (
@@ -273,7 +287,7 @@ function MobileCard({ m, t, onOpen }: { m: HealthMachine; t?: HealthThresholds; 
           {d && <PctBar pct={d.pct} warn={t?.diskWarnPct} crit={t?.diskCritPct} className="mt-1" />}
         </div>
       </div>
-      <div className="mt-2 text-xs"><IssueText m={m} /></div>
+      <div className="mt-2 text-xs"><IssueText m={m} restart={restart} /></div>
       {m.updates && <div className="mt-1 text-xs flex gap-1.5"><span className="text-muted-foreground">Updates:</span><UpdatesChip u={m.updates} /></div>}
     </button>
   );

@@ -153,6 +153,35 @@ smaller updates install normally. On Intel Macs everything can install unattende
 **Restart:** use **Restart…** on a machine, or select several and pick *Restart*. You have to type
 the machine's name (or "restart") to confirm. Restarts can also be scheduled for later.
 
+### Following a restart
+
+An install that restarts the machine, and every Restart run, stays **Restarting** until the
+machine is back and checked. The run, the machine's Updates card and the Updates list show where
+it is, with live timers in Cerebro's time zone:
+
+| Step | Shown as | How Cerebro knows |
+|---|---|---|
+| Restart scheduled | "Restarting at 9:42:10 PM · in 0:15" | The agent's result. Agent 0.12+ restarts 15 seconds after reporting (a minute on macOS, or where only `shutdown` is available) and sends the exact time; older agents restart a minute after it. |
+| Went offline | "Offline since 9:42:13 PM · 0:52 · usually back in about 1m 40s", with a bar | The agent's connection drops. For a machine Cerebro is restarting there's no 60-second reconnect grace, so this shows at once. "Usually" is the median of the machine's last 5 restarts. |
+| Back online | "Back at 9:43:55 PM after 1m 42s offline · checking…" | The agent reconnects (agent 0.12+ retries every 2 seconds for its first 3 minutes after a boot, and says when it booted, so a dropped connection isn't mistaken for the restart). Cerebro asks it for an update check straight away. |
+| Checked | "Restarted and checked" | That check comes in with no restart pending, and the agent's boot time is newer than the restart. |
+
+When it doesn't go to plan, the run says so:
+
+- **Taking longer than usual**: offline more than twice its usual time (or 5 minutes). Amber, still waiting.
+- **Didn't come back**: offline 15 minutes. The run fails and the *Update install failed* alert
+  fires as "*name* didn't come back after its restart". If it comes back later the run shows
+  "Back late".
+- **Didn't restart**: still connected 3 minutes after the restart was due, the agent reported that
+  the restart didn't start, or it reconnected with the same boot time. Use Restart… again.
+- **Still needs restart**: back, but it still reports a restart is needed (for example a second
+  kernel update).
+- **Dropped early**: a connection blip before the restart was due is ignored; the run keeps waiting.
+
+While a machine is restarting for Cerebro, the generic *Fabric agent offline* / *back online*
+alerts don't fire for it, Install… and Restart… are greyed out on it, and the next ring of a
+schedule waits until it's back.
+
 ## Schedules
 
 A schedule is a maintenance window. It has days of the week, a start time (in Cerebro's [time zone](time-zone.md)), how long
@@ -193,7 +222,8 @@ the window stays open, what to install, and whether to restart and snapshot.
 ## Alerts and posture
 
 - **Update install failed** (`updates.run_failed`, on by default) fires when an install or restart
-  fails, is refused, gets no answer, or a scheduled run is missed.
+  fails, is refused, gets no answer, or a scheduled run is missed; also when a machine didn't come
+  back 15 minutes after its update restart, or never restarted.
 - **Updates installed** (`updates.run_succeeded`) is off by default.
 - **Security updates waiting** (`updates.security_waiting`, on by default) fires once per server when
   its security updates have waited more than 7 days.
@@ -253,14 +283,18 @@ Types are in `packages/shared/src/os-updates.ts`.
     snapshots, alerts.
   - `apps/server/src/os-updates/os-updates.logic.ts`: pure logic (sanitizing, "waiting since",
     schedule timing, posture findings).
+  - `apps/server/src/os-updates/restart-tracker.ts`: following a restart (steps, timeouts, "usually
+    back in"). The agent registry asks it whether a drop is an expected restart.
   - `apps/server/src/fabric/fabric-update-signing.service.ts`: `signUpdatesToken`.
   - `apps/server/src/os-updates/os-update-enrich.service.ts` + `os-updates.enrich.ts`: CVEs,
     scores and priority per update.
   - `apps/server/src/vuln-intel/`: shared CISA KEV (also used by Posture), OSV.dev, CVE scores + EPSS.
 - **Tables:** `AgentUpdateStatus`, `AgentUpdateRun` and `UpdateSchedule`. Migration `0056_os_updates`; `0058_os_update_cves` adds the
-  priority summary and the `OsVulnLookup` / `OsAdvisory` / `OsCve` caches.
+  priority summary and the `OsVulnLookup` / `OsAdvisory` / `OsCve` caches; `0079_update_run_restart` adds
+  the restart steps to `AgentUpdateRun`.
 - **Web:**
   - `apps/web/src/components/health/UpdatesTab.tsx`
   - `apps/web/src/components/health/UpdatesCard.tsx`, the card on a machine's page
   - `apps/web/src/components/health/updates-ui.tsx`, the dialogs
+  - `apps/web/src/components/health/restart-ui.tsx`, following a restart (status line, steps, timers)
   - `apps/web/src/components/health/UpdatesPackages.tsx`, the package table with CVEs

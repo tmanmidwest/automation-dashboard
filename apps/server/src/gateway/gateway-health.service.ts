@@ -104,15 +104,43 @@ export class GatewayHealthService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
+    // Definition scanning: new findings on a tool's description or schema. Served ones matter
+    // most (callers already get that text); ones waiting for review are named in the drift
+    // alert too, so they are only sent here when there's no drift alert for them.
+    const flaggedByName = new Map(e.flagged.map((f) => [f.name, f]));
+    const driftNames = new Set([...e.summary.changed, ...e.summary.added]);
+    const solo = e.flagged.filter((f) => f.served || !(e.hadTools && driftNames.has(f.name)));
+    if (e.ok && solo.length) {
+      const lines = solo.map((f) => `${f.severity === 'high' ? 'HIGH' : 'medium'}: ${f.name} (${f.served ? 'callers get this definition now' : f.status === 'blocked' ? 'blocked' : 'waiting for review'}): ${f.rules.map((r) => r.replace(/_/g, ' ')).join(', ')}`);
+      const digest = createHash('sha256').update(solo.map((f) => `${f.name}:${f.rules.slice().sort().join(',')}`).sort().join('\n')).digest('hex').slice(0, 12);
+      const served = solo.filter((f) => f.served).length;
+      await this.notifications.dispatchAlert('gateway.tool_def_flagged', {
+        title: `Suspicious MCP tool description${solo.length === 1 ? '' : 's'} on ${t.name}: ${solo.slice(0, 3).map((f) => f.name).join(', ')}${solo.length > 3 ? '…' : ''}`,
+        body: [
+          ...lines.slice(0, 20),
+          ...(lines.length > 20 ? [`…and ${lines.length - 20} more`] : []),
+          '',
+          served
+            ? 'Callers already get the flagged text for the tools marked "callers get this definition now". If it is not something this server should say, Block the tool under MCP Gateway → Targets.'
+            : 'Nothing has reached a model: these tools wait for review. "Approve all" skips high-severity ones; read the description before approving.',
+        ].join('\n'),
+        dedupeKey: `gateway:target:${t.id}:defscan:${digest}`,
+      });
+    }
+
     const drift = [...e.summary.changed, ...e.summary.added];
     if (e.ok && e.hadTools && drift.length > 0) {
+      const note = (n: string) => {
+        const f = flaggedByName.get(n);
+        return f ? ` ⚠ ${f.severity === 'high' ? 'HIGH' : 'medium'}: ${f.rules.map((r) => r.replace(/_/g, ' ')).join(', ')}` : '';
+      };
       const lines = [
-        ...e.summary.changed.map((n) => `changed: ${n}`),
-        ...e.summary.added.map((n) => `new: ${n}`),
+        ...e.summary.changed.map((n) => `changed: ${n}${note(n)}`),
+        ...e.summary.added.map((n) => `new: ${n}${note(n)}`),
       ];
       const digest = createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 12);
       await this.notifications.dispatchAlert('gateway.tool_drift', {
-        title: `MCP tools ${e.summary.changed.length ? 'changed' : 'added'} on ${t.name}: ${drift.length} to review`,
+        title: `MCP tools ${e.summary.changed.length ? 'changed' : 'added'} on ${t.name}: ${drift.length} to review${drift.some((n) => flaggedByName.has(n)) ? ` (${drift.filter((n) => flaggedByName.has(n)).length} flagged by definition scanning)` : ''}`,
         body: [
           ...lines.slice(0, 20),
           ...(lines.length > 20 ? [`…and ${lines.length - 20} more`] : []),

@@ -61,7 +61,7 @@ export class GatewayTargetsController {
       // Starts in the background; the target shows progress, then lists its tools once up.
       const target = await this.containers.create(input, actor(user));
       await this.record(user, 'gateway.target_created', target, { kind: 'container', host: target.container?.dockerInstanceName, command: target.container?.command });
-      return { target, added: [], changed: [], removed: [], restored: [] };
+      return { target, added: [], changed: [], removed: [], restored: [], flagged: [] };
     }
     const created = await this.targets.create(input, credential || undefined, actor(user));
     const result = await this.targets.refresh(created.id);
@@ -186,13 +186,16 @@ export class GatewayTargetsController {
     @CurrentUser() user: SessionUser,
     @Param('id') id: string,
     @Body() body: GatewayToolReviewInput,
-  ): Promise<GatewayTargetView> {
-    const { target, names } = await this.targets.review(id, body, user.email);
+  ): Promise<GatewayTargetView & { skipped: string[] }> {
+    const { target, names, skipped } = await this.targets.review(id, body, user.email);
     if (names.length) {
       const action = body.decision === 'approve' ? 'gateway.tool_approved' : body.decision === 'block' ? 'gateway.tool_blocked' : 'gateway.tool_unblocked';
-      await this.record(user, action, target, { tools: names });
+      // Approving past a definition-scan finding is worth having in the audit trail.
+      const flagged = body.decision === 'approve' ? target.tools.filter((t) => names.includes(t.name) && t.flag && t.flag !== 'low').map((t) => `${t.name} (${t.findings.filter((f) => f.severity !== 'low').map((f) => f.ruleId).join(', ')})`) : [];
+      await this.record(user, action, target, { tools: names, ...(flagged.length ? { flagged } : {}) });
     }
-    return target;
+    // The target view, plus the tools "Approve all" left for their own Approve.
+    return { ...target, skipped };
   }
 
   private record(user: SessionUser, action: string, view: GatewayTargetView, extra: Record<string, unknown> = {}) {

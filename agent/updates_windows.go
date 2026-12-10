@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Windows: the Windows Update Agent COM API (what Settings → Windows Update
@@ -164,6 +165,8 @@ func (windowsUpdater) install(ctx context.Context, scope string, logf func(strin
 	return -1, err
 }
 
+func (windowsUpdater) rebootDelay() time.Duration { return restartDelay }
+
 func (windowsUpdater) reboot() error {
-	return exec.Command("shutdown.exe", "/r", "/t", "60", "/d", "p:2:17", "/c", "Cerebro: restarting to finish updates").Run()
+	return exec.Command("shutdown.exe", "/r", "/t", fmt.Sprint(int(restartDelay.Seconds())), "/d", "p:2:17", "/c", "Cerebro: restarting to finish updates").Run()
 }

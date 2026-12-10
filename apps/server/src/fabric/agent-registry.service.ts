@@ -68,6 +68,14 @@ export class AgentRegistryService {
     report: (agentId: string, frame: FabricUpdatesFrame) => Promise<void>;
     log: (agentId: string, frame: FabricUpdatesLogFrame) => Promise<void>;
     result: (agentId: string, frame: FabricUpdatesResultFrame) => Promise<void>;
+    /**
+     * True while Cerebro expects this agent to drop for an OS-update restart: the
+     * drop then shows at once (no reconnect grace) and sends no offline / back-online
+     * alert. The OS Updates module alerts if it doesn't come back.
+     */
+    expectsRestart: (agentId: string) => boolean;
+    /** The agent's control connection came up (after hello, with its boot time when it sends one) or went down. */
+    connection: (agentId: string, up: boolean, bootTimeSec?: number) => void;
   } | null = null;
 
   constructor(
@@ -437,7 +445,7 @@ export class AgentRegistryService {
       });
       // Recovery alert only when it was actually offline (not first enrollment), and
       // never for a workstation (its offline wasn't alerted either).
-      const quiet = this.health ? await this.health.quietOffline(agentId).catch(() => false) : false;
+      const quiet = (this.updates?.expectsRestart(agentId) ?? false) || (this.health ? await this.health.quietOffline(agentId).catch(() => false) : false);
       if (before.status === 'offline' && !quiet) {
         await this.notifications
           .dispatchAlert('fabric.agent_online', {
@@ -468,6 +476,8 @@ export class AgentRegistryService {
     // Auto-trust: push CA trust to an untrusted agent (once it succeeds, the
     // caTrustedAt flag stops this from firing again).
     if (!before.caTrustedAt) void this.maybeAutoTrustCa(agentId);
+    // OS Updates follows machines back from an update restart.
+    this.updates?.connection(agentId, true, typeof frame.bootTime === 'number' && frame.bootTime > 0 ? frame.bootTime : undefined);
   }
 
   /** The set of LAN host:port a Waypoint is permitted to dial (its routes). */
@@ -739,6 +749,12 @@ export class AgentRegistryService {
         /* noop */
       }
     }
+    // An expected OS-update restart: show it offline now (no grace) and tell OS Updates.
+    if (this.updates?.expectsRestart(agentId)) {
+      this.updates.connection(agentId, false);
+      void this.finalizeOffline(agentId, 'restarting for OS updates');
+      return;
+    }
     // Already counting down toward offline — don't restart the clock.
     if (this.pendingOffline.has(agentId)) return;
     this.logger.log(
@@ -768,6 +784,8 @@ export class AgentRegistryService {
     await this.prisma.agent
       .update({ where: { id: agentId }, data: { status: 'offline' } })
       .catch(() => undefined);
+    // Live pages (Health, Updates) learn about it now rather than on their next poll.
+    this.updates?.connection(agentId, false);
     await this.audit.record({
       action: 'fabric.agent.offline',
       target: agentId,
@@ -776,6 +794,8 @@ export class AgentRegistryService {
     // Laptops/desktops (Health role "workstation") go offline all the time — that's
     // tracked as offline time on the Health page, not alerted. See docs/health-monitoring.md.
     if (this.health && (await this.health.quietOffline(agentId).catch(() => false))) return;
+    // Cerebro restarted it for OS updates; OS Updates alerts if it doesn't come back.
+    if (this.updates?.expectsRestart(agentId)) return;
     await this.notifications
       .dispatchAlert('fabric.agent_offline', {
         title: `Fabric agent offline: ${agent.name}`,

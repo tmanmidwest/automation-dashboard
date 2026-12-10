@@ -183,6 +183,9 @@ model GatewayTargetTool {
   approvedBy   String?
   firstSeenAt  DateTime  @default(now())
   lastSeenAt   DateTime  @default(now())
+  /// Definition scanning (tool poisoning), refreshed on every check:
+  /// { v, current: findings[], approved: findings[] | null (when the approved def differs) }.
+  defFindings  Json?
 
   @@unique([targetId, name])
   @@index([status])
@@ -1324,7 +1327,7 @@ model AgentUpdateRun {
   reboot        String    @default("never")
   /// Take a Proxmox snapshot of the VM / container first.
   snapshot      Boolean   @default(false)
-  /// scheduled | snapshot | sent | running | succeeded | failed | refused | missed | cancelled | unknown
+  /// scheduled | snapshot | sent | running | restarting | succeeded | failed | refused | missed | cancelled | unknown
   status        String
   scheduledFor  DateTime?
   /// A scheduled run that can't start by this time (machine offline) is marked missed.
@@ -1335,6 +1338,12 @@ model AgentUpdateRun {
   exitCode      Int?
   installed     Int?
   rebooting     Boolean   @default(false)
+  /// Restart tracking: scheduled | down | back | done | still-needs | not-restarted | not-back | back-late
+  restartPhase  String?
+  restartAt     DateTime?
+  wentDownAt    DateTime?
+  cameBackAt    DateTime?
+  verifiedAt    DateTime?
   snapshotName  String?
   snapshotNote  String?
   /// Output lines, newest last; capped.

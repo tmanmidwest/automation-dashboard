@@ -13,6 +13,8 @@ import { RoleIcon, fmtAgo, osLabel } from './health-ui';
 import {
   InstallDialog, RebootDialog, REBOOT_LABEL, RunDialog, RunStatus, SCOPE_LABEL, ScheduleDialog, SigningNote, UpdatesChip, daysSince, managerLabel, priorityLine, runWhat, runWhen,
 } from './updates-ui';
+import { RestartTracker, restartActive } from './restart-ui';
+import { useUpdatesLive } from './useUpdatesLive';
 
 const REFRESH_MS = 15_000;
 type Filter = 'updates' | 'security' | 'restart' | 'kev' | null;
@@ -49,7 +51,12 @@ export function UpdatesTab() {
       setErr(e instanceof ApiError ? e.message : 'Failed to load updates.');
     } finally { setLoading(false); }
   }
-  useEffect(() => { load(); const t = setInterval(load, REFRESH_MS); return () => clearInterval(t); }, []);
+  // Pushed changes reload right away; polling is the fallback (faster while a machine
+  // is restarting and the live stream isn't connected).
+  const live = useUpdatesLive(load);
+  const restarting = !!data?.machines.some((m) => restartActive(m.lastRun));
+  useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  useEffect(() => { const t = setInterval(load, restarting && !live ? 4000 : REFRESH_MS); return () => clearInterval(t); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [restarting, live]);
 
   const query = q.trim().toLowerCase();
   const visible = useMemo(() => (data?.machines ?? [])
@@ -125,6 +132,8 @@ export function UpdatesTab() {
             )}
             <Button variant="outline" onClick={load} disabled={loading}><RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} /></Button>
           </div>
+
+          <InProgress machines={data.machines} onOpen={setRunId} />
 
           <div className="hidden md:block rounded-lg border border-border overflow-x-auto mb-6">
             <table className="w-full text-sm min-w-[720px]">
@@ -269,5 +278,28 @@ export function UpdatesTab() {
         <ScheduleDialog schedule={editSched === 'new' ? null : editSched} machines={data.machines} onClose={() => setEditSched(null)} onSaved={() => { setEditSched(null); load(); }} />
       )}
     </>
+  );
+}
+
+/** Machines with a run going right now (installing or following a restart), each with its step and timer. */
+function InProgress({ machines, onOpen }: { machines: OsUpdateMachine[]; onOpen: (runId: string) => void }) {
+  const going = machines.filter((m) => m.lastRun && (restartActive(m.lastRun) || ['snapshot', 'sent', 'running'].includes(m.lastRun.status)));
+  if (!going.length) return null;
+  return (
+    <div className="mb-4 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">
+      <p className="text-xs uppercase tracking-wider text-sky-300 mb-2">In progress ({going.length})</p>
+      <div className="grid gap-2 md:grid-cols-2">
+        {going.map((m) => (
+          <button key={m.agentId} type="button" onClick={() => onOpen(m.lastRun!.id)} className="text-left rounded-md hover:bg-muted/20">
+            <div className="text-sm font-medium mb-1 flex items-center gap-1.5">
+              <span className={cn('h-2 w-2 rounded-full shrink-0', m.online ? 'bg-emerald-400' : 'bg-muted-foreground/50')} />{m.name}
+            </div>
+            {m.lastRun!.restartPhase
+              ? <RestartTracker r={m.lastRun!} />
+              : <div className="text-xs"><RunStatus r={m.lastRun!} /> <span className="text-muted-foreground">{runWhat(m.lastRun!)} · {runWhen(m.lastRun!)}</span></div>}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }

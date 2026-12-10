@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/host"
 )
@@ -100,6 +101,9 @@ func (darwinUpdater) install(ctx context.Context, scope string, logf func(string
 	}
 	return len(labels), nil
 }
+
+// macOS shutdown takes whole minutes.
+func (darwinUpdater) rebootDelay() time.Duration { return time.Minute }
 
 func (darwinUpdater) reboot() error {
 	return exec.Command("shutdown", "-r", "+1").Run()

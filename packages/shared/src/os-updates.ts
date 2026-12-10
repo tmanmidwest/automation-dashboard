@@ -141,6 +141,8 @@ export interface OsUpdateAgentRun {
   startedAt: number;
   finishedAt: number;
   rebooting?: boolean;
+  /** Unix ms: when the restart is due (agent 0.12+; older agents restart a minute after reporting). */
+  restartAt?: number;
   installed?: number;
 }
 
@@ -285,6 +287,8 @@ export type OsUpdateRunStatus =
   | 'snapshot'
   | 'sent'
   | 'running'
+  /** Installed (or restart accepted); the machine is restarting and Cerebro is following it back. */
+  | 'restarting'
   | 'succeeded'
   | 'failed'
   | 'refused'
@@ -292,7 +296,31 @@ export type OsUpdateRunStatus =
   | 'cancelled'
   | 'unknown';
 
-export const OS_UPDATE_RUN_ACTIVE: OsUpdateRunStatus[] = ['scheduled', 'snapshot', 'sent', 'running'];
+export const OS_UPDATE_RUN_ACTIVE: OsUpdateRunStatus[] = ['scheduled', 'snapshot', 'sent', 'running', 'restarting'];
+
+/**
+ * Where a run's restart is (docs/os-updates.md, "Following a restart").
+ * scheduled → down → back → done are the normal path; the rest are how it can end badly.
+ */
+export type OsUpdateRestartPhase =
+  /** The agent has scheduled the restart; the machine is still up. */
+  | 'scheduled'
+  /** The machine went offline for the restart. */
+  | 'down'
+  /** Reconnected; Cerebro asked for a fresh update check to confirm. */
+  | 'back'
+  /** Back, restarted, and nothing is waiting on another restart. */
+  | 'done'
+  /** Back, but it still reports a restart is needed. */
+  | 'still-needs'
+  /** Still connected well after the restart was due, or came back without having restarted. */
+  | 'not-restarted'
+  /** Didn't come back within the limit. */
+  | 'not-back'
+  /** Came back after Cerebro had given up on it. */
+  | 'back-late';
+
+export const OS_UPDATE_RESTART_ACTIVE: OsUpdateRestartPhase[] = ['scheduled', 'down', 'back'];
 
 export interface OsUpdateRun {
   id: string;
@@ -316,6 +344,18 @@ export interface OsUpdateRun {
   exitCode: number | null;
   installed: number | null;
   rebooting: boolean;
+  /** Restart tracking (null when the run doesn't restart the machine). */
+  restartPhase: OsUpdateRestartPhase | null;
+  /** ISO: when the restart was due to start. */
+  restartAt: string | null;
+  /** ISO: when the machine went offline for it. */
+  wentDownAt: string | null;
+  /** ISO: when it reconnected. */
+  cameBackAt: string | null;
+  /** ISO: when the follow-up check confirmed it. */
+  verifiedAt: string | null;
+  /** Typical offline time for this machine's restarts (median of recent ones), seconds; null = no history yet. */
+  restartUsualSec: number | null;
   snapshotName: string | null;
   snapshotNote: string | null;
   requestedBy: string | null;
