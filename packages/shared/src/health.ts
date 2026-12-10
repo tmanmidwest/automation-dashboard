@@ -76,7 +76,7 @@ function isMainMount(mount: string, os: string): boolean {
 }
 
 /**
- * The disk's kind: the agent's own tag when it sent one (0.13+), else a guess from
+ * The disk's kind: the agent's own tag when it sent one (0.14+), else a guess from
  * mount, filesystem and device. Main beats read-only (macOS `/` is sealed read-only).
  */
 export function classifyDisk(d: Pick<HealthDisk, 'mount' | 'fs' | 'device' | 'kind' | 'readOnly'>, os?: string | null): DiskKind {
