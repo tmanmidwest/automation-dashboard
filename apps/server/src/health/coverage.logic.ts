@@ -441,6 +441,9 @@ export function buildCoverage(input: CoverageInput): CoverageRowOut[] {
   for (const p of input.prev) {
     if (keysDone.has(p.key) || p.aliases.some((k) => keysDone.has(k))) continue;
     if (p.key.startsWith('agent:')) continue; // the agent was removed
+    // A service-name row from before name-only addresses were skipped: drop it now.
+    const old = (p.snapshot ?? {}) as Partial<CoverageRowOut>;
+    if (p.key.startsWith('name:') && !p.decision && !old.ips?.length && !old.macs?.length) continue;
     const missing = now.getTime() - p.lastSeenAt.getTime() > MISSING_TO_GONE_MS;
     const snap = (p.snapshot ?? {}) as Partial<CoverageRowOut>;
     const state: CoverageState = missing ? 'gone' : (p.state as CoverageState);
