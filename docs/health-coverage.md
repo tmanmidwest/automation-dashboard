@@ -63,6 +63,18 @@ code path) and shows its one-line installer for Linux/macOS or Windows. The OS i
 the machine and can be changed. The row shows "Waiting for the agent…" and turns Covered as soon
 as that agent checks in, even before its MAC is known.
 
+The install command's token is one-time and works for 1 hour, and Cerebro keeps only its
+hash, so the same command can't be shown twice. Open a waiting row to:
+
+- **Show install command again** — mints a new token for the same pending agent; the old
+  command stops working. The row says "Install command expired" once an unused token runs out.
+- **Cancel enrollment** — removes the never-installed pending agent (if the installer already
+  ran, the agent removes itself when it next connects). Pressing Enroll again also drops an
+  earlier unused pending agent instead of leaving it on Fabric.
+
+See [Reinstalling an agent](fabric-remote-access.md#reinstalling-an-agent) for agents that
+already enrolled.
+
 ## Posture, Act Now and the map
 
 Each map build turns the stored rows into Posture findings (`apps/server/src/health/coverage.findings.ts`).

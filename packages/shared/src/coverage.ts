@@ -65,7 +65,13 @@ export interface CoverageMachine {
   agent: { id: string; name: string; online: boolean; lastSeenAt: string | null; matchedBy: 'mac' | 'ip' | 'name' | 'enroll' | 'self'; agentVersion: string | null; role: 'server' | 'workstation' } | null;
   decision: { decision: CoverageDecision; reason: CoverageReason | null; until: string | null; note: string | null; setBy: string | null; setAt: string | null } | null;
   /** A pending agent made with Enroll, waiting for its first check-in. */
-  enrolling: { agentId: string; since: string } | null;
+  /**
+   * An install command was made for this machine and its agent hasn't checked in.
+   * `expiresAt` = when that command's token stops working; `expired` = it has and
+   * the box never used it (get a new command); `installed` = the installer ran
+   * (token exchanged) but the agent hasn't connected yet.
+   */
+  enrolling: { agentId: string; since: string; expiresAt?: string | null; expired?: boolean; installed?: boolean } | null;
   firstSeenAt: string;
   lastSeenAt: string;
   stateSince: string;

@@ -27,6 +27,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
 import { ConnectionChip } from '@/components/health/ConnectionChip';
+import { InstallCommandBlock, ReinstallDialog, ReissueDialog } from '@/components/fabric/InstallCommand';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -280,6 +281,8 @@ export function Fabric() {
   const [routesFor, setRoutesFor] = useState<FabricAgentDto | null>(null);
   const [adhocFor, setAdhocFor] = useState<FabricAgentDto | null>(null);
   const [editing, setEditing] = useState<FabricAgentDto | null>(null);
+  const [reissueFor, setReissueFor] = useState<FabricAgentDto | null>(null);
+  const [reinstallFor, setReinstallFor] = useState<FabricAgentDto | null>(null);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [view, setView] = useState<'cards' | 'list'>(() => {
@@ -464,9 +467,12 @@ export function Fabric() {
   };
 
   const remove = async (a: FabricAgentDto) => {
+    const neverInstalled = a.status === 'pending' && !a.enrolled;
     if (
       !confirm(
-        `Remove "${a.name}"? It will self-uninstall — now if it's online, otherwise the next time it checks in — and stays listed under "Removal pending" until the box confirms it's gone.`,
+        neverInstalled
+          ? `Remove "${a.name}"? It was never installed, so it's removed right away and its install command stops working.`
+          : `Remove "${a.name}"? It will self-uninstall — now if it's online, otherwise the next time it checks in — and stays listed under "Removal pending" until the box confirms it's gone.`,
       )
     )
       return;
@@ -638,6 +644,16 @@ export function Fabric() {
         {a.mode === 'waypoint' && (
           <Button variant="ghost" size="icon" className={iconBtn} title="Manage routes (LAN targets)" onClick={() => setRoutesFor(a)}>
             <Waypoints className="h-4 w-4 text-primary" />
+          </Button>
+        )}
+        {a.status === 'pending' && !a.enrolled && (
+          <Button variant="ghost" size="icon" className={iconBtn} title="Show install command again" onClick={() => setReissueFor(a)}>
+            <Copy className="h-4 w-4 text-amber-400" />
+          </Button>
+        )}
+        {(a.enrolled || a.status === 'online' || a.status === 'offline') && a.status !== 'revoked' && a.status !== 'deleting' && (
+          <Button variant="ghost" size="icon" className={iconBtn} title="Reinstall agent (repair in place or fresh install)" onClick={() => setReinstallFor(a)}>
+            <RefreshCw className="h-4 w-4" />
           </Button>
         )}
         <Button variant="ghost" size="icon" className={iconBtn} title="Edit name, tags & notes" onClick={() => setEditing(a)}>
@@ -1226,6 +1242,8 @@ export function Fabric() {
       )}
 
       {enrollment && <EnrollmentDialog enrollment={enrollment} onClose={() => setEnrollment(null)} />}
+      {reissueFor && <ReissueDialog agentId={reissueFor.id} name={reissueFor.name} onClose={() => { setReissueFor(null); void load(); }} />}
+      {reinstallFor && <ReinstallDialog agentId={reinstallFor.id} name={reinstallFor.name} onClose={() => setReinstallFor(null)} />}
 
       {connectFor && connectFor.target.kind === 'rdp' && (
         <RdpConnectDialog
@@ -1455,36 +1473,17 @@ function EnrollmentDialog({
   enrollment: FabricEnrollmentDto;
   onClose: () => void;
 }) {
-  const cmd = enrollment.agent.os === 'windows' ? enrollment.installWindows : enrollment.installLinux;
-  const other = enrollment.agent.os === 'windows' ? enrollment.installLinux : enrollment.installWindows;
-  const otherLabel = enrollment.agent.os === 'windows' ? 'Linux' : 'Windows';
-
   return (
     <Dialog
       open
       onClose={onClose}
       size="lg"
       title={`Enroll ${enrollment.agent.name}`}
-      description="Run this on the machine. The enrollment token is shown once — it expires in 1 hour."
+      description="Run this on the machine. Need it again later? Use the copy icon on the agent while it's awaiting enrollment."
       footer={<Button onClick={onClose}>Done</Button>}
     >
       <div className="space-y-4">
-        <div>
-          <Label>Install command ({enrollment.agent.os === 'windows' ? 'Windows PowerShell (admin)' : 'Linux / macOS (sudo)'})</Label>
-          <div className="mt-1 flex items-start gap-2 rounded-md border border-input bg-background/60 p-2">
-            <code className="flex-1 text-xs break-all font-mono">{cmd}</code>
-            <CopyBtn text={cmd} />
-          </div>
-        </div>
-
-        <details className="text-sm">
-          <summary className="cursor-pointer text-muted-foreground">Show {otherLabel} command</summary>
-          <div className="mt-1 flex items-start gap-2 rounded-md border border-input bg-background/60 p-2">
-            <code className="flex-1 text-xs break-all font-mono">{other}</code>
-            <CopyBtn text={other} />
-          </div>
-        </details>
-
+        <InstallCommandBlock enrollment={enrollment} />
         <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300/90">
           The agent connects outbound only — no inbound firewall rule is needed. You can safely deny inbound 22/3389 on
           this machine's security group.

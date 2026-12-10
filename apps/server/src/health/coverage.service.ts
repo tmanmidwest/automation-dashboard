@@ -225,9 +225,9 @@ export class CoverageService implements OnModuleInit {
   /** What toMachine needs to fill in each row's agent and enroll status. */
   private async context(): Promise<Ctx> {
     const agents = await this.prisma.agent.findMany({
-      select: { id: true, name: true, status: true, os: true, lastSeenAt: true, agentVersion: true, healthRole: true, health: { select: { inventory: true, autoRole: true } } },
+      select: { id: true, name: true, status: true, os: true, lastSeenAt: true, agentVersion: true, healthRole: true, enrollExpires: true, credHash: true, health: { select: { inventory: true, autoRole: true } } },
     });
-    const byId = new Map<string, NonNullable<CoverageMachine['agent']> & { pending: boolean }>();
+    const byId = new Map<string, NonNullable<CoverageMachine['agent']> & { pending: boolean; enrollExpires: Date | null; installed: boolean }>();
     for (const a of agents) {
       const inv = (a.health?.inventory as HealthInventory | null) ?? null;
       byId.set(a.id, {
@@ -239,6 +239,8 @@ export class CoverageService implements OnModuleInit {
         agentVersion: a.agentVersion,
         role: normalizeRole(a.healthRole) ?? normalizeRole(a.health?.autoRole) ?? detectRole(inv, a.os),
         pending: a.status === 'pending',
+        enrollExpires: a.enrollExpires,
+        installed: !!a.credHash,
       });
     }
     return { agents: byId, now: new Date() };
@@ -319,6 +321,12 @@ export class CoverageService implements OnModuleInit {
     if (r.agentId && r.state === 'managed') throw new BadRequestException(`${r.label} already has an agent.`);
     const os = input.os ?? ((r.snapshot as { osGuess?: string })?.osGuess as CoverageEnrollInput['os']) ?? 'linux';
     if (!['linux', 'windows', 'darwin'].includes(os)) throw new BadRequestException('os must be linux, windows or darwin.');
+    // Enrolling again (e.g. picked the wrong OS): drop the earlier never-used
+    // pending agent so it doesn't linger on Fabric as "Awaiting enrollment".
+    if (r.enrollAgentId) {
+      const prev = await this.prisma.agent.findUnique({ where: { id: r.enrollAgentId }, select: { status: true, credHash: true } });
+      if (prev?.status === 'pending' && !prev.credHash) await this.fabric.deleteAgent(r.enrollAgentId, user);
+    }
     const enrollment = await this.fabric.createAgent({ name: (input.name?.trim() || r.label).slice(0, 100), os, tags: [] }, user);
     await this.prisma.machineCoverage.update({ where: { key: r.key }, data: { enrollAgentId: enrollment.agent.id, enrollAt: new Date() } });
     await this.audit.record({ actorId: user.id, actorEmail: user.email, action: 'health.coverage.enroll', target: r.key, meta: { label: r.label, agentId: enrollment.agent.id, os } });
@@ -355,7 +363,7 @@ interface Snap {
 }
 
 interface Ctx {
-  agents: Map<string, NonNullable<CoverageMachine['agent']> & { pending: boolean }>;
+  agents: Map<string, NonNullable<CoverageMachine['agent']> & { pending: boolean; enrollExpires: Date | null; installed: boolean }>;
   now: Date;
 }
 
@@ -385,7 +393,15 @@ function toMachine(r: MachineCoverage, ctx: Ctx): CoverageMachine {
     decision: r.decision && (r.decision !== 'later' || later)
       ? { decision: r.decision as 'needs_agent' | 'not_needed' | 'later', reason: (r.decisionReason as CoverageReason | null) ?? null, until: r.until?.toISOString() ?? null, note: r.note, setBy: r.setBy, setAt: r.setAt?.toISOString() ?? null }
       : null,
-    enrolling: r.enrollAgentId && enrollAgent?.pending ? { agentId: r.enrollAgentId, since: (r.enrollAt ?? r.setAt ?? now).toISOString() } : null,
+    enrolling: r.enrollAgentId && enrollAgent?.pending
+      ? {
+          agentId: r.enrollAgentId,
+          since: (r.enrollAt ?? r.setAt ?? now).toISOString(),
+          expiresAt: enrollAgent.enrollExpires?.toISOString() ?? null,
+          expired: !enrollAgent.installed && (!enrollAgent.enrollExpires || enrollAgent.enrollExpires <= now),
+          installed: enrollAgent.installed,
+        }
+      : null,
     firstSeenAt: r.firstSeenAt.toISOString(),
     lastSeenAt: r.lastSeenAt.toISOString(),
     stateSince: r.stateSince.toISOString(),

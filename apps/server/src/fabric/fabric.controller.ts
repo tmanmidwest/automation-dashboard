@@ -98,6 +98,12 @@ class RouteDto {
   webAutofill?: string;
 }
 
+class ReissueEnrollmentDto {
+  @IsOptional()
+  @IsBoolean()
+  fresh?: boolean;
+}
+
 class EnrollDto {
   @IsString()
   token!: string;
@@ -448,6 +454,17 @@ export class FabricController {
   async deleteAgent(@Param('id') id: string, @CurrentUser() user: SessionUser) {
     await this.fabric.deleteAgent(id, user);
     return { ok: true };
+  }
+
+  /**
+   * New install command for an existing agent: re-show it while waiting for a
+   * pending agent, or reinstall an enrolled one (`fresh` = clean re-enroll).
+   */
+  @Post('agents/:id/enrollment')
+  @SessionOnly()
+  @RequirePermissions('fabric:manage')
+  reissueEnrollment(@Param('id') id: string, @Body() body: ReissueEnrollmentDto, @CurrentUser() user: SessionUser) {
+    return this.fabric.reissueEnrollment(id, { fresh: body?.fresh }, user);
   }
 
   /** Re-push the uninstall to a pending-removal agent that's online now. */

@@ -804,19 +804,61 @@ export class FabricService implements OnModuleInit {
       meta: { name: agent.name, os: agent.os, mode },
     });
 
+    return this.enrollmentFor(agent, enroll.plaintext, expires, false);
+  }
+
+  /**
+   * Mint a fresh install command for an existing agent record — "Show install
+   * command again" on a pending agent, or "Reinstall" on an enrolled one. The
+   * enrollment token is stored only as a hash, so the old one can't be shown
+   * again; a new one replaces it (the old command stops working).
+   *
+   * Nothing changes for a running agent until the new token is actually
+   * exchanged: a box that still has its saved credential ignores the token
+   * (repair / update in place). With `fresh`, the installer first deletes the
+   * box's saved credential, so the box enrolls again as THIS record (history,
+   * routes and settings kept) and its new credential replaces the old one.
+   */
+  async reissueEnrollment(id: string, input: { fresh?: boolean }, user: SessionUser): Promise<FabricEnrollmentDto> {
+    const agent = await this.prisma.agent.findUnique({ where: { id }, include: { targets: true } });
+    if (!agent) throw new NotFoundException('Agent not found.');
+    if (agent.status === 'revoked') throw new BadRequestException('This agent was revoked. Delete it and enroll the machine again.');
+    if (agent.status === 'deleting') throw new BadRequestException('This agent is being removed.');
+    const enroll = generateEnrollToken();
+    const expires = new Date(Date.now() + ENROLL_TTL_MS);
+    const updated = await this.prisma.agent.update({
+      where: { id },
+      data: { enrollHash: enroll.hash, enrollExpires: expires },
+      include: { targets: true },
+    });
+    const fresh = !!input.fresh && !!agent.credHash;
+    await this.audit.record({
+      actorId: user.id,
+      actorEmail: user.email,
+      action: 'fabric.agent.enroll_reissued',
+      target: id,
+      meta: { name: agent.name, fresh, enrolled: !!agent.credHash },
+    });
+    return this.enrollmentFor(updated, enroll.plaintext, expires, fresh);
+  }
+
+  private enrollmentFor(agent: Agent & { targets: AgentTarget[] }, token: string, expires: Date, fresh: boolean): FabricEnrollmentDto {
     const url = baseUrl();
     // A Waypoint installer passes CEREBRO_MODE=waypoint (script) / --mode waypoint
     // (service), so it uses its own service name + config dir and can coexist with
-    // an endpoint agent on the same box.
-    const modeEnvSh = mode === 'waypoint' ? ' CEREBRO_MODE=waypoint' : '';
-    const modeEnvPs = mode === 'waypoint' ? `$env:CEREBRO_MODE='waypoint'; ` : '';
+    // an endpoint agent on the same box. CEREBRO_REENROLL=1 makes the installer
+    // drop the box's saved credential so the new token is used.
+    const mode = agent.mode === 'waypoint' ? 'waypoint' : 'endpoint';
+    const modeEnvSh = (mode === 'waypoint' ? ' CEREBRO_MODE=waypoint' : '') + (fresh ? ' CEREBRO_REENROLL=1' : '');
+    const modeEnvPs = (mode === 'waypoint' ? `$env:CEREBRO_MODE='waypoint'; ` : '') + (fresh ? `$env:CEREBRO_REENROLL='1'; ` : '');
     return {
       agent: this.toAgentDto(agent, agent.targets),
-      enrollToken: enroll.plaintext,
+      enrollToken: token,
       enrollExpiresAt: expires.toISOString(),
       url,
-      installLinux: `curl -fsSL ${url}/api/fabric/install.sh | sudo CEREBRO_URL=${url} ENROLL=${enroll.plaintext}${modeEnvSh} sh`,
-      installWindows: `${modeEnvPs}$env:CEREBRO_URL='${url}'; $env:ENROLL='${enroll.plaintext}'; iwr ${url}/api/fabric/install.ps1 -UseBasicParsing | iex`,
+      fresh,
+      installLinux: `curl -fsSL ${url}/api/fabric/install.sh | sudo CEREBRO_URL=${url} ENROLL=${token}${modeEnvSh} sh`,
+      installWindows: `${modeEnvPs}$env:CEREBRO_URL='${url}'; $env:ENROLL='${token}'; iwr ${url}/api/fabric/install.ps1 -UseBasicParsing | iex`,
     };
   }
 
@@ -1085,6 +1127,21 @@ export class FabricService implements OnModuleInit {
     const agent = await this.prisma.agent.findUnique({ where: { id } });
     if (!agent) throw new NotFoundException('Agent not found.');
 
+    // Never enrolled (install command made but never run, or cancelled): no
+    // software on any box can check in to ack an uninstall, so a tombstone would
+    // sit in "Removal pending" forever. Drop the row outright.
+    if (agent.status === 'pending' && !agent.credHash) {
+      await this.prisma.agent.delete({ where: { id } });
+      await this.audit.record({
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'fabric.agent.enroll_cancelled',
+        target: id,
+        meta: { name: agent.name },
+      });
+      return;
+    }
+
     // Remove any vault credentials attached to this agent's targets up front so
     // they don't outlive the agent as orphans (the tombstone can't use them).
     const withSecrets = await this.prisma.agentTarget.findMany({
@@ -1272,6 +1329,8 @@ export class FabricService implements OnModuleInit {
       connection: agentConnection(agent),
       pendingUninstallAt: agent.pendingUninstallAt?.toISOString() ?? null,
       pendingUninstallBy: agent.pendingUninstallBy,
+      enrolled: !!agent.credHash,
+      enrollExpiresAt: agent.enrollExpires?.toISOString() ?? null,
       targets: targets.map(
         (t): FabricTargetDto => ({
           id: t.id,

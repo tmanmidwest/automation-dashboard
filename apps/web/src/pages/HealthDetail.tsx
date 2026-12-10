@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Loader2, RefreshCw, Radio } from 'lucide-react';
+import { ArrowLeft, Loader2, RefreshCw, Radio, Wrench } from 'lucide-react';
 import type { HealthMachine, HealthRange, HealthRole, HealthSeries, HealthSettings } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { useAuth } from '@/auth/AuthContext';
@@ -16,6 +16,7 @@ import {
 import { useUpdatesLive } from '@/components/health/useUpdatesLive';
 import { DisksPanel } from '@/components/health/DisksPanel';
 import { connectionText } from '@/components/health/ConnectionChip';
+import { ReinstallDialog } from '@/components/fabric/InstallCommand';
 
 const RANGES: { key: HealthRange; label: string }[] = [
   { key: '1h', label: '1 hour' },
@@ -39,6 +40,7 @@ export function HealthDetail() {
   const { agentId = '' } = useParams();
   const { can } = useAuth();
   const [m, setM] = useState<HealthMachine | null>(null);
+  const [reinstall, setReinstall] = useState(false);
   const [settings, setSettings] = useState<HealthSettings | null>(null);
   const [series, setSeries] = useState<HealthSeries | null>(null);
   const [range, setRange] = useState<HealthRange>('24h');
@@ -106,11 +108,17 @@ export function HealthDetail() {
           <div className="flex items-center gap-2">
             <Button variant="ghost" onClick={() => history.back()}><ArrowLeft className="h-4 w-4" /> Back</Button>
             <Link to="/fabric"><Button variant="outline"><Radio className="h-4 w-4" /> Fabric</Button></Link>
+            {can('fabric:manage') && (
+              <Button variant="outline" onClick={() => setReinstall(true)} title="Get an install command to repair this agent in place, or a fresh install for a rebuilt machine">
+                <Wrench className="h-4 w-4" /> Reinstall agent
+              </Button>
+            )}
             <Button variant="outline" onClick={refreshNow} disabled={refreshing || !m.online}>
               <RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} /> Refresh now
             </Button>
           </div>
         } />
+      {reinstall && <ReinstallDialog agentId={agentId!} name={m.name} onClose={() => setReinstall(false)} />}
       {err && <div className="mb-4 text-sm rounded-md px-3 py-2 border border-destructive/40 bg-destructive/10 text-destructive">{err}</div>}
       {m.deferredTo && (
         <div className="mb-4 text-sm rounded-md px-3 py-2 border border-sky-500/40 bg-sky-500/10">
