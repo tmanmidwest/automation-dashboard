@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Globe, Loader2, Map as MapIcon, Plus, RefreshCw, Search, ShieldCheck, Undo2, X,
 } from 'lucide-react';
@@ -68,7 +68,17 @@ export function CoverageTab({ onCounts }: { onCounts?: (needs: number) => void }
   const [loading, setLoading] = useState(false);
   const [q, setQ] = useState('');
   const [openSec, setOpenSec] = useState<Record<string, boolean>>(() => Object.fromEntries(SECTIONS.map((s) => [s.id, s.open])));
-  const [selKey, setSelKey] = useState<string | null>(null);
+  // ?m=<key> (from Posture, Act Now, the map or the digest email) opens that machine's panel.
+  const [params, setParams] = useSearchParams();
+  const [selKey, setSelKeyRaw] = useState<string | null>(() => params.get('m'));
+  const setSelKey = (k: string | null) => {
+    setSelKeyRaw(k);
+    if (!k && params.get('m')) {
+      const next = new URLSearchParams(params);
+      next.delete('m');
+      setParams(next, { replace: true });
+    }
+  };
   const [enrollFor, setEnrollFor] = useState<CoverageMachine | null>(null);
   const [note, setNote] = useState<string | null>(null);
 

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle, ChevronRight, Crosshair, HelpCircle, Info, RefreshCw, Search, Share2, X,
 } from 'lucide-react';
-import type { TopologyGraph } from '@cerebro/shared';
+import type { TopoNode, TopologyGraph } from '@cerebro/shared';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { PageHeader } from '@/components/PageHeader';
@@ -273,6 +273,18 @@ export function ArchitectureMap() {
   );
 }
 
+/** Health → Coverage says this machine should have a Cerebro agent and has none (or it went quiet). */
+function NoAgentPill({ coverage }: { coverage: NonNullable<TopoNode['coverage']> }) {
+  const silent = coverage.state === 'agent_silent';
+  return (
+    <span title={silent ? 'Its Cerebro agent stopped reporting' : `No Cerebro agent${coverage.exposed ? ', and it is internet-facing' : ''}`}
+      className={cn('rounded-full border px-1.5 py-px text-[10px] font-medium whitespace-nowrap',
+        coverage.exposed && !silent ? 'border-red-500/50 bg-red-500/10 text-red-600 dark:text-red-300' : 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300')}>
+      {silent ? 'Agent quiet' : 'No agent'}
+    </span>
+  );
+}
+
 function Tile({ item, model, active, onClick, postureView }: { item: Item; model: TopoModel; active: boolean; onClick: () => void; postureView: boolean }) {
   const worst = model.worst(item.id);
   const top = postureView ? model.findingsFor(item.id)[0] : undefined;
@@ -292,7 +304,10 @@ function Tile({ item, model, active, onClick, postureView }: { item: Item; model
           <ChevronRight className={cn('h-4 w-4 text-muted-foreground transition-transform', active && 'rotate-90')} />
         </span>
       </span>
-      <span className="text-[12px] text-muted-foreground truncate w-full">{item.sub}</span>
+      <span className="flex items-center gap-2 w-full min-w-0">
+        <span className="text-[12px] text-muted-foreground truncate">{item.sub}</span>
+        {item.node?.coverage && <span className="ml-auto shrink-0"><NoAgentPill coverage={item.node.coverage} /></span>}
+      </span>
       {top ? <span className={cn('text-[12px] truncate w-full', top.severity === 'high' ? 'text-red-600 dark:text-red-400' : top.severity === 'medium' ? 'text-amber-700 dark:text-amber-300' : 'text-muted-foreground')}>{(() => { const n = model.affectedIn(item.id, top); return n && n < top.affected.length && /^\d+\s/.test(top.title) ? `${n} here · ${top.title.replace(/^\d+\s+/, '')}` : top.title; })()}</span>
         : <Chips chips={model.summary(item.id)} />}
     </button>
@@ -373,6 +388,11 @@ function OpenRow({ model, path, setPath, onMap, onChanged, onBlocked }: { model:
         <h3 className="text-base font-semibold">{item.label}</h3>
         <span className="text-sm text-muted-foreground">{item.node ? `${TYPE_LABEL[item.node.type]} · ` : ''}{item.sub}</span>
         <Chips chips={model.summary(current)} />
+        {item.node?.coverage && (
+          <Link to={`/health?tab=coverage&m=${encodeURIComponent(item.node.coverage.key)}`} className="hover:opacity-80" title="Open on Health → Coverage">
+            <NoAgentPill coverage={item.node.coverage} />
+          </Link>
+        )}
         <span className="ml-auto flex flex-wrap gap-2">
           {item.node && !leaf && (
             <Button size="sm" variant="outline" onClick={() => setDetails((d) => !d)} aria-pressed={details}><Info className="h-3.5 w-3.5" /> {details ? 'Hide details' : 'Details'}</Button>

@@ -12,6 +12,7 @@ import type { HibpBreach } from './hibp.service';
 import { buildImageFixes } from './image-fix';
 import { CandidateScanService } from './candidate-scan.service';
 import { KevService } from '../vuln-intel/kev.service';
+import { coverageFindings } from '../health/coverage.findings';
 import { buildFindings, ctDomains, npmNameGuards, sortFindings, eolProducts, productVersions, wanIps, type CtInput, type VersionCveInput } from './posture';
 import { PostureTrackingService } from './posture-tracking.service';
 import { OutsideInService } from './outside-in.service';
@@ -330,7 +331,7 @@ export class TopologyService {
             void this.candidates.refresh(graph.imageFixes, (id) => !!kevMap?.has(id.toUpperCase())).then((changed) => { if (changed) this.cache = null; }).catch(() => undefined);
           // Exposure paths use the findings for their hops; path combos become a finding too.
           graph.exposure = buildExposure(graph, graph.findings, npmNameGuards(input));
-          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture())]);
+          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture()), ...(await this.coveragePosture(graph))]);
           this.step('findings', 'done', `${graph.findings.length} finding${graph.findings.length === 1 ? '' : 's'}`);
         } catch (err) {
           graph.imageFixes = undefined;
@@ -373,6 +374,28 @@ export class TopologyService {
       // A Waypoint deferring to an agent on the same machine would repeat that machine's findings.
       const skip = this.sameBox.deferringIds();
       return osUpdateFindings(rows.filter((r) => !skip.has(r.agentId)).map((r) => ({ ...r, name: r.agent.name })));
+    } catch {
+      return []; // table missing before migration
+    }
+  }
+
+  /**
+   * Health → Coverage (docs/health-coverage.md): machines with no agent, or whose agent went
+   * quiet, become findings, and their map nodes get a "No agent" badge. Uses the rows the
+   * last coverage run stored (at most a few minutes old).
+   */
+  private async coveragePosture(graph: TopologyGraph) {
+    try {
+      const rows = await this.prisma.machineCoverage.findMany({
+        where: { state: { in: ['needs_agent', 'agent_silent'] } },
+        select: { key: true, label: true, state: true, decision: true, until: true, snapshot: true },
+      });
+      const { findings, nodes } = coverageFindings(rows, new Set(graph.nodes.map((n) => n.id)));
+      for (const n of graph.nodes) {
+        const c = nodes.get(n.id);
+        if (c) n.coverage = c;
+      }
+      return findings;
     } catch {
       return []; // table missing before migration
     }

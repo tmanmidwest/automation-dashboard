@@ -23,6 +23,8 @@ import { AgentRegistryService } from '../fabric/agent-registry.service';
 import { SameBoxService } from '../fabric/same-box.service';
 import { FabricService } from '../fabric/fabric.service';
 import { detectRole, normalizeRole } from './health-assess';
+import { NotificationsService } from '../notifications/notifications.service';
+import { coverageLink } from './coverage.findings';
 import { buildCoverage, summarize, type CoveragePrev, type CoverageRowOut } from './coverage.logic';
 
 const SETTINGS_KEY = 'coverage.settings';
@@ -52,6 +54,7 @@ export class CoverageService implements OnModuleInit {
     private readonly settings: SettingsService,
     private readonly audit: AuditService,
     private readonly logging: LoggingService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   onModuleInit(): void {
@@ -180,9 +183,43 @@ export class CoverageService implements OnModuleInit {
       }),
     ]);
     for (const c of changed.slice(0, 20)) void this.logging.info('coverage', c);
+    await this.announce(rows, prevByKey);
     this.builtAt = now;
     this.mapBuiltAt = peek.builtAt;
     this.note = null;
+  }
+
+  /**
+   * One digest row per machine that has just started needing an agent: a known row that
+   * moved into "should have an agent", or a new one whose first day ran out. Never on the
+   * first run, nor for machines you marked yourself.
+   */
+  private async announce(rows: CoverageRowOut[], prevByKey: Map<string, MachineCoverage>): Promise<void> {
+    for (const r of rows) {
+      if (r.state !== 'needs_agent' || r.inGrace || r.rule === 'you') continue;
+      const p = prevByKey.get(r.key);
+      if (!p) continue;
+      const wasGrace = !!(p.snapshot as { inGrace?: boolean } | null)?.inGrace;
+      if (p.state === 'needs_agent' && !wasGrace) continue;
+      await this.notifications
+        .dispatchAlert('health.coverage_new', {
+          title: `Should have an agent: ${r.label}`,
+          body: [
+            `${r.label} has no Cerebro agent. ${r.why}.`,
+            r.exposed ? 'It is reachable from the internet.' : null,
+            'Enroll it from Health → Coverage, or mark it as not needing one.',
+          ].filter(Boolean).join('\n'),
+          dedupeKey: `health.coverage_new:${r.key}`,
+          subject: r.key,
+          facts: [
+            ...(r.what ? [{ label: 'What', value: r.what }] : []),
+            ...(r.ips.length ? [{ label: 'IP', value: r.ips.join(', ') }] : []),
+            ...(r.network ? [{ label: 'Network', value: r.network }] : []),
+          ],
+          link: { label: 'Open Coverage', path: coverageLink(r.key) },
+        })
+        .catch(() => undefined);
+    }
   }
 
   /** What toMachine needs to fill in each row's agent and enroll status. */
