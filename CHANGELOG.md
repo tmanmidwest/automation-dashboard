@@ -50,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into Cerebro. Also: dedupe survives restarts (update alerts are sent once per version), "down"
   alerts wait 10 minutes and say nothing if it comes back, a burst guard rolls more than 5 alerts in
   10 minutes into one email, and quiet hours hold alerts for a roll-up instead of dropping them.
-  Migration 0078. See docs/notifications.md.
+  Migration 0080. See docs/notifications.md.
 - **MCP Gateway, part 6: `/mcp` joins the gateway** (docs/mcp-gateway.md). Cerebro's original MCP
   address now serves the built-in endpoint, so grants, the Activity log, rate limits and the
   confirm gate apply there too, and machine clients with a grant can use it. Everyone who had an
