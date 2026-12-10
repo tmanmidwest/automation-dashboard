@@ -202,6 +202,9 @@ export function buildCoverage(input: CoverageInput): CoverageRowOut[] {
     if (!SKIP_TYPES.has(n.type)) continue;
     const others = n.sources.filter((s) => s.connectorId !== 'fabric');
     if (!others.length) continue;
+    // A service address with no LAN IP or MAC (Nextcloud's public name, say) isn't a machine of
+    // its own: the map couldn't tie the name to the VM it runs on. The VM is listed on its own.
+    if (others.every((s) => !s.kind) && !macsOf(n.macs).length && !n.ips.some(isLan)) continue;
     const guest = others.find((s) => s.connectorId === 'proxmox' && (s.kind === 'qemu' || s.kind === 'lxc') && s.resourceId);
     const macs = macsOf(n.macs);
     const ips = n.ips.filter(isLan);
