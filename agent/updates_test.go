@@ -316,3 +316,12 @@ func TestParseWinCheckCVEs(t *testing.T) {
 		t.Fatalf("windows cves wrong: %+v %s", p, errMsg)
 	}
 }
+
+func TestHumanDelay(t *testing.T) {
+	cases := map[time.Duration]string{18 * time.Second: "18 seconds", 63 * time.Second: "a minute", 5 * time.Minute: "5 minutes"}
+	for d, want := range cases {
+		if got := humanDelay(d); got != want {
+			t.Errorf("humanDelay(%s) = %q, want %q", d, got, want)
+		}
+	}
+}

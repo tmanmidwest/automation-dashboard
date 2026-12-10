@@ -161,9 +161,9 @@ it is, with live timers in Cerebro's time zone:
 
 | Step | Shown as | How Cerebro knows |
 |---|---|---|
-| Restart scheduled | "Restarting at 9:42:10 PM · in 0:48" | The agent's result (agents up to 0.11 restart one minute after it). |
+| Restart scheduled | "Restarting at 9:42:10 PM · in 0:15" | The agent's result. Agent 0.12+ restarts 15 seconds after reporting (a minute on macOS, or where only `shutdown` is available) and sends the exact time; older agents restart a minute after it. |
 | Went offline | "Offline since 9:42:13 PM · 0:52 · usually back in about 1m 40s", with a bar | The agent's connection drops. For a machine Cerebro is restarting there's no 60-second reconnect grace, so this shows at once. "Usually" is the median of the machine's last 5 restarts. |
-| Back online | "Back at 9:43:55 PM after 1m 42s offline · checking…" | The agent reconnects. Cerebro asks it for an update check straight away. |
+| Back online | "Back at 9:43:55 PM after 1m 42s offline · checking…" | The agent reconnects (agent 0.12+ retries every 2 seconds for its first 3 minutes after a boot, and says when it booted, so a dropped connection isn't mistaken for the restart). Cerebro asks it for an update check straight away. |
 | Checked | "Restarted and checked" | That check comes in with no restart pending, and the agent's boot time is newer than the restart. |
 
 When it doesn't go to plan, the run says so:

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/shirou/gopsutil/v4/host"
 	"io"
 	"log"
 	"net"
@@ -37,7 +38,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const agentVersion = "0.11.0"
+const agentVersion = "0.12.0"
 
 // Connection-loop sentinels. errAgentGone means the broker positively reported
 // this agent was removed (HTTP 410) — we self-uninstall. errAuthRejected means
@@ -207,6 +208,12 @@ func agentMain(stop <-chan struct{}) {
 			// reconnect promptly.
 			authFails = 0
 			backoff = time.Second
+		case justBooted():
+			// Right after a boot (an update restart, say) the network may come up a
+			// few seconds after we start: keep trying every couple of seconds so
+			// Cerebro sees the machine back as soon as it can.
+			authFails = 0
+			backoff = 2 * time.Second
 		default:
 			// Never connected (transient dial failure) — exponential backoff to 30s.
 			authFails = 0
@@ -280,6 +287,7 @@ func run(cfg config, cred string, stop <-chan struct{}) (bool, error) {
 		"osVersion":    osVersion(),
 		"hostname":     hostname(),
 		"localIp":      localIP(),
+		"bootTime":     bootTimeSec(),
 		"mode":         cfg.Mode,
 		"targets":      targets,
 	})
@@ -1401,4 +1409,20 @@ func parseVer(s string) [3]int {
 		out[i] = n
 	}
 	return out
+}
+
+// bootTimeSec: when the machine booted (unix seconds; 0 if unknown). Sent in hello
+// so Cerebro can tell a real restart from a dropped connection.
+func bootTimeSec() uint64 {
+	bt, err := host.BootTime()
+	if err != nil {
+		return 0
+	}
+	return bt
+}
+
+// justBooted: the machine started less than 3 minutes ago.
+func justBooted() bool {
+	up, err := host.Uptime()
+	return err == nil && up < 180
 }

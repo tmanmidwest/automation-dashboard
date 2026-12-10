@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Linux: whichever package manager the distro uses. apt covers Debian, Ubuntu,
@@ -345,7 +346,23 @@ func (linuxUpdater) install(ctx context.Context, scope string, logf func(string)
 	return 0, &cmdError{msg: "No supported package manager found.", code: -1}
 }
 
+// rebootDelay: how long after reboot() the machine goes down (reported to Cerebro
+// as the restart time). systemd can do seconds; `shutdown` only whole minutes.
+func (linuxUpdater) rebootDelay() time.Duration {
+	if _, err := exec.LookPath("systemd-run"); err == nil {
+		return restartDelay
+	}
+	return time.Minute
+}
+
 func (linuxUpdater) reboot() error {
+	secs := fmt.Sprint(int(restartDelay.Seconds()))
+	if _, err := exec.LookPath("systemd-run"); err == nil {
+		// A delayed reboot so this agent can report first.
+		if err := exec.Command("systemd-run", "--on-active="+secs, "--timer-property=AccuracySec=1s", "systemctl", "reboot").Run(); err == nil {
+			return nil
+		}
+	}
 	if _, err := exec.LookPath("shutdown"); err == nil {
 		out, err := exec.Command("shutdown", "-r", "+1", "Cerebro: restarting to finish updates").CombinedOutput()
 		if err == nil {
@@ -354,14 +371,8 @@ func (linuxUpdater) reboot() error {
 		// busybox shutdown doesn't take +1; fall through.
 		_ = out
 	}
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		// systemd-run a delayed reboot so this agent can report first.
-		if err := exec.Command("systemd-run", "--on-active=60", "--timer-property=AccuracySec=1s", "systemctl", "reboot").Run(); err == nil {
-			return nil
-		}
-	}
 	if _, err := exec.LookPath("reboot"); err == nil {
-		return exec.Command("reboot", "-d", "60").Start()
+		return exec.Command("reboot", "-d", secs).Start()
 	}
 	return fmt.Errorf("no shutdown, systemctl or reboot command found")
 }

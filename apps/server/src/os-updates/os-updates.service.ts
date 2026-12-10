@@ -141,8 +141,8 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       log: (agentId, frame) => this.inOrder(agentId, () => this.onLog(agentId, frame)),
       result: (agentId, frame) => this.inOrder(agentId, () => this.onResult(agentId, frame)),
       expectsRestart: (agentId) => this.restartExpected.has(agentId),
-      connection: (agentId, up) =>
-        void this.inOrder(agentId, () => this.onConnection(agentId, up))
+      connection: (agentId, up, bootTimeSec) =>
+        void this.inOrder(agentId, () => this.onConnection(agentId, up, bootTimeSec))
           .catch((e) => this.logger.warn(`Restart tracking: ${e instanceof Error ? e.message : e}`))
           .finally(() => this.changed(agentId, up ? 'online' : 'offline')),
     });
@@ -362,7 +362,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The machine's control connection went down or came back. */
-  private async onConnection(agentId: string, up: boolean): Promise<void> {
+  private async onConnection(agentId: string, up: boolean, bootTimeSec?: number): Promise<void> {
     const now = new Date();
     const run = await this.prisma.agentUpdateRun.findFirst({
       where: {
@@ -381,7 +381,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       this.logger.log(`${run.agent.name} went offline for its restart (run ${run.id}).`);
       return;
     }
-    const next = onReconnect(run, now);
+    const next = onReconnect(run, now, bootTimeSec);
     if (next === 'blip') {
       // Dropped before the restart was even due (a proxy recycling the socket): keep waiting.
       await this.prisma.agentUpdateRun.update({ where: { id: run.id }, data: { restartPhase: 'scheduled', wentDownAt: null } });

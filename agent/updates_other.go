@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 type unsupportedUpdater struct{}
@@ -20,3 +21,5 @@ func (unsupportedUpdater) install(context.Context, string, func(string)) (int, e
 }
 
 func (unsupportedUpdater) reboot() error { return errors.New("not supported") }
+
+func (unsupportedUpdater) rebootDelay() time.Duration { return 0 }
