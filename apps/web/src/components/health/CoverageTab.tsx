@@ -17,6 +17,7 @@ import { Sheet } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 import { getAppTimeZone } from '@/lib/timezone';
 import { fmtAgo, osLabel } from './health-ui';
+import { InstallCommandBlock, ReinstallDialog, ReissueDialog } from '@/components/fabric/InstallCommand';
 
 const REFRESH_MS = 60_000;
 
@@ -80,6 +81,8 @@ export function CoverageTab({ onCounts }: { onCounts?: (needs: number) => void }
     }
   };
   const [enrollFor, setEnrollFor] = useState<CoverageMachine | null>(null);
+  const [reissueFor, setReissueFor] = useState<CoverageMachine | null>(null);
+  const [reinstallFor, setReinstallFor] = useState<CoverageMachine | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
   async function load(refresh = false) {
@@ -98,6 +101,19 @@ export function CoverageTab({ onCounts }: { onCounts?: (needs: number) => void }
   function replace(m: CoverageMachine) {
     setData((d) => d && { ...d, machines: d.machines.map((x) => (x.key === m.key ? m : x)) });
     void load();
+  }
+
+  /** Drop the never-used pending agent; the row goes back to needing one. */
+  async function cancelEnroll(m: CoverageMachine) {
+    if (!m.enrolling) return;
+    const msg = m.enrolling.installed
+      ? `Cancel the agent for ${m.label}? The installer already ran there, so the agent will remove itself the next time it connects.`
+      : `Cancel the agent for ${m.label}? Its install command stops working. You can enroll it again any time.`;
+    if (!window.confirm(msg)) return;
+    try {
+      await api.delete(`/api/fabric/agents/${encodeURIComponent(m.enrolling.agentId)}`);
+      await load(true);
+    } catch (e) { window.alert(e instanceof ApiError ? e.message : 'Cancel failed.'); }
   }
 
   async function decide(m: CoverageMachine, input: CoverageDecisionInput, msg: string) {
@@ -187,7 +203,14 @@ export function CoverageTab({ onCounts }: { onCounts?: (needs: number) => void }
 
       {sel && (
         <MachinePanel m={sel} manage={manage} onClose={() => setSelKey(null)} onEnroll={() => setEnrollFor(sel)}
+          onReissue={() => setReissueFor(sel)} onReinstall={() => setReinstallFor(sel)} onCancelEnroll={() => cancelEnroll(sel)}
           onDecide={(input, msg) => decide(sel, input, msg)} />
+      )}
+      {reissueFor?.enrolling && (
+        <ReissueDialog agentId={reissueFor.enrolling.agentId} name={reissueFor.label} onClose={() => { setReissueFor(null); void load(); }} />
+      )}
+      {reinstallFor?.agent && (
+        <ReinstallDialog agentId={reinstallFor.agent.id} name={reinstallFor.agent.name} onClose={() => setReinstallFor(null)} />
       )}
       {enrollFor && (
         <EnrollDialog m={enrollFor} onClose={() => setEnrollFor(null)} onDone={(m) => { replace(m); }} />
@@ -201,7 +224,9 @@ function Chips({ m }: { m: CoverageMachine }) {
     <div className="flex flex-wrap gap-1">
       {m.exposed && <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 text-amber-300 px-1.5 text-[11px]"><Globe className="h-3 w-3" /> Internet-facing</span>}
       {m.inGrace && <span className="rounded bg-sky-500/15 text-sky-300 px-1.5 text-[11px]" title="Newly seen. It counts once the grace period (24 hours by default) is over, giving you time to set it up.">New · not counted yet</span>}
-      {m.enrolling && <span className="inline-flex items-center gap-1 rounded bg-primary/15 text-primary px-1.5 text-[11px]"><Loader2 className="h-3 w-3 animate-spin" /> Waiting for the agent…</span>}
+      {m.enrolling && (m.enrolling.expired
+        ? <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 text-amber-300 px-1.5 text-[11px]" title="The install command was never used and has expired. Open the row to get a new one."><AlertTriangle className="h-3 w-3" /> Install command expired</span>
+        : <span className="inline-flex items-center gap-1 rounded bg-primary/15 text-primary px-1.5 text-[11px]"><Loader2 className="h-3 w-3 animate-spin" /> Waiting for the agent…</span>)}
       {m.evidence.slice(0, 4).map((e, i) => (
         <span key={i} className="rounded border border-border bg-background/50 px-1.5 text-[11px] text-muted-foreground" title={e.text}>{e.source}</span>
       ))}
@@ -254,8 +279,9 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-function MachinePanel({ m, manage, onClose, onEnroll, onDecide }: {
+function MachinePanel({ m, manage, onClose, onEnroll, onDecide, onReissue, onReinstall, onCancelEnroll }: {
   m: CoverageMachine; manage: boolean; onClose: () => void; onEnroll: () => void; onDecide: (input: CoverageDecisionInput, msg: string) => void;
+  onReissue: () => void; onReinstall: () => void; onCancelEnroll: () => void;
 }) {
   const navigate = useNavigate();
   const [reason, setReason] = useState<CoverageReason>('appliance');
@@ -295,8 +321,13 @@ function MachinePanel({ m, manage, onClose, onEnroll, onDecide }: {
             </div>
             {m.state === 'agent_silent' && (
               <p className="text-xs text-muted-foreground mt-2">
-                Open the agent to restart its service or re-run the installer. If the machine is gone, remove the agent from Fabric and this row goes away.
+                Restart its service, or use Reinstall agent to get a fresh install command. If the machine is gone, remove the agent from Fabric and this row goes away.
               </p>
+            )}
+            {manage && (
+              <Button size="sm" variant={m.state === 'agent_silent' ? 'default' : 'outline'} className="mt-2" onClick={onReinstall}>
+                <RefreshCw className="h-4 w-4" /> Reinstall agent
+              </Button>
             )}
           </div>
         )}
@@ -305,7 +336,7 @@ function MachinePanel({ m, manage, onClose, onEnroll, onDecide }: {
           <div className="space-y-3">
             <h3 className="text-xs uppercase tracking-wider text-muted-foreground">Decide</h3>
             {m.enrolling
-              ? <p className="text-sm flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Waiting for the agent to check in (enrolled {fmtWhen(m.enrolling.since)}).</p>
+              ? <WaitingBox e={m.enrolling} onReissue={onReissue} onCancel={onCancelEnroll} />
               : <Button className="w-full" onClick={onEnroll}><Plus className="h-4 w-4" /> Enroll this machine</Button>}
             {m.decision ? (
               <div className="rounded-lg border border-border bg-background/40 p-3 text-sm flex items-center justify-between gap-2">
@@ -338,6 +369,27 @@ function MachinePanel({ m, manage, onClose, onEnroll, onDecide }: {
   );
 }
 
+function WaitingBox({ e, onReissue, onCancel }: { e: NonNullable<CoverageMachine['enrolling']>; onReissue: () => void; onCancel: () => void }) {
+  return (
+    <div className={cn('rounded-lg border p-3 space-y-2', e.expired ? 'border-amber-500/40 bg-amber-500/10' : 'border-border bg-background/40')}>
+      {e.expired ? (
+        <p className="text-sm flex items-start gap-2 text-amber-200"><AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+          <span>The install command from {fmtWhen(e.since)} was never used and has expired{e.expiresAt ? ` (${fmtWhen(e.expiresAt)})` : ''}. Get a new one to try again.</span></p>
+      ) : e.installed ? (
+        <p className="text-sm flex items-start gap-2"><Loader2 className="h-4 w-4 mt-0.5 animate-spin shrink-0" />
+          <span>The installer ran, but the agent hasn&rsquo;t connected yet (since {fmtWhen(e.since)}). Check the installer&rsquo;s output on the machine, or run a new command.</span></p>
+      ) : (
+        <p className="text-sm flex items-start gap-2"><Loader2 className="h-4 w-4 mt-0.5 animate-spin shrink-0" />
+          <span>Waiting for the agent to check in (command made {fmtWhen(e.since)}{e.expiresAt ? `, works until ${fmtWhen(e.expiresAt)}` : ''}).</span></p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant={e.expired ? 'default' : 'outline'} onClick={onReissue}><Copy className="h-4 w-4" /> Show install command again</Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}><X className="h-4 w-4" /> Cancel enrollment</Button>
+      </div>
+    </div>
+  );
+}
+
 function CopyBtn({ text }: { text: string }) {
   const [done, setDone] = useState(false);
   return (
@@ -362,7 +414,6 @@ function EnrollDialog({ m, onClose, onDone }: { m: CoverageMachine; onClose: () 
       onDone(r.machine);
     } catch (e) { setErr(e instanceof ApiError ? e.message : 'Enroll failed.'); } finally { setBusy(false); }
   }
-  const cmd = res ? (os === 'windows' ? res.installWindows : res.installLinux) : '';
   const ip = m.ips[0];
   return (
     <Dialog open onClose={onClose} size="lg" title={`Enroll ${m.label}`}
@@ -388,15 +439,9 @@ function EnrollDialog({ m, onClose, onDone }: { m: CoverageMachine; onClose: () 
           </>
         ) : (
           <>
-            <div>
-              <Label>Install command ({os === 'windows' ? 'Windows PowerShell (admin)' : 'Linux / macOS (sudo)'})</Label>
-              <div className="mt-1 flex items-start gap-2 rounded-md border border-input bg-background/60 p-2">
-                <code className="flex-1 text-xs break-all font-mono">{cmd}</code>
-                <CopyBtn text={cmd} />
-              </div>
-              {ip && os !== 'windows' && <p className="text-xs text-muted-foreground mt-1">For example: <code className="font-mono">ssh {ip}</code>, then paste it.</p>}
-            </div>
-            <p className="text-sm text-muted-foreground">This row shows &ldquo;Waiting for the agent&hellip;&rdquo; and turns Covered as soon as the agent checks in.</p>
+            <InstallCommandBlock enrollment={res}
+              hint={ip && os !== 'windows' ? <p className="text-xs text-muted-foreground mt-1">For example: <code className="font-mono">ssh {ip}</code>, then paste it.</p> : undefined} />
+            <p className="text-sm text-muted-foreground">This row shows &ldquo;Waiting for the agent&hellip;&rdquo; and turns Covered as soon as the agent checks in. If you need the command again, open the row and use &ldquo;Show install command again&rdquo;.</p>
           </>
         )}
       </div>

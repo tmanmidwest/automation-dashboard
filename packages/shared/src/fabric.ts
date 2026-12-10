@@ -134,6 +134,10 @@ export interface FabricAgentDto {
   pendingUninstallAt?: string | null;
   /** Email of the user who requested removal. */
   pendingUninstallBy?: string | null;
+  /** True once the box has exchanged a token for its credential (it has run the installer). */
+  enrolled?: boolean;
+  /** When the current install command's token stops working (ISO), or null if none is outstanding. */
+  enrollExpiresAt?: string | null;
   targets: FabricTargetDto[];
 }
 
@@ -217,6 +221,8 @@ export interface FabricEnrollmentDto {
   enrollExpiresAt: string; // ISO
   /** Cerebro base URL the agent should dial. */
   url: string;
+  /** True for a "fresh install" command: the installer drops the box's saved credential first. */
+  fresh?: boolean;
   /** Copy-paste install one-liners. */
   installLinux: string;
   installWindows: string;

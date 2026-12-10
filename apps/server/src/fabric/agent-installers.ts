@@ -73,8 +73,14 @@ command -v curl >/dev/null 2>&1 || { echo "curl is required but not installed. I
 # A saved credential means this box already enrolled. The agent will reuse it and
 # IGNORE the ENROLL token below — so a fresh token won't take effect until the old
 # credential is removed. Flag it so a stale enrollment isn't a silent mystery.
+# CEREBRO_REENROLL=1 (Cerebro's "Reinstall → fresh install" command) drops it first
+# so the new token is used and this box takes over the agent record.
+if [ "\${CEREBRO_REENROLL:-}" = "1" ] && [ -f "$CFG/credential" ]; then
+  echo "Fresh install requested: removing this box's saved credential so it enrolls with the new token."
+  rm -f "$CFG/credential"
+fi
 if [ -f "$CFG/credential" ]; then
-  echo "Note: $DISPLAY is already enrolled on this box ($CFG/credential); reusing the saved credential (the ENROLL token is ignored). To force a clean re-enrollment, stop the service and 'rm -rf $CFG' first."
+  echo "Note: $DISPLAY is already enrolled on this box ($CFG/credential); reusing the saved credential (the ENROLL token is ignored). This repairs/updates the install in place. For a clean re-enrollment use Cerebro's Reinstall → Fresh install command."
 fi
 
 echo "Downloading cerebro-agent ($OS/$GOARCH) for $DISPLAY..."
@@ -371,6 +377,17 @@ $display = if ($mode -eq 'waypoint') { 'Cerebro Waypoint' } else { 'Cerebro Fabr
 $dir = Join-Path $env:ProgramData $name
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $bin = Join-Path $dir 'cerebro-agent.exe'
+
+# A saved credential means this box already enrolled; the agent reuses it and
+# ignores ENROLL (repair/update in place). CEREBRO_REENROLL=1 (Cerebro's
+# "Reinstall -> Fresh install" command) drops it so the new token is used.
+$credFile = Join-Path $dir 'credential'
+if ($env:CEREBRO_REENROLL -eq '1' -and (Test-Path $credFile)) {
+  Write-Host 'Fresh install requested: removing the saved credential so this box enrolls with the new token.'
+  Remove-Item -Force $credFile
+} elseif (Test-Path $credFile) {
+  Write-Host 'Note: already enrolled on this box; reusing the saved credential (ENROLL is ignored). This repairs/updates the install in place.'
+}
 
 # On a re-install the exe is locked by the running service — stop it first so the
 # download can overwrite it, otherwise Invoke-WebRequest fails with a sharing violation.

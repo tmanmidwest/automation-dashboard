@@ -195,6 +195,23 @@ pre-build design record; where they differ, this section wins.
   → 0.3.4 (host certs) → **0.3.5 (local IP)**.
 - RBAC: `fabric:read` + `fabric:connect` are grantable token scopes; `fabric:manage` is session-only.
 
+## Reinstalling an agent
+
+`POST /api/fabric/agents/:id/enrollment` `{ fresh? }` (`fabric:manage`) mints a new one-time
+install command for an **existing** agent record. The UI offers it as "Show install command
+again" on a pending agent (Fabric copy icon, Health → Coverage panel) and "Reinstall agent" on an
+enrolled one (Fabric, Health machine page, Coverage panel). Nothing changes until the command runs.
+
+- **Repair or update in place** (`fresh: false`). The box keeps its saved credential; the
+  installer re-downloads the binary and restarts the service, ignoring the token.
+- **Fresh install** (`fresh: true`, adds `CEREBRO_REENROLL=1`). The installer deletes the box's
+  saved credential, so the agent enrolls with the new token **as the same record** (history,
+  routes, settings kept). The exchange replaces the record's credential and drops any live
+  connection still using the old one (audit `fabric.agent.reenrolled`).
+
+Revoked or removal-pending agents are refused. Removing a pending agent that never enrolled
+deletes the row at once instead of waiting for an uninstall ack that can never come.
+
 ## Why this is a top-level module, not a connector
 
 A connector integrates a *third-party* system's API. Fabric is **Cerebro's own overlay network** —
