@@ -138,6 +138,8 @@ const DEPENDS_ROLES: [RegExp, CoverageKind, string][] = [
 
 /** UniFi / guessed device types that look like a computer that could run the agent. */
 const COMPUTER_TYPE = /computer|desktop|laptop|notebook|workstation|raspberry|single board|motherboard|thin client|virtual machine|server|mac ?mini|imac|macbook/i;
+/** Names that say it's a phone or tablet, even when UniFi's fingerprint says "Desktop/Laptop". */
+const NEVER_NAME = /tablet|ipad|iphone|phone|pixel|galaxy|kindle/i;
 /** Types that never run the agent, even when a name says "computer". */
 const NEVER_TYPE = /nas\b|storage|phone|tablet|handheld|tv|set-top|streaming|camera|doorbell|speaker|audio|printer|peripheral|console|watch|thermostat|lighting|bulb|plug|socket|outlet|hvac|air condition|appliance|vacuum|garage|coffee|security system|smart device|smart home|iot|ubiquiti|unifi|switch|access point|voip/i;
 
@@ -350,10 +352,12 @@ export function buildCoverage(input: CoverageInput): CoverageRowOut[] {
       state = 'not_needed'; rule = `appliance:${appliance}`; why = `Likely appliance (${appliance})`;
     } else if (isExposed && COMPUTER_TYPE.test(deviceType ?? '') && !NEVER_TYPE.test(deviceType ?? '')) {
       state = 'needs_agent'; rule = 'exposed'; why = 'Reachable from the internet';
-    } else if (n.macs.length && !c.macs.length) {
-      state = 'not_needed'; rule = 'private-mac'; why = 'Private (randomized) MAC: a phone, tablet or laptop';
-    } else if (deviceType && COMPUTER_TYPE.test(deviceType) && !NEVER_TYPE.test(deviceType)) {
+    } else if (deviceType && COMPUTER_TYPE.test(deviceType) && !NEVER_TYPE.test(deviceType) && !NEVER_NAME.test(n.label)) {
+      // Before the private-MAC rule: a laptop on its private Wi-Fi address (macOS, iOS and
+      // Windows do this by default) is still a laptop, and laptops are worth a look.
       state = 'review'; rule = `type:${deviceType}`; why = `Looks like a computer (${deviceType})`;
+    } else if (n.macs.length && !c.macs.length) {
+      state = 'not_needed'; rule = 'private-mac'; why = 'Private (randomized) MAC: likely a phone or tablet';
     } else if (isExposed) {
       state = 'review'; rule = 'exposed'; why = 'Reachable from the internet';
     } else {
