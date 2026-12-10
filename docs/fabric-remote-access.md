@@ -362,7 +362,7 @@ every byte of every Fabric session, so it must be TLS. The agent picks its schem
 Cerebro itself listens on plain HTTP (port 3000); TLS normally ends at the tunnel or reverse proxy in
 front of it (Cloudflare tunnel, NPM, Traefik).
 
-**What enforces it (agent 0.13.0, migration `0082_agent_transport`):**
+**What enforces it (agent 0.14.0, migration `0082_agent_transport`):**
 
 - **Installers** (`install.sh`, `install.ps1`) refuse an `http://` `CEREBRO_URL` unless it is
   localhost or `CEREBRO_ALLOW_INSECURE=1` is set.

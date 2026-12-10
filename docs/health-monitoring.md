@@ -15,7 +15,7 @@ machine, use **Fabric → Add machine**.
 | --- | --- | --- |
 | CPU | Average and peak % over each report window, load 1/5/15 (Linux/macOS) | Peak comes from ~10 s sub-samples, so short spikes show up |
 | Memory | Used % (total − available, so cache counts as free), swap used % | |
-| Filesystems | Used %, free, size, filesystem type, device, inodes % (Linux) | Virtual filesystems (tmpfs, overlay, snap, Docker layers, macOS system volumes) are skipped. Bind mounts of one device are listed once |
+| Filesystems | Used %, free, size, filesystem type, device, inodes % (Linux), read-only flag and kind (agent 0.14+) | Pseudo filesystems (tmpfs, overlay, snap, Docker layers, macOS system helper volumes) are skipped. Bind mounts of one device are listed once. See [Disks](#disks) |
 | Disk I/O | Read and write bytes/s across physical disks | Partitions and stacked devices aren't double-counted |
 | Network | Download and upload across real interfaces | Loopback, Docker, veth and VPN tunnels are skipped |
 | Uptime, processes | Seconds since boot and process count | |
@@ -44,7 +44,7 @@ Each machine gets a status and a 0–100 score: 100, minus 40 per critical issue
 
 | Issue | Default | Severity |
 | --- | --- | --- |
-| Filesystem full | ≥ 85% warning, ≥ 95% critical | Warning / Critical |
+| Filesystem full (watched disks only) | ≥ 85% warning, ≥ 95% critical | Warning / Critical |
 | Inodes | ≥ 90% warning, ≥ 98% critical (Linux) | Warning / Critical |
 | Memory | Above 90% (warning) or 97% (critical) for 15 min straight | Warning / Critical |
 | CPU | Above 95% for 15 min straight | Warning |
@@ -112,6 +112,27 @@ hidden. To stop it, set `CEREBRO_OS_UPDATES=off` in the Waypoint's `config.env`.
 
 Routing, severity and channels are set in **Settings → Notifications** like any other alert.
 
+## Disks
+
+Every disk the agent reports shows on the machine page, but only **watched** disks count toward
+the score, the fleet row's Disks column, the stored disk % history and `health.disk` alerts. Each
+disk has a kind:
+
+| Kind | What | Watched by default |
+| --- | --- | --- |
+| Main | The disk the OS lives on: `/`, macOS `/System/Volumes/Data`, Windows system drive | Yes |
+| Extra | Any other writable local disk (data disks, `/home`, USB drives, `D:`) | Yes |
+| Network | NAS shares: CIFS/SMB/NFS/AFP mounts, Windows network drives | No (the space belongs to the NAS) |
+| Virtual | Read-only volumes, disk images, loop devices, macOS cryptex mounts (Xcode iOS Simulator runtimes under `/private/var/run/com.apple.security.cryptexd/mnt/…`), CoreSimulator volumes | No (full by design) |
+
+Agent 0.14+ sends the kind and a read-only flag. For older agents the server guesses from mount,
+filesystem and device (`classifyDisk` in `packages/shared/src/health.ts`); it can't see the
+read-only flag, so a mounted `.dmg` under `/Volumes` counts as Extra until the agent updates.
+
+On the machine page each disk has **Ignore** (stop scoring and alerting) or **Watch** (alert on a
+Network or Virtual disk), saved on the server per machine and mount. Ignoring a disk with an open
+alert closes it without a "Recovered" email. Every choice is listed in Health settings with an Undo.
+
 ## API
 
 All endpoints are under `/api/machine-health`. `/api/health` is the container liveness probe and is
@@ -125,6 +146,8 @@ not part of this API.
 | PATCH | `/api/machine-health/:agentId` `{ "role": "server" \| "workstation" \| null }` | `fabric:manage` |
 | POST | `/api/machine-health/:agentId/refresh` | `fabric:read` |
 | GET / PUT | `/api/machine-health/settings` | read `fabric:read`, write `fabric:manage` |
+| PUT | `/api/machine-health/:agentId/disks` `{ "mount": "…", "mode": "ignore" \| "watch" \| null }` | `fabric:manage` |
+| GET | `/api/machine-health/disk-overrides` | `fabric:read` |
 
 ## Protocol
 

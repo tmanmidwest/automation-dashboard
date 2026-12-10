@@ -100,7 +100,7 @@ export interface AgentConnectionDto {
   via: string | null;
   /** Address Cerebro saw the connection come from (the tunnel/proxy host when proxied). */
   peer: string | null;
-  /** Scheme of the agent's own CEREBRO_URL (agent 0.13+). */
+  /** Scheme of the agent's own CEREBRO_URL (agent 0.14+). */
   urlScheme: string | null;
   at: string | null;
 }
@@ -248,7 +248,7 @@ export interface FabricHelloFrame {
   targets: Array<{ kind: FabricTargetKind; host: string; port: number; label?: string }>;
   /** When the machine booted, unix seconds (agent 0.12+). Tells a real restart from a dropped connection. */
   bootTime?: number;
-  /** Scheme of the agent's configured CEREBRO_URL: "https" (dials wss://) or "http" (plaintext ws://). Agent 0.13+. */
+  /** Scheme of the agent's configured CEREBRO_URL: "https" (dials wss://) or "http" (plaintext ws://). Agent 0.14+. */
   urlScheme?: 'https' | 'http' | '';
 }
 
@@ -537,7 +537,7 @@ export const FABRIC_STREAM_HEADER_BYTES = 4;
 /** Latest agent version the broker serves. **Keep in sync with `agentVersion`
  * in agent/main.go** — the broker sends this in hello-ack and an older agent
  * self-updates from `/api/fabric/agent/binary`. */
-export const FABRIC_AGENT_VERSION = '0.13.0';
+export const FABRIC_AGENT_VERSION = '0.14.0';
 
 /** Default cadence/liveness constants, shared so agent and broker agree. */
 export const FABRIC_HEARTBEAT_MS = 15_000;

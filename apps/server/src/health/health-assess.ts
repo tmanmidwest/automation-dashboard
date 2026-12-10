@@ -1,3 +1,4 @@
+import { DISK_KINDS, type DiskKind } from '@cerebro/shared';
 import type {
   HealthAvailability,
   HealthInventory,
@@ -131,7 +132,10 @@ export function assess(i: AssessInput): Assessment {
     issues.push({ key: 'stale', severity: 'warning', message: `No health report for ${fmtDuration(ageSec)}` });
   }
 
+  // Only disks Health watches (main/extra, or ones you chose to watch) count: a read-only
+  // simulator image or a NAS share at 97% is shown on the page but never scores or alerts.
   for (const d of i.latest.disks ?? []) {
+    if (d.watched === false) continue;
     const free = Math.max(0, d.totalBytes - d.usedBytes);
     if (d.pct >= t.diskCritPct) {
       issues.push({ key: 'disk', severity: 'critical', subject: d.mount, message: `${d.mount} is ${Math.round(d.pct)}% full (${fmtBytes(free)} free)` });
@@ -207,6 +211,8 @@ export function sanitizeSample(raw: unknown): HealthSample | null {
           usedBytes: num(x.usedBytes) ?? 0,
           pct: p,
           inodesPct: pct(x.inodesPct),
+          kind: DISK_KINDS.includes(x.kind as DiskKind) ? (x.kind as DiskKind) : undefined,
+          readOnly: x.readOnly === true ? true : undefined,
         }];
       })
     : undefined;
@@ -259,8 +265,8 @@ export function sanitizeInventory(raw: unknown): HealthInventory | null {
   };
 }
 
-/** Fullest filesystem's used %, for the flat sample row. */
+/** Fullest watched filesystem's used %, for the flat sample row (disks already annotated). */
 export function worstDiskPct(s: HealthSample): number | null {
-  const ds = s.disks ?? [];
+  const ds = (s.disks ?? []).filter((d) => d.watched !== false);
   return ds.length ? Math.max(...ds.map((d) => d.pct)) : null;
 }

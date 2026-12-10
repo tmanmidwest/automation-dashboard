@@ -102,6 +102,9 @@ export class HealthAlertsService implements OnModuleInit {
         this.open.delete(k);
         changed = true;
         const [, key, subject] = k.split('|');
+        // You ignored this disk (or it's now known to be a simulator image / NAS share):
+        // close the alert without a "Recovered" email — nothing recovered.
+        if ((key === 'disk' || key === 'inodes') && subject && m.unwatchedMounts.has(subject)) continue;
         const what = key === 'disk' || key === 'inodes' ? `${subject || 'Disk'} usage` : key === 'memory' ? 'Memory' : 'CPU';
         await this.notifications
           .dispatchAlert('health.recovered', {

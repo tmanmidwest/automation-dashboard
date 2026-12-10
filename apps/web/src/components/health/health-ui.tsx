@@ -1,4 +1,4 @@
-import type { HealthAvailability, HealthMachine, HealthRole, HealthStatus } from '@cerebro/shared';
+import type { DiskKind, HealthAvailability, HealthDisk, HealthMachine, HealthRole, HealthStatus } from '@cerebro/shared';
 import { Laptop, Server } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -42,10 +42,10 @@ export function pctTone(pct: number | null | undefined, warn = 85, crit = 95): s
   return 'bg-emerald-400';
 }
 
-export function PctBar({ pct, warn, crit, className }: { pct: number | null | undefined; warn?: number; crit?: number; className?: string }) {
+export function PctBar({ pct, warn, crit, className, muted }: { pct: number | null | undefined; warn?: number; crit?: number; className?: string; muted?: boolean }) {
   return (
     <div className={cn('h-1.5 w-full rounded-full bg-muted overflow-hidden', className)}>
-      <div className={cn('h-full rounded-full transition-all', pctTone(pct, warn, crit))} style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }} />
+      <div className={cn('h-full rounded-full transition-all', muted ? 'bg-muted-foreground/40' : pctTone(pct, warn, crit))} style={{ width: `${Math.min(100, Math.max(0, pct ?? 0))}%` }} />
     </div>
   );
 }
@@ -95,9 +95,55 @@ export function fmtAgo(iso: string | null | undefined): string {
   return `${fmtDuration(s)} ago`;
 }
 
+/** Disks Health watches (main/extra, or ones you chose to watch) — what scores and alerts. */
+export function watchedDisks(m: HealthMachine): HealthDisk[] {
+  return (m.latest?.disks ?? []).filter((d) => d.watched !== false);
+}
+
+/** The fullest watched disk — a simulator image or NAS share never shows here. */
 export function worstDisk(m: HealthMachine) {
-  const ds = m.latest?.disks ?? [];
+  const ds = watchedDisks(m);
   return ds.length ? ds.reduce((a, b) => (b.pct > a.pct ? b : a)) : null;
+}
+
+export const DISK_KIND_LABEL: Record<DiskKind, string> = {
+  main: 'Main',
+  extra: 'Extra',
+  network: 'Network',
+  virtual: 'Virtual',
+};
+
+/** Why a disk has its kind, in plain words (the row's "Why?" tooltip). */
+export function diskKindReason(d: HealthDisk): string {
+  switch (d.kind) {
+    case 'main': return 'The disk the operating system lives on.';
+    case 'extra': return 'Another writable disk on this machine.';
+    case 'network': return 'A share from another machine (NAS). Its space belongs to that machine, so it doesn\'t alert here unless you watch it.';
+    case 'virtual': return d.readOnly
+      ? 'Mounted read-only (a disk image, simulator runtime or system volume). It can\'t fill up, so it never alerts.'
+      : 'A disk image or system volume (for example an Xcode simulator runtime). Full by design, so it never alerts.';
+    default: return '';
+  }
+}
+
+/** "3 disks · 1 high" chip for the fleet row: counts watched disks only, lists all on hover. */
+export function DiskCountChip({ m, warn }: { m: HealthMachine; warn?: number }) {
+  const all = m.latest?.disks ?? [];
+  const watched = all.filter((d) => d.watched !== false);
+  if (!all.length) return null;
+  const high = warn != null ? watched.filter((d) => d.pct >= warn).length : 0;
+  const hidden = all.length - watched.length;
+  const title = [...all]
+    .sort((a, b) => Number(b.watched !== false) - Number(a.watched !== false) || b.pct - a.pct)
+    .map((d) => `${d.mount}  ${Math.round(d.pct)}%${d.watched === false ? `  (${d.override === 'ignore' ? 'ignored' : (d.kind ?? 'not watched')})` : ''}`)
+    .join('\n');
+  return (
+    <span className="text-[11px] text-muted-foreground whitespace-nowrap" title={title}>
+      {watched.length} disk{watched.length === 1 ? '' : 's'}
+      {high > 1 && <span className="text-amber-400"> · {high} high</span>}
+      {hidden > 0 && <span> · {hidden} not watched</span>}
+    </span>
+  );
 }
 
 /** "Online 31h · offline 137h" style summary for one window. */

@@ -1152,6 +1152,7 @@ model Agent {
   healthRollups AgentHealthRollup[]
   updateStatus  AgentUpdateStatus?
   updateRuns    AgentUpdateRun[]
+  diskOverrides AgentDiskOverride[]
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,6 +1173,23 @@ model AgentHealth {
   /// Detected role: "server" | "workstation" (battery or desktop OS ⇒ workstation).
   autoRole    String?
   updatedAt   DateTime  @updatedAt
+}
+
+/// Your per-disk choice on a machine: "ignore" (never scores or alerts) or "watch"
+/// (alerts on a disk its kind wouldn't, e.g. a NAS share). docs/health-monitoring.md → Disks.
+model AgentDiskOverride {
+  id         String   @id @default(cuid())
+  agent      Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  agentId    String
+  mount      String
+  /// "ignore" | "watch"
+  mode       String
+  /// Disk size when the choice was made, so the page can flag a swapped disk.
+  totalBytes BigInt?
+  createdBy  String?
+  createdAt  DateTime @default(now())
+
+  @@unique([agentId, mount])
 }
 
 /// One raw health sample (default every 30 s). Kept ~2 days; rolled up below.

@@ -9,7 +9,7 @@ import type { PostureFinding } from '@cerebro/shared';
  * agent used via `CF-Visitor` / `X-Forwarded-Proto`. A connection with neither header
  * came straight to Cerebro's port, so it's plaintext unless the socket itself is TLS.
  *
- * The agent (0.13+) also reports the scheme of its own CEREBRO_URL. Either signal
+ * The agent (0.14+) also reports the scheme of its own CEREBRO_URL. Either signal
  * saying "http" makes the connection count as unencrypted.
  */
 

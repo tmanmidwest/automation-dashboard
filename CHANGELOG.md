@@ -7,9 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Health disks: every disk shown, only real ones alert** (docs/health-monitoring.md, "Disks";
+  migration 0083; agent 0.14.0). Disks are sorted into Main / Extra / Network / Virtual; only Main
+  and Extra (or disks you choose to Watch) score, drive the fleet row and send `health.disk`
+  alerts. macOS cryptex mounts (Xcode iOS Simulator runtimes), disk images and read-only volumes
+  no longer alert. New per-disk Ignore / Watch on the machine page, listed with Undo in Health
+  settings. The fleet column is now **Disks** (fullest watched disk + count chip) and the machine
+  page has a grouped Disks panel.
+
 ### Security
 - **Agents must connect encrypted** (docs/fabric-remote-access.md, "Encrypted connection"; agent
-  0.13.0, migration 0082). Installers and new enrollments refuse a plain `http://` Cerebro URL
+  0.14.0, migration 0082). Installers and new enrollments refuse a plain `http://` Cerebro URL
   unless `CEREBRO_ALLOW_INSECURE=1`; already-enrolled agents keep working but warn. Cerebro now
   records whether each agent's connection was encrypted (from the tunnel/proxy headers and the
   agent's own URL scheme) and shows an **Unencrypted** chip on Health and Fabric, a Connection line

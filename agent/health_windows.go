@@ -3,6 +3,8 @@
 package main
 
 import (
+	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -29,4 +31,22 @@ func hasBattery() bool {
 		return false
 	}
 	return s.BatteryFlag != 128 && s.BatteryFlag != 255
+}
+
+// isRemoteDrive: a mapped network drive (DRIVE_REMOTE), e.g. a NAS share on Z:.
+func isRemoteDrive(mount string) bool {
+	root := strings.TrimRight(mount, `\`) + `\`
+	p, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return false
+	}
+	return windows.GetDriveType(p) == windows.DRIVE_REMOTE
+}
+
+// systemDrive is where Windows lives ("C:" on most machines).
+func systemDrive() string {
+	if d := os.Getenv("SystemDrive"); d != "" {
+		return strings.ToUpper(strings.TrimRight(d, `\`))
+	}
+	return "C:"
 }
