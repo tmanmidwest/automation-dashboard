@@ -19,9 +19,13 @@ export class EmailChannel implements NotificationChannel {
       severity: sev,
       source: msg.source,
       link: msg.link ?? null,
+      facts: msg.facts,
+      chips: msg.chips,
     });
     const link = msg.link && process.env.APP_URL ? `\n\n${msg.link.label}: ${process.env.APP_URL.replace(/\/$/, '')}${msg.link.path}` : '';
-    await this.mail.send(recipients.join(', '), `[Cerebro · ${sev}] ${msg.title}`, html, `${msg.title}\n\n${msg.body}${link}`);
+    const facts = (msg.facts ?? []).map((f) => `${f.label}: ${f.value}`).join('\n');
+    const chips = msg.chips?.length ? `\n${msg.chips.join(', ')}` : '';
+    await this.mail.send(recipients.join(', '), `[Cerebro · ${sev}] ${msg.title}`, html, `${msg.title}\n\n${msg.body}${facts ? `\n\n${facts}` : ''}${chips}${link}`);
   }
 
   /** A pre-rendered email (the morning digest). */

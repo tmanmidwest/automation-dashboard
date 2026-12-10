@@ -946,6 +946,8 @@ model NotificationLog {
   releasedAt  DateTime?
   /// What the alert is about (connector, monitor, stack…), so the digest can pair a failure with its recovery.
   subject     String?
+  /// Structured detail for email: { facts, chips, link }.
+  extra       Json?
   createdAt   DateTime @default(now())
 
   @@index([createdAt])

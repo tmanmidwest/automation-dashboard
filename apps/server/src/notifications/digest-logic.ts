@@ -4,7 +4,7 @@
  * email-templates.ts draws it.
  */
 import { severityRank } from '@cerebro/shared';
-import type { AlertTypeDef, NotificationSeverity } from '@cerebro/shared';
+import type { AlertFact, AlertTypeDef, NotificationSeverity } from '@cerebro/shared';
 
 export type DigestSection = 'needs' | 'updates' | 'fyi';
 
@@ -19,6 +19,8 @@ export interface DigestRow {
   createdAt: Date;
   /** Already emailed right away; the digest only recaps it. */
   wentOut: boolean;
+  /** Structured detail the emitter gave: facts, chips, a link of its own. */
+  extra?: { facts?: AlertFact[]; chips?: string[]; link?: DigestLink | null } | null;
 }
 
 export interface DigestLink {
@@ -38,6 +40,10 @@ export interface DigestItem {
   lines: string[];
   /** For collapsed groups: the names, e.g. stacks that backed up. */
   names: string[];
+  /** Label/value rows (Image, Current → new, CVEs). */
+  facts: AlertFact[];
+  /** Hosts or stacks it applies to. */
+  chips: string[];
   link: DigestLink | null;
   at: Date;
 }
@@ -169,7 +175,9 @@ export function buildDigest(rows: DigestRow[], defs: AlertTypeDef[], now: Date =
       tag,
       lines: bodyLines((resolved ? last : downs[downs.length - 1]).body, 2),
       names: [],
-      link: linkFor(base, firstDown.connectorId, firstDown.subject),
+      facts: resolved ? [] : (downs[downs.length - 1].extra?.facts ?? []),
+      chips: [],
+      link: firstDown.extra?.link ?? linkFor(base, firstDown.connectorId, firstDown.subject),
       at: last.createdAt,
     });
   }
@@ -181,6 +189,7 @@ export function buildDigest(rows: DigestRow[], defs: AlertTypeDef[], now: Date =
     same.set(k, [...(same.get(k) ?? []), r]);
   }
   const fyiByType = new Map<string, DigestItem[]>();
+  const updByType = new Map<string, DigestItem[]>();
   for (const group of same.values()) {
     const latest = group[group.length - 1];
     const def = byKey.get(latest.alertKey);
@@ -192,13 +201,39 @@ export function buildDigest(rows: DigestRow[], defs: AlertTypeDef[], now: Date =
       severity: worst(group),
       count: n,
       tag: n > 1 ? `${n}×` : latest.wentOut && section === 'needs' ? `Emailed ${clockTime(latest.createdAt)}` : null,
-      lines: bodyLines(latest.body),
+      lines: latest.extra?.facts?.length ? [] : bodyLines(latest.body),
       names: [],
-      link: linkFor(latest.alertKey, latest.connectorId, latest.subject),
+      facts: latest.extra?.facts ?? [],
+      chips: [...new Set(group.flatMap((r) => r.extra?.chips ?? []))],
+      link: latest.extra?.link ?? linkFor(latest.alertKey, latest.connectorId, latest.subject),
       at: latest.createdAt,
     };
     if (section === 'fyi') fyiByType.set(latest.alertKey, [...(fyiByType.get(latest.alertKey) ?? []), item]);
+    else if (section === 'updates') updByType.set(latest.alertKey, [...(updByType.get(latest.alertKey) ?? []), item]);
     else items.push(item);
+  }
+
+  // Updates: two or more of one kind (machines with security updates, images with fixes)
+  // become one row, the things as chips.
+  for (const [key, list] of updByType) {
+    if (list.length < 2) {
+      items.push(...list);
+      continue;
+    }
+    const label = byKey.get(key)?.label ?? key;
+    items.push({
+      section: 'updates',
+      title: `${label} (${list.length})`,
+      severity: list.reduce<NotificationSeverity>((w, i) => (severityRank(i.severity) > severityRank(w) ? i.severity : w), 'info'),
+      count: list.reduce((s, i) => s + i.count, 0),
+      tag: null,
+      lines: list.map((i) => i.title).slice(0, 6),
+      names: [],
+      facts: [],
+      chips: [...new Set(list.flatMap((i) => i.chips))],
+      link: linkFor(key, null, null) ?? list[0].link,
+      at: list[list.length - 1].at,
+    });
   }
 
   // 3. FYI: three or more of one kind collapse to one line with names.
@@ -216,6 +251,8 @@ export function buildDigest(rows: DigestRow[], defs: AlertTypeDef[], now: Date =
       tag: null,
       lines: [],
       names: list.map((i) => nameOf(i.title)),
+      facts: [],
+      chips: [],
       link: list[0].link,
       at: list[list.length - 1].at,
     });

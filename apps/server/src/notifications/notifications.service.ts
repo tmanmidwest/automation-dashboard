@@ -1,7 +1,9 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { severityRank } from '@cerebro/shared';
+import { Prisma } from '@prisma/client';
 import type {
+  AlertFact,
   NotificationDelivery,
   AlertRule,
   AlertTypeDef,
@@ -212,6 +214,10 @@ export class NotificationsService implements OnModuleDestroy {
           dedupeKey: p.msg.dedupeKey ?? null,
           body: p.msg.body ? p.msg.body.slice(0, 4000) : null,
           subject: p.subject ?? null,
+          extra:
+            p.msg.facts?.length || p.msg.chips?.length || p.msg.link
+              ? ({ facts: p.msg.facts ?? [], chips: p.msg.chips ?? [], link: p.msg.link ?? null } as unknown as Prisma.InputJsonValue)
+              : undefined,
           heldFor: p.status === 'held' ? (p.heldFor ?? 'quiet') : null,
         },
       })
@@ -493,6 +499,12 @@ export class NotificationsService implements OnModuleDestroy {
       monitorId?: string;
       /** What the alert is about, so a recovery can cancel its held "down". Default: connector, monitor, else dedupe key. */
       subject?: string;
+      /** Key facts for the email (label/value rows). */
+      facts?: AlertFact[];
+      /** What it applies to (hosts, stacks), shown as chips. */
+      chips?: string[];
+      /** Where to act on it, overriding the default page for this alert type. */
+      link?: { label: string; path: string };
     },
   ): Promise<void> {
     const def = getAlertType(typeKey);
@@ -529,8 +541,10 @@ export class NotificationsService implements OnModuleDestroy {
       dedupeKey: payload.dedupeKey ?? typeKey,
     };
     const subject = payload.subject ?? payload.connectorId ?? payload.monitorId ?? payload.dedupeKey ?? typeKey;
-    const link = linkFor(def.key, payload.connectorId ?? null, payload.subject ?? payload.monitorId ?? null);
+    const link = payload.link ?? linkFor(def.key, payload.connectorId ?? null, payload.subject ?? payload.monitorId ?? null);
     if (link) msg.link = link;
+    if (payload.facts?.length) msg.facts = payload.facts;
+    if (payload.chips?.length) msg.chips = payload.chips;
     const meta = { alertKey: def.key, connectorId: payload.connectorId, subject };
 
     // A recovery cancels its held "down". If that "down" never went out, the recovery doesn't either.
@@ -583,7 +597,7 @@ export class NotificationsService implements OnModuleDestroy {
     msg: NotificationMessage,
     channelIds: NotificationChannelId[],
     meta: { alertKey?: string; connectorId?: string; subject?: string },
-    def: AlertTypeDef,
+    def?: AlertTypeDef,
   ): Promise<void> {
     const windowSec = (await this.settings.get<number>('notify.throttle.windowSec')) ?? DEFAULT_THROTTLE_SEC;
     for (const id of channelIds) {
@@ -727,6 +741,7 @@ export class NotificationsService implements OnModuleDestroy {
         connectorId: r.connectorId,
         createdAt: r.createdAt,
         wentOut,
+        extra: (r.extra as DigestRow['extra']) ?? null,
       });
       const emailRows = [...held.filter((r) => r.channel === 'email').map((r) => toRow(r, false)), ...recap.map((r) => toRow(r, true))];
       const digest = buildDigest(emailRows, ALERT_TYPES, now);
@@ -896,7 +911,9 @@ export class NotificationsService implements OnModuleDestroy {
     body: string;
     severity?: NotificationSeverity;
     channels?: NotificationChannelId[];
-  }): Promise<{ ok: boolean; channels: RoutableChannelId[] }> {
+    /** 'digest' adds it to the next morning digest instead of sending now. */
+    delivery?: NotificationDelivery;
+  }): Promise<{ ok: boolean; channels: RoutableChannelId[]; delivery: NotificationDelivery }> {
     const requested = p.channels && p.channels.length ? p.channels : ROUTABLE_CHANNELS;
     const targets = requested.filter((c): c is RoutableChannelId =>
       ROUTABLE_CHANNELS.includes(c as RoutableChannelId),
@@ -908,8 +925,12 @@ export class NotificationsService implements OnModuleDestroy {
       source: 'assistant',
       dedupeKey: `adhoc:${p.title}`,
     };
+    if (p.delivery === 'digest') {
+      await this.queueForDigest(msg, targets, { alertKey: 'adhoc' });
+      return { ok: true, channels: targets, delivery: 'digest' };
+    }
     await this.sendToChannels(msg, targets, { alertKey: 'adhoc' });
-    return { ok: true, channels: targets };
+    return { ok: true, channels: targets, delivery: 'now' };
   }
 
   // ── Test ──────────────────────────────────────────────────

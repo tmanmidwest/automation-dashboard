@@ -4,7 +4,7 @@
  * Cerebro's layered dark look: darkest ground, lighter panel, lighter section
  * header, a coloured edge per section, one button per row.
  */
-import type { NotificationSeverity } from '@cerebro/shared';
+import type { AlertFact, NotificationSeverity } from '@cerebro/shared';
 import type { Digest, DigestItem, DigestLink, DigestSection } from './digest-logic';
 
 const C = {
@@ -53,6 +53,28 @@ function pill(text: string, sev: NotificationSeverity): string {
   return `<span style="display:inline-block;padding:2px 8px;border-radius:99px;background:${p.bg};color:${p.fg};font-size:11px;font-weight:700;white-space:nowrap">${esc(text)}</span>`;
 }
 
+function factsHtml(facts: AlertFact[]): string {
+  if (!facts.length) return '';
+  return `<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:8px;font-size:13px">${facts
+    .slice(0, 8)
+    .map(
+      (f) =>
+        `<tr><td style="padding:2px 12px 2px 0;color:${C.dim};white-space:nowrap;vertical-align:top">${esc(f.label)}</td><td style="padding:2px 0;color:${C.ink};font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;word-break:break-all">${esc(f.value)}</td></tr>`,
+    )
+    .join('')}</table>`;
+}
+
+function chipsHtml(chips: string[]): string {
+  if (!chips.length) return '';
+  const shown = chips.slice(0, 24);
+  return `<div style="margin-top:8px;line-height:2">${shown
+    .map(
+      (c) =>
+        `<span style="display:inline-block;margin:0 4px 0 0;padding:1px 8px;border-radius:6px;background:${C.g2};border:1px solid ${C.line};color:${C.ink};font-size:12px;white-space:nowrap">${esc(c)}</span>`,
+    )
+    .join('')}${chips.length > shown.length ? `<span style="font-size:12px;color:${C.mut}"> and ${chips.length - shown.length} more</span>` : ''}</div>`;
+}
+
 function goodPill(text: string): string {
   return `<span style="display:inline-block;padding:2px 8px;border-radius:99px;background:#103a28;color:${C.grn};font-size:11px;font-weight:700;white-space:nowrap">${esc(text)}</span>`;
 }
@@ -76,7 +98,7 @@ function itemHtml(i: DigestItem, base: string): string {
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
 <td style="${FONT};font-size:15px;font-weight:600;color:${C.ink}">${esc(i.title)}</td>
 <td align="right" style="padding-left:8px;vertical-align:top">${tag ? (i.section === 'fyi' ? goodPill(tag) : pill(tag, i.severity)) : ''}</td>
-</tr></table>${lines}${names}${showBtn ? button(i.link, base, s.btn, s.btnInk) : ''}</td></tr>`;
+</tr></table>${lines}${factsHtml(i.facts)}${chipsHtml(i.chips)}${names}${showBtn ? button(i.link, base, s.btn, s.btnInk) : ''}</td></tr>`;
 }
 
 function sectionHtml(section: DigestSection, items: DigestItem[], base: string): string {
@@ -132,7 +154,12 @@ ${sectionHtml('fyi', by('fyi'), base)}
         `== ${SECTION[s].title} ==`,
         ...list.map((i) => {
           const url = i.link && base ? ` ${base}${i.link.path}` : '';
-          const extra = [...i.lines.slice(0, 1), ...(i.names.length ? [i.names.join(', ')] : [])].join(' ');
+          const extra = [
+            ...i.lines.slice(0, 1),
+            ...i.facts.map((f) => `${f.label}: ${f.value}`),
+            ...(i.chips.length ? [`(${i.chips.join(', ')})`] : []),
+            ...(i.names.length ? [i.names.join(', ')] : []),
+          ].join(' · ');
           return `- ${i.title}${i.tag ? ` [${i.tag}]` : ''}${extra ? `: ${extra}` : ''}${s !== 'fyi' ? url : ''}`;
         }),
         '',
@@ -149,6 +176,8 @@ export function renderAlert(p: {
   severity: NotificationSeverity;
   source?: string;
   link: DigestLink | null;
+  facts?: AlertFact[];
+  chips?: string[];
   base?: string;
 }): string {
   const base = p.base ?? appUrl();
@@ -165,7 +194,7 @@ export function renderAlert(p: {
 <td style="${HEAD};font-size:19px;font-weight:600;color:${C.ink}">${esc(p.source ?? 'Alert')}</td>
 <td align="right">${pill(SEV_PILL[p.severity].label, p.severity)}</td></tr></table></td></tr>
 <tr><td style="padding:12px 14px 16px 16px">
-<div style="font-size:16px;font-weight:600;color:${C.ink}">${esc(p.title)}</div>${paras}
+<div style="font-size:16px;font-weight:600;color:${C.ink}">${esc(p.title)}</div>${paras}${factsHtml(p.facts ?? [])}${chipsHtml(p.chips ?? [])}
 ${button(p.link, base, edge, btnInk)}</td></tr></table>
 <p style="margin:16px 0 0;font-size:12px;color:${C.dim}">Sent right away. Everything that can wait goes in the morning digest.</p>`;
   return shell(inner, p.title);

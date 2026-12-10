@@ -268,7 +268,13 @@ export function freshProxyUpdates(
 }
 
 /** One notice for every host with a new proxy image, instead of one per host per hour. */
-export function proxyUpdateNotice(fresh: PendingProxyUpdate[]): { title: string; body: string; dedupeKey: string } {
+export function proxyUpdateNotice(fresh: PendingProxyUpdate[]): {
+  title: string;
+  body: string;
+  dedupeKey: string;
+  facts: { label: string; value: string }[];
+  chips: string[];
+} {
   const hosts = [...fresh].sort((a, b) => a.host.localeCompare(b.host));
   const images = [...new Set(hosts.map((p) => p.image))];
   const title = hosts.length === 1
@@ -281,5 +287,12 @@ export function proxyUpdateNotice(fresh: PendingProxyUpdate[]): { title: string;
     'Open Docker Fleet → Cerebro plumbing to check it with a test proxy and update it safely. ' +
     'You will not be told about this image again; a later image sends one new notice.';
   const dedupeKey = `plumbing-update:${[...new Set(hosts.map((p) => p.remote))].sort().join(',')}`;
-  return { title, body, dedupeKey };
+  const locals = [...new Set(hosts.map((p) => shortDigest(p.local) ?? 'unknown'))];
+  const remotes = [...new Set(hosts.map((p) => shortDigest(p.remote) ?? 'new'))];
+  const facts = [
+    { label: 'Image', value: images.join(', ') },
+    { label: 'Digest', value: `${locals.length === 1 ? locals[0] : `${locals.length} versions`} → ${remotes.join(', ')}` },
+    { label: 'Risk', value: 'Low: checked with a test proxy first, rolled back on any failed check' },
+  ];
+  return { title, body, dedupeKey, facts, chips: hosts.map((p) => p.host) };
 }

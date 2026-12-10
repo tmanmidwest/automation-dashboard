@@ -1094,7 +1094,7 @@ export class ToolCatalogService {
       action({
         name: 'send_notification',
         description:
-          "Send a notification with a custom title and body through Cerebro's configured channels (email / SMS / Signal). Honours channel enablement, quiet hours, and throttling. Use for a one-off message; for a recurring condition, create an automation rule instead.",
+          "Send a notification with a custom title and body through Cerebro's configured channels (email / SMS / Signal). Honours channel enablement, quiet hours, and throttling. Set delivery to 'digest' to add it to the next morning digest instead of sending it now. Use for a one-off message; for a recurring condition, create an automation rule instead.",
         permission: 'notifications:send',
         inputSchema: {
           title: z.string().describe('Short notification title/subject'),
@@ -1107,13 +1107,18 @@ export class ToolCatalogService {
             .array(z.enum(['email', 'textbelt', 'signal']))
             .optional()
             .describe('Channels to send through (default: all configured). textbelt = SMS.'),
+          delivery: z
+            .enum(['now', 'digest'])
+            .optional()
+            .describe("'now' (default) sends it right away; 'digest' adds it to the next morning digest."),
         },
-        run: ({ title, body, severity, channels }) =>
+        run: ({ title, body, severity, channels, delivery }) =>
           this.notifications.sendMessage({
             title: title as string,
             body: body as string,
             severity: severity as NotificationSeverity | undefined,
             channels: channels as NotificationChannelId[] | undefined,
+            delivery: delivery === 'digest' ? 'digest' : 'now',
           }),
       });
     }

@@ -884,6 +884,7 @@ export class StackBackupService {
       dedupeKey: `stack-backup:${policyId}:${data.status}`,
       connectorId: policy?.connectorInstanceId,
       subject: `stack-backup:${policyId}`,
+      facts: policy ? [{ label: 'Stack', value: policy.stackName }] : undefined,
     }).catch(() => { /* a notification failure must never fail the run */ });
   }
 

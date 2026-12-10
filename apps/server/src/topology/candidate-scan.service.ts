@@ -104,6 +104,13 @@ export class CandidateScanService {
             title: `Fix published for ${f.image}`,
             body: `${best.ref} ${verdict.status === 'verified' ? 'clears every' : `clears ${best.clears.length} of the`} known-exploited and critical CVE${best.clears.length + best.remains.length === 1 ? '' : 's'} on ${f.image} (${f.containers.length} container${f.containers.length === 1 ? '' : 's'} on ${f.hosts.join(', ')}). Cerebro scanned it before telling you. Open Act Now to update.`,
             dedupeKey: `image-fix:${f.key}:${best.digest ?? best.tag}`,
+            facts: [
+              { label: 'Image', value: f.image },
+              { label: 'Update to', value: best.ref },
+              { label: 'Clears', value: `${best.clears.length} of ${best.clears.length + best.remains.length} known-exploited/critical CVE${best.clears.length + best.remains.length === 1 ? '' : 's'}` },
+              { label: 'Containers', value: String(f.containers.length) },
+            ],
+            chips: f.hosts,
           })
           .catch(() => undefined);
       }

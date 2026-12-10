@@ -35,6 +35,15 @@ export interface NotificationMessage {
   dedupeKey?: string;
   /** Where in Cerebro to act on it; email shows it as a button (path joined to APP_URL). */
   link?: { label: string; path: string };
+  /** Key facts shown as label/value rows in email (Image, Current → new, CVEs…). */
+  facts?: AlertFact[];
+  /** Things it applies to, shown as chips (host names, stacks). */
+  chips?: string[];
+}
+
+export interface AlertFact {
+  label: string;
+  value: string;
 }
 
 /**
