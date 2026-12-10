@@ -183,6 +183,9 @@ model GatewayTargetTool {
   approvedBy   String?
   firstSeenAt  DateTime  @default(now())
   lastSeenAt   DateTime  @default(now())
+  /// Definition scanning (tool poisoning), refreshed on every check:
+  /// { v, current: findings[], approved: findings[] | null (when the approved def differs) }.
+  defFindings  Json?
 
   @@unique([targetId, name])
   @@index([status])

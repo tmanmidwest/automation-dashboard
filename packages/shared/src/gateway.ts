@@ -96,6 +96,12 @@ export interface GatewayTargetToolView {
   approved: GatewayToolDef | null;
   /** The change makes a read-only tool write, or a safe tool destructive. */
   escalates: boolean;
+  /** Definition scanning of the listed (current) definition. */
+  findings: GatewayDefFinding[];
+  /** Definition scanning of the definition callers get (the approved one), when it differs. */
+  servedFindings: GatewayDefFinding[];
+  /** Highest severity in `findings`, or null. "Approve all" skips tools at 'high'. */
+  flag: 'low' | 'medium' | 'high' | null;
   approvedAt: string | null;
   approvedBy: string | null;
   firstSeenAt: string;
@@ -154,6 +160,8 @@ export interface GatewayTargetView {
   reviewCount: number;
   /** Tools offered to callers (approved + changed). */
   servedCount: number;
+  /** Tools whose definition scan has a medium or high finding. */
+  flaggedCount: number;
   toolsRefreshedAt: string | null;
   lastError: string | null;
   health: {
@@ -191,6 +199,30 @@ export interface GatewayRefreshResult {
   changed: string[];
   removed: string[];
   restored: string[];
+  /** Tools whose definition scan has new medium or high findings since the last check. */
+  flagged: string[];
+}
+
+/**
+ * A definition-scanning finding (tool poisoning): text in a tool's description or input schema
+ * aimed at the model. Same categories and rules as result scanning, plus definition-only rules.
+ */
+export interface GatewayDefFinding {
+  category: 'injection' | 'hidden_text' | 'exfil_link' | 'secret';
+  ruleId: string;
+  severity: 'low' | 'medium' | 'high';
+  /** Where it was found: `description`, `inputSchema.properties.path.description`, … */
+  field: string;
+  excerpt: string;
+  count: number;
+}
+
+/** Body of POST /api/gateway/targets/:id/tools/review → reply. */
+export interface GatewayToolReviewResult {
+  target: GatewayTargetView;
+  names: string[];
+  /** With `all`: tools left for their own Approve because the definition scan rated them high. */
+  skipped: string[];
 }
 
 /** Body of POST /api/gateway/targets/:id/tools/review. */

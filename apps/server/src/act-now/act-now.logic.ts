@@ -616,6 +616,11 @@ export interface GatewayTargetIn {
   endpoints: string[];
   /** High-severity injection / hidden-text findings in its results over the last 7 days. */
   injection?: { count: number; rules: string[]; lastAt: Date; excerpt: string | null; actions: string[] } | null;
+  /**
+   * Definition scanning: tools whose description or schema has findings. `served` = high-severity
+   * findings on the definition callers get now; otherwise a tool waiting for review.
+   */
+  flagged?: { name: string; served: boolean; severity: 'medium' | 'high'; rules: string[]; excerpt: string }[];
 }
 
 /**
@@ -670,8 +675,31 @@ export function gatewayItems(targets: GatewayTargetIn[], now: Date = new Date())
         links: [{ label: 'Open Activity', to: '/gateway?tab=activity&findings=1' }, ...links],
       }, now));
     }
+    const servedFlags = (t.flagged ?? []).filter((f) => f.served);
+    if (servedFlags.length) {
+      const sig = createHash('sha256').update(servedFlags.map((f) => `${f.name}:${f.rules.slice().sort().join(',')}`).sort().join('\n')).digest('hex').slice(0, 10);
+      out.push(finish({
+        ...base,
+        tier: 3 as const,
+        key: `gateway-tooldef:${t.id}:${sig}`,
+        title: servedFlags.length === 1
+          ? `Tool “${servedFlags[0].name}” on MCP target “${t.name}” has a suspicious description`
+          : `${servedFlags.length} tools on MCP target “${t.name}” have suspicious descriptions`,
+        reason: [servedFlags.map((f) => f.name).slice(0, 4).join(', ') + (servedFlags.length > 4 ? '…' : ''), [...new Set(servedFlags.flatMap((f) => f.rules))].map((r) => r.replace(/_/g, ' ')).join(', '), used].join(' · '),
+        why: 'Definition scanning found text aimed at the model in a tool callers already get: instructions, hidden text, credential file paths or another server\'s tool names. A model reads every tool description on the endpoint, even for tools it never calls, so a poisoned description can steer it on its own.',
+        fix: 'Open the target under MCP Gateway → Targets and read the flagged tool. If the text is not something it should say, Block the tool (and check the server); if it is harmless, Dismiss this card.',
+        since: null,
+        count: servedFlags.length,
+        evidence: servedFlags.slice(0, 10).map((f) => ({ label: f.name, note: `${f.rules.join(', ')}: ${f.excerpt}` })),
+        links,
+      }, now));
+    }
     const review = [...t.changed, ...t.pending];
     if (review.length) {
+      const flagNote = (n: string) => {
+        const f = (t.flagged ?? []).find((x) => x.name === n && !x.served);
+        return f ? ` · flagged ${f.severity}: ${f.rules.join(', ')}` : '';
+      };
       const sig = createHash('sha256').update(review.slice().sort().join('\n')).digest('hex').slice(0, 10);
       out.push(finish({
         ...base,
@@ -686,7 +714,7 @@ export function gatewayItems(targets: GatewayTargetIn[], now: Date = new Date())
         fix: 'Open the target under MCP Gateway → Targets, compare old and new, then Approve or Block each tool.',
         since: null,
         count: review.length,
-        evidence: [...t.changed.map((n) => ({ label: n, note: 'changed' })), ...t.pending.map((n) => ({ label: n, note: 'new' }))].slice(0, 20),
+        evidence: [...t.changed.map((n) => ({ label: n, note: `changed${flagNote(n)}` })), ...t.pending.map((n) => ({ label: n, note: `new${flagNote(n)}` }))].slice(0, 20),
         links,
       }, now));
     }

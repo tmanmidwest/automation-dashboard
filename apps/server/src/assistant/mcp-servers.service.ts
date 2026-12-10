@@ -11,6 +11,7 @@ import type {
   GatewayTargetView,
   GatewayToolDef,
   GatewayToolReviewInput,
+  GatewayToolReviewResult,
   GatewayToolStatus,
   McpAuthType,
   GatewayContainerRuntime,
@@ -32,6 +33,7 @@ import {
 import { randomBytes } from 'crypto';
 import { guardTokenRefresh, SignInNeededError, UpstreamOAuthProvider, type UpstreamOAuthState } from './upstream-oauth';
 import { escalates, hashToolDef, isServed, needsReview, planRefresh, type PinSummary } from '../gateway/tool-pinning';
+import { findingSig, readDefFindings, topSeverity, type StoredDefFindings } from '../gateway/guard/def-rules';
 
 const AUTH_TYPES: McpAuthType[] = ['none', 'bearer', 'header', 'oauth_client', 'oauth_user'];
 /** A sign-in started from the target panel must finish within this long. */
@@ -63,8 +65,19 @@ export interface TargetCheckEvent {
   /** Whether the target had any tools before (a first listing is not drift). */
   hadTools: boolean;
   summary: PinSummary;
+  /** Tools whose definition scan found something new (medium or high) in this check. */
+  flagged: FlaggedTool[];
   ok: boolean;
   error: string | null;
+}
+
+export interface FlaggedTool {
+  name: string;
+  status: GatewayToolStatus;
+  severity: 'medium' | 'high';
+  rules: string[];
+  /** The finding is on the definition callers get now (approved, or changed with a flagged approved one). */
+  served: boolean;
 }
 
 /**
@@ -82,6 +95,12 @@ type CallResult = Awaited<ReturnType<Client['callTool']>>;
  * Sees each result Computer agents get from a target and may change it (the gateway's result
  * scanner: warn, redact or withhold). Returns the result to use.
  */
+/**
+ * Scans tool definitions (set by the gateway's guard service). Gets the target and the listed
+ * definitions; returns the stored findings per tool name, or null when scanning is off.
+ */
+export type DefScanner = (e: { targetId: string; defs: { name: string; current: GatewayToolDef; approved: GatewayToolDef | null }[] }) => Promise<Map<string, StoredDefFindings> | null>;
+
 export type ResultObserver = (e: { serverId: string; tool: string; result: CallResult }) => Promise<CallResult>;
 
 @Injectable()
@@ -255,10 +274,11 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         data: { lastError: why, healthStatus: 'unknown', consecutiveFailures: 0 },
         include: { toolRows: true },
       });
-      return { target: await this.targetView(waiting), added: [], changed: [], removed: [], restored: [] };
+      return { target: await this.targetView(waiting), added: [], changed: [], removed: [], restored: [], flagged: [] };
     }
     const started = Date.now();
     let summary: PinSummary = { added: [], changed: [], removed: [], restored: [] };
+    const flagged: FlaggedTool[] = [];
     let ok = false;
     let error: string | null = null;
     // A separate session, so a check never cuts off calls in flight on the shared one.
@@ -288,18 +308,53 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         listed,
       );
       summary = plan.summary;
+      // Definition scanning: every listed tool, every check (cheap, and rules may change).
+      const prior = new Map(row.toolRows.map((r) => [r.name, r]));
+      let scans: Map<string, StoredDefFindings> | null = null;
+      try {
+        scans = this.defScanner
+          ? await this.defScanner({
+              targetId: id,
+              defs: listed.map((d) => {
+                const p = prior.get(d.name);
+                const hash = hashToolDef(d);
+                return { name: d.name, current: d, approved: p?.approvedDef && p.approvedHash && p.approvedHash !== hash ? asDef(p.approvedDef, d.name) : null };
+              }),
+            })
+          : null;
+      } catch (err) {
+        this.logger.warn(`Definition scan failed for "${row.name}": ${errorText(err)}`);
+      }
+      const defFindings = (name: string) => (scans?.has(name) ? { defFindings: scans.get(name) as unknown as Prisma.InputJsonValue } : {});
+      if (scans) {
+        for (const op of plan.ops) {
+          if (op.kind === 'remove') continue;
+          const next = scans.get(op.name);
+          if (!next) continue;
+          const before = readDefFindings(prior.get(op.name)?.defFindings);
+          const servedNow = op.status === 'approved' ? next.current : op.status === 'changed' ? (next.approved ?? next.current) : [];
+          const servedBefore = before ? (before.approved ?? before.current) : [];
+          const curNew = findingSig(next.current) && findingSig(next.current) !== findingSig(before?.current);
+          const servedNew = findingSig(servedNow) && findingSig(servedNow) !== findingSig(servedBefore);
+          if (!curNew && !servedNew) continue;
+          const fs = (servedNew ? servedNow : next.current).filter((f) => f.severity !== 'low');
+          const top = topSeverity(fs);
+          if (!top || top === 'low') continue;
+          flagged.push({ name: op.name, status: op.status, severity: top, rules: [...new Set(fs.map((f) => f.ruleId))], served: !!servedNew && op.status !== 'blocked' && op.status !== 'pending' });
+        }
+      }
       const now = new Date();
       await this.prisma.$transaction([
         ...plan.ops.map((op) => {
           if (op.kind === 'create') {
             return this.prisma.gatewayTargetTool.create({
-              data: { targetId: id, name: op.name, currentDef: op.def as unknown as Prisma.InputJsonValue, defHash: op.hash, status: op.status, firstSeenAt: now, lastSeenAt: now },
+              data: { targetId: id, name: op.name, currentDef: op.def as unknown as Prisma.InputJsonValue, defHash: op.hash, status: op.status, firstSeenAt: now, lastSeenAt: now, ...defFindings(op.name) },
             });
           }
           if (op.kind === 'update') {
             return this.prisma.gatewayTargetTool.update({
               where: { id: op.id },
-              data: { currentDef: op.def as unknown as Prisma.InputJsonValue, defHash: op.hash, status: op.status, lastSeenAt: now },
+              data: { currentDef: op.def as unknown as Prisma.InputJsonValue, defHash: op.hash, status: op.status, lastSeenAt: now, ...defFindings(op.name) },
             });
           }
           return this.prisma.gatewayTargetTool.update({ where: { id: op.id }, data: { status: 'removed' } });
@@ -347,6 +402,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
       prevStatus: row.healthStatus as GatewayHealthStatus,
       hadTools: row.toolRows.length > 0,
       summary,
+      flagged,
       ok,
       error,
     };
@@ -357,14 +413,14 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`Check listener failed for "${row.name}": ${errorText(err)}`);
       }
     }
-    return { target: await this.targetView(after), ...summary };
+    return { target: await this.targetView(after), ...summary, flagged: flagged.map((f) => f.name) };
   }
 
   /**
    * Approve, block or unblock tools. Approving pins the tool's CURRENT definition (what the
    * server lists now) as the one callers get. Returns the names acted on.
    */
-  async review(targetId: string, input: GatewayToolReviewInput, actorEmail: string): Promise<{ target: GatewayTargetView; names: string[] }> {
+  async review(targetId: string, input: GatewayToolReviewInput, actorEmail: string): Promise<GatewayToolReviewResult> {
     const row = await this.get(targetId);
     const decision = input?.decision;
     if (decision !== 'approve' && decision !== 'block' && decision !== 'unblock') {
@@ -381,10 +437,16 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
     }
     const now = new Date();
     const acted: string[] = [];
+    const skipped: string[] = [];
     for (const t of tools) {
       const status = t.status as GatewayToolStatus;
       if (decision === 'approve') {
         if (status === 'removed') continue; // nothing listed to approve
+        // A definition the scan rates high needs its own Approve click, never a bulk one.
+        if (input.all && topSeverity(readDefFindings(t.defFindings)?.current ?? []) === 'high') {
+          skipped.push(t.name);
+          continue;
+        }
         await this.prisma.gatewayTargetTool.update({
           where: { id: t.id },
           data: { status: 'approved', approvedDef: t.currentDef as Prisma.InputJsonValue, approvedHash: t.defHash, approvedAt: now, approvedBy: actorEmail },
@@ -399,7 +461,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
       }
       acted.push(t.name);
     }
-    return { target: await this.getTarget(targetId), names: acted };
+    return { target: await this.getTarget(targetId), names: acted, skipped };
   }
 
   /**
@@ -451,6 +513,11 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
    * there. If it fails, the result is used as it came.
    */
   private resultObserver: ResultObserver | null = null;
+  private defScanner: DefScanner | null = null;
+
+  setDefScanner(fn: DefScanner | null): void {
+    this.defScanner = fn;
+  }
 
   setResultObserver(fn: ResultObserver | null): void {
     this.resultObserver = fn;
@@ -762,6 +829,7 @@ export class McpServersService implements OnModuleInit, OnModuleDestroy {
       tools,
       reviewCount: tools.filter((t) => needsReview(t.status)).length,
       servedCount: tools.filter((t) => isServed(t.status)).length,
+      flaggedCount: tools.filter((t) => t.status !== 'removed' && (t.flag === 'medium' || t.flag === 'high' || t.servedFindings.some((f) => f.severity !== 'low'))).length,
       toolsRefreshedAt: row.toolsRefreshedAt?.toISOString() ?? null,
       lastError: row.lastError,
       health: {
@@ -832,6 +900,7 @@ function byReviewThenName(a: GatewayTargetTool, b: GatewayTargetTool): number {
 function toolView(r: GatewayTargetTool): GatewayTargetToolView {
   const current = asDef(r.currentDef, r.name);
   const approved = r.approvedDef ? asDef(r.approvedDef, r.name) : null;
+  const scan = readDefFindings(r.defFindings);
   return {
     id: r.id,
     name: r.name,
@@ -839,6 +908,9 @@ function toolView(r: GatewayTargetTool): GatewayTargetToolView {
     current,
     approved,
     escalates: r.status === 'changed' && escalates(approved, current),
+    findings: scan?.current ?? [],
+    servedFindings: !isServed(r.status as GatewayToolStatus) ? [] : r.approvedHash === r.defHash ? (scan?.current ?? []) : (scan?.approved ?? []),
+    flag: topSeverity(scan?.current ?? []),
     approvedAt: r.approvedAt?.toISOString() ?? null,
     approvedBy: r.approvedBy,
     firstSeenAt: r.firstSeenAt.toISOString(),

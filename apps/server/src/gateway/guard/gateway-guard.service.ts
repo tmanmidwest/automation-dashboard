@@ -1,6 +1,6 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { GatewayEndpoint, Prisma } from '@prisma/client';
-import type { GatewayGuardAction, GatewayGuardException, GatewayGuardPolicy, GatewayGuardTestResult } from '@cerebro/shared';
+import type { GatewayGuardAction, GatewayGuardException, GatewayGuardPolicy, GatewayGuardTestResult, GatewayToolDef } from '@cerebro/shared';
 import { PrismaService } from '../../prisma/prisma.service';
 import { McpServersService } from '../../assistant/mcp-servers.service';
 import { SettingsService } from '../../settings/settings.service';
@@ -9,6 +9,9 @@ import { GatewayRedactor } from './gateway-redactor.service';
 import { scanResult, visible, type Finding, type ResultScan } from './result-rules';
 import { applyGuard, cleanExceptions, cleanPolicy, exemptFor, type ActedFinding } from './guard-actions';
 import type { ScrubOptions } from './secret-rules';
+import { DEF_RULES_VERSION, scanToolDef, type StoredDefFindings } from './def-rules';
+import { ToolCatalogService } from '../../tools/tool-catalog.service';
+import { BUILTIN_ROLES, type Permission, type SessionUser } from '@cerebro/shared';
 
 /** A finding ready to store, before it is tied to a call. */
 export type FindingRow = Omit<Prisma.GatewayFindingUncheckedCreateInput, 'id' | 'at'>;
@@ -65,9 +68,51 @@ export class GatewayGuardService implements OnModuleInit {
     private readonly targets: McpServersService,
     private readonly settings: SettingsService,
     private readonly notifications: NotificationsService,
+    private readonly catalog: ToolCatalogService,
   ) {}
 
+  /** Names of Cerebro's own tools (as an admin sees them), for tool-shadowing checks. */
+  private cerebroNames: string[] | null = null;
+
+  private ownToolNames(): string[] {
+    if (this.cerebroNames) return this.cerebroNames;
+    try {
+      const admin: SessionUser = { id: 'def-scan', email: 'def-scan@cerebro.local', displayName: 'Definition scan', roleSlug: 'admin', roleName: 'Admin', permissions: [...BUILTIN_ROLES.admin.permissions] as Permission[], authProvider: 'local' };
+      this.cerebroNames = this.catalog.build(admin).map((t) => t.name);
+    } catch (err) {
+      this.logger.warn(`could not list Cerebro tools for definition scanning: ${String(err)}`);
+      return [];
+    }
+    return this.cerebroNames;
+  }
+
+  defScanEnabled(): boolean {
+    return (process.env.GATEWAY_TOOL_SCAN ?? '').trim().toLowerCase() !== 'off';
+  }
+
+  /**
+   * Definition scanning (tool poisoning) for one target's listed tools. Tool names on other
+   * targets and Cerebro's own count as shadowing when a description names them.
+   */
+  async scanDefs(targetId: string, defs: { name: string; current: GatewayToolDef; approved: GatewayToolDef | null }[]): Promise<Map<string, StoredDefFindings> | null> {
+    if (!this.defScanEnabled()) return null;
+    const { detect, excerpt } = await this.options();
+    const others = await this.prisma.gatewayTargetTool
+      .findMany({ where: { targetId: { not: targetId }, status: { not: 'removed' } }, select: { name: true } })
+      .then((r) => r.map((x) => x.name))
+      .catch(() => [] as string[]);
+    const own = new Set(defs.map((d) => d.name));
+    const otherToolNames = [...new Set([...others, ...this.ownToolNames()])].filter((n) => !own.has(n));
+    const ctx = { otherToolNames, secrets: detect, excerpt };
+    const out = new Map<string, StoredDefFindings>();
+    for (const d of defs) {
+      out.set(d.name, { v: DEF_RULES_VERSION, current: scanToolDef(d.current, ctx), approved: d.approved ? scanToolDef(d.approved, ctx) : null });
+    }
+    return out;
+  }
+
   onModuleInit(): void {
+    this.targets.setDefScanner(({ targetId, defs }) => this.scanDefs(targetId, defs));
     // Computer agents: the gateway default policy and its exceptions (by upstream tool name).
     this.targets.setResultObserver(async ({ serverId, tool, result }) => {
       const names = await this.prisma.gatewayTargetTool
