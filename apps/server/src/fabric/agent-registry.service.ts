@@ -22,6 +22,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { fabricHostAlias } from '@cerebro/shared';
 import { parseCredential, safeEqualHex, sha256 } from './fabric-credentials';
 import { combineTransport, type DetectedTransport } from './agent-transport';
+import { friendlyCaTrustError } from './ca-trust-error';
 import { StreamMux, type TunnelStream } from './stream-mux';
 import { fabricConfig } from './fabric-config';
 import { FabricCaService } from './fabric-ca.service';
@@ -46,6 +47,8 @@ interface LiveAgent {
 export class AgentRegistryService {
   private readonly logger = new Logger(AgentRegistryService.name);
   private readonly live = new Map<string, LiveAgent>();
+  /** Last failed SSH CA trust install per agent (plain words); cleared on success. */
+  private readonly caTrustErrors = new Map<string, string>();
   /**
    * Agents whose control connection just dropped and are within the offline grace
    * window — held here so a fast reconnect (the common case: a proxy recycled the
@@ -343,9 +346,16 @@ export class AgentRegistryService {
         break;
       case 'ca-result':
         if (frame.ok) {
+          this.caTrustErrors.delete(agentId);
           await this.prisma.agent
             .update({ where: { id: agentId }, data: { caTrustedAt: new Date() } })
             .catch(() => undefined);
+        } else {
+          const os = await this.prisma.agent
+            .findUnique({ where: { id: agentId }, select: { os: true } })
+            .then((a) => a?.os ?? null)
+            .catch(() => null);
+          this.caTrustErrors.set(agentId, friendlyCaTrustError(frame.error, os));
         }
         await this.audit.record({
           action: frame.ok ? 'fabric.ca.host_trusted' : 'fabric.ca.host_trust_failed',
@@ -697,6 +707,11 @@ export class AgentRegistryService {
 
   /** Push an SSH CA public key to an online agent to install into sshd trust.
    *  Returns whether the agent was online to receive it. */
+  /** Plain-words reason the last CA trust install on this agent failed, or null. */
+  caTrustError(agentId: string): string | null {
+    return this.caTrustErrors.get(agentId) ?? null;
+  }
+
   requestInstallCa(agentId: string, caPublicKey: string): boolean {
     const entry = this.live.get(agentId);
     if (!entry) return false;

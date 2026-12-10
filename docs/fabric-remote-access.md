@@ -48,6 +48,14 @@ existing relay, vault, crypto, RBAC, and timeline plumbing.
 > mints the ticket, noVNC handles the Screen-Sharing password client-side. (Enable "VNC viewers may
 > control screen with password" in macOS Screen Sharing for standard VNC auth.)
 >
+> **macOS checklist (what a fresh Mac needs):** the agent only offers what is actually listening.
+> **VNC** appears within about a minute of turning on *System Settings → General → Sharing → Screen
+> Sharing* (it probes `:5900` every 60 s). **SSH** needs *Remote Login* on: with nothing listening the
+> agent still shows an SSH chip as its fallback, but it won't connect. The **shield** (SSH CA trust)
+> also needs Remote Login: until it has been on once, macOS has no SSH host keys, `sshd -t` fails with
+> "no hostkeys available" and the install is reverted. Fabric now shows that reason on the machine
+> card and the shield's tooltip (amber shield) instead of leaving it grey with no feedback.
+>
 > **Phase-4b note:** deleting a machine in `/fabric` now sends an **`uninstall`** control frame to a
 > still-connected agent, which **self-uninstalls** (stops + removes its service and files, via a
 > detached remover that outlives it) — no more zombie retrying after delete. Only reaches an *online*
