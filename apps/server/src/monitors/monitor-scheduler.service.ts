@@ -187,6 +187,7 @@ export class MonitorSchedulerService {
           body: `${target}\n${message}`,
           dedupeKey: `monitor:${m.id}:down`,
           monitorId: m.id,
+          facts: [{ label: 'Target', value: target }],
         });
       } else if (m.resendEveryN > 0 && n % m.resendEveryN === 0) {
         const since = m.lastChangeAt ? ` (down for ${duration(Date.now() - m.lastChangeAt.getTime())})` : '';

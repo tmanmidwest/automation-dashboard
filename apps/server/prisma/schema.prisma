@@ -939,11 +939,25 @@ model NotificationLog {
   connectorId String?
   /// Error text or extra context.
   detail      String?
+  /// The alert's dedupe key, so "already sent" survives restarts.
+  dedupeKey   String?
+  /// Message body, so a roll-up or the digest can show it.
+  body        String?
+  /// Why a 'held' row is waiting: 'quiet' (quiet hours), 'storm' (burst guard) or 'digest' (morning digest).
+  heldFor     String?
+  /// When a held row went out in a roll-up or the digest.
+  releasedAt  DateTime?
+  /// What the alert is about (connector, monitor, stack…), so the digest can pair a failure with its recovery.
+  subject     String?
+  /// Structured detail for email: { facts, chips, link }.
+  extra       Json?
   createdAt   DateTime @default(now())
 
   @@index([createdAt])
   @@index([channel])
   @@index([status])
+  @@index([channel, dedupeKey, createdAt])
+  @@index([status, releasedAt])
 }
 
 // ── Automations (rules engine) ───────────────────────────────

@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { cn, timeAgo } from '@/lib/utils';
 
 type Severity = 'info' | 'warning' | 'critical';
-type Status = 'sent' | 'failed' | 'held' | 'throttled';
+type Status = 'sent' | 'failed' | 'held' | 'throttled' | 'suppressed';
 
 interface HistoryEntry {
   id: string;
@@ -35,6 +35,7 @@ const STATUS_BADGE: Record<Status, string> = {
   failed: 'text-destructive bg-destructive/15',
   held: 'text-amber-400 bg-amber-500/15',
   throttled: 'text-muted-foreground bg-muted',
+  suppressed: 'text-muted-foreground bg-muted',
 };
 
 const selectClass =
@@ -72,8 +73,9 @@ export function NotificationHistory() {
             <option value="">All outcomes</option>
             <option value="sent">Sent</option>
             <option value="failed">Failed</option>
-            <option value="held">Held (quiet hours)</option>
-            <option value="throttled">Throttled</option>
+            <option value="held">Held for a roll-up</option>
+            <option value="throttled">Throttled (already sent)</option>
+            <option value="suppressed">Skipped (recovered quickly)</option>
           </select>
           <Button variant="ghost" size="sm" onClick={load}>
             <RefreshCw className="h-4 w-4" /> Refresh

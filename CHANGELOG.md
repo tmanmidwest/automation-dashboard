@@ -41,6 +41,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   monitor, and the Monitors page is unchanged. All MCP tool results are now compact JSON instead of
   indented, which cuts every reply by roughly a third.
 ### Added
+- **Morning digest and calmer alerts** (Settings → Notifications). Each alert is now
+  **Right away** or **Digest**. Digest alerts arrive once a day (default 7:00 AM, Cerebro's time
+  zone) in one email grouped into Needs you / Updates ready / Handled on their own: a failure and
+  its recovery are one row, the same image on 9 hosts is one row with host chips, successes collapse
+  to one line. Skipped when nothing needs you. Failures, downs, rollbacks, approvals and
+  known-exploited updates still come right away, in a new email layout with key facts and a button
+  into Cerebro. Also: dedupe survives restarts (update alerts are sent once per version), "down"
+  alerts wait 10 minutes and say nothing if it comes back, a burst guard rolls more than 5 alerts in
+  10 minutes into one email, and quiet hours hold alerts for a roll-up instead of dropping them.
+  Migration 0080. See docs/notifications.md.
 - **MCP Gateway, part 6: `/mcp` joins the gateway** (docs/mcp-gateway.md). Cerebro's original MCP
   address now serves the built-in endpoint, so grants, the Activity log, rate limits and the
   confirm gate apply there too, and machine clients with a grant can use it. Everyone who had an

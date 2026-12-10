@@ -18,6 +18,7 @@ interface AlertRow {
   severity: Severity;
   enabled: boolean;
   channels: string[];
+  delivery: 'now' | 'digest';
 }
 interface AlertsData {
   channels: ChannelInfo[];
@@ -67,11 +68,12 @@ export function AlertsMatrix({ writable }: { writable: boolean }) {
     setMsg(null);
     try {
       await api.put('/api/settings/notifications/alerts', {
-        alerts: data!.alerts.map(({ key, enabled, severity, channels }) => ({
+        alerts: data!.alerts.map(({ key, enabled, severity, channels, delivery }) => ({
           key,
           enabled,
           severity,
           channels,
+          delivery,
         })),
       });
       setMsg({ ok: true, text: 'Alert rules saved.' });
@@ -96,8 +98,9 @@ export function AlertsMatrix({ writable }: { writable: boolean }) {
         )}
 
         <p className="text-sm text-muted-foreground">
-          Turn each alert on or off, set how loud it is, and pick which channels it goes to. An
-          alert only sends to channels that are enabled and have recipients.
+          Turn each alert on or off, choose whether it comes <b>right away</b> or waits for the
+          morning <b>digest</b>, set how loud it is, and pick which channels it goes to. An alert only
+          sends to channels that are enabled and have recipients.
         </p>
 
         <div className="overflow-x-auto">
@@ -106,6 +109,7 @@ export function AlertsMatrix({ writable }: { writable: boolean }) {
               <tr className="text-left text-muted-foreground border-b border-border">
                 <th className="py-2 pr-4 font-medium">Alert</th>
                 <th className="py-2 px-3 font-medium text-center">On</th>
+                <th className="py-2 px-3 font-medium">When</th>
                 <th className="py-2 px-3 font-medium">Severity</th>
                 {data.channels.map((c) => (
                   <th key={c.id} className="py-2 px-3 font-medium text-center whitespace-nowrap">
@@ -124,7 +128,7 @@ export function AlertsMatrix({ writable }: { writable: boolean }) {
                 <Fragment key={category}>
                   <tr>
                     <td
-                      colSpan={3 + data.channels.length}
+                      colSpan={4 + data.channels.length}
                       className="pt-4 pb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground"
                     >
                       {category}
@@ -144,6 +148,32 @@ export function AlertsMatrix({ writable }: { writable: boolean }) {
                           disabled={!writable}
                           onChange={(e) => updateAlert(a.key, (x) => ({ ...x, enabled: e.target.checked }))}
                         />
+                      </td>
+                      <td className="py-3 px-3">
+                        <div
+                          role="group"
+                          aria-label={`When to send ${a.label}`}
+                          className="inline-flex rounded-md border border-border bg-muted/40 p-0.5 whitespace-nowrap"
+                        >
+                          {(['now', 'digest'] as const).map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              aria-pressed={a.delivery === d}
+                              disabled={!writable || !a.enabled}
+                              onClick={() => updateAlert(a.key, (x) => ({ ...x, delivery: d }))}
+                              className={`px-2 py-1 text-xs font-medium rounded transition-colors disabled:opacity-50 ${
+                                a.delivery === d
+                                  ? d === 'now'
+                                    ? 'bg-card text-foreground shadow-[inset_0_-2px_0_hsl(var(--primary))]'
+                                    : 'bg-card text-foreground shadow-[inset_0_-2px_0_hsl(var(--accent))]'
+                                  : 'text-muted-foreground hover:text-foreground'
+                              }`}
+                            >
+                              {d === 'now' ? 'Right away' : 'Digest'}
+                            </button>
+                          ))}
+                        </div>
                       </td>
                       <td className="py-3 px-3">
                         <div className="w-32">

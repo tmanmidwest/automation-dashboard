@@ -1157,6 +1157,14 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
           title: `${m.name}: ${m.security} security update${m.security === 1 ? '' : 's'} waiting ${days} days`,
           body: `${m.name} has had security updates waiting since ${new Date(m.securitySince).toDateString()}. Install them from Health → Updates or add the machine to an update schedule.`,
           dedupeKey: `updates:security:${m.agentId}:${m.securitySince}`,
+          subject: `agent:${m.agentId}`,
+          facts: [
+            { label: 'Machine', value: m.name },
+            { label: 'Security updates', value: String(m.security) },
+            { label: 'Waiting since', value: new Date(m.securitySince).toDateString() },
+          ],
+          chips: [m.name],
+          link: { label: 'Open updates', path: `/health/${m.agentId}` },
         })
         .catch(() => undefined);
     }
@@ -1192,6 +1200,13 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
           title: `${m.name}: update${m.kevCount === 1 ? '' : 's'} for known-exploited CVEs waiting ${days} days`,
           body: `${m.name} has ${m.kevCount} pending update${m.kevCount === 1 ? '' : 's'} fixing ${list}, which CISA lists as exploited in the wild. Install from Health → Updates (Security only covers them).`,
           dedupeKey: `updates:kev:${m.agentId}:${m.patchNowSince}`,
+          subject: `agent:${m.agentId}`,
+          facts: [
+            { label: 'Machine', value: m.name },
+            { label: 'Known exploited', value: m.kevCves.slice(0, 6).join(', ') + (m.kevCves.length > 6 ? ` +${m.kevCves.length - 6}` : '') },
+            { label: 'Waiting', value: `${days} days` },
+          ],
+          link: { label: 'Install updates', path: `/health/${m.agentId}` },
         })
         .catch(() => undefined);
     }
