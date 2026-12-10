@@ -3,7 +3,10 @@ import { Prisma } from '@prisma/client';
 import {
   DEFAULT_HEALTH_INTERVAL_SEC,
   DEFAULT_HEALTH_THRESHOLDS,
+  annotateDisks,
+  type DiskOverrideMode,
   type FabricHealthFrame,
+  type HealthDiskOverride,
   type HealthFleet,
   type HealthInventory,
   type HealthMachine,
@@ -58,6 +61,8 @@ export class HealthService implements OnModuleInit {
     intervalSec: DEFAULT_HEALTH_INTERVAL_SEC,
     thresholds: { ...DEFAULT_HEALTH_THRESHOLDS },
   };
+  /** Your per-disk Ignore/Watch choices: agentId → mount → mode. Small; kept in memory. */
+  private diskOverrides = new Map<string, Map<string, DiskOverrideMode>>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -68,6 +73,7 @@ export class HealthService implements OnModuleInit {
 
   async onModuleInit(): Promise<void> {
     await this.loadSettings().catch(() => undefined);
+    await this.loadDiskOverrides().catch(() => undefined);
     this.registry.setHealthHooks({
       ingest: (agentId, frame) => this.ingest(agentId, frame),
       intervalMs: (agentId) => this.intervalFor(agentId),
@@ -155,6 +161,9 @@ export class HealthService implements OnModuleInit {
     if (this.sameBox.isDeferring(agentId)) samples.length = 0;
 
     if (samples.length) {
+      // The flat "disk %" column keeps only disks Health watches (no simulator images / NAS shares).
+      const os = (await this.prisma.agent.findUnique({ where: { id: agentId }, select: { os: true } }))?.os ?? null;
+      const overrides = this.diskOverrides.get(agentId);
       await this.prisma.agentHealthSample.createMany({
         skipDuplicates: true,
         data: samples.map((s) => ({
@@ -165,7 +174,7 @@ export class HealthService implements OnModuleInit {
           cpuMaxPct: s.cpuMaxPct ?? null,
           memPct: s.memPct ?? null,
           swapPct: s.swapPct ?? null,
-          diskPct: worstDiskPct(s),
+          diskPct: worstDiskPct({ ...s, disks: annotateDisks(s.disks, os, overrides) }),
           load1: s.load1 ?? null,
           netRxBps: s.netRxBps ?? null,
           netTxBps: s.netTxBps ?? null,
@@ -217,6 +226,58 @@ export class HealthService implements OnModuleInit {
     return this.machine(agentId);
   }
 
+  // ── Disks: Ignore / Watch ────────────────────────────────────────────────
+
+  private async loadDiskOverrides(): Promise<void> {
+    const rows = await this.prisma.agentDiskOverride.findMany({ select: { agentId: true, mount: true, mode: true } });
+    const next = new Map<string, Map<string, DiskOverrideMode>>();
+    for (const r of rows) {
+      if (r.mode !== 'ignore' && r.mode !== 'watch') continue;
+      const m = next.get(r.agentId) ?? new Map<string, DiskOverrideMode>();
+      m.set(r.mount, r.mode);
+      next.set(r.agentId, m);
+    }
+    this.diskOverrides = next;
+  }
+
+  /** Ignore a disk, watch it, or (mode null) go back to its kind's default. */
+  async setDiskOverride(agentId: string, mount: string, mode: DiskOverrideMode | null, by: string | null): Promise<HealthMachine> {
+    if (typeof mount !== 'string' || !mount || mount.length > 200) throw new BadRequestException('mount is required.');
+    if (mode !== null && mode !== 'ignore' && mode !== 'watch') throw new BadRequestException('mode must be "ignore", "watch" or null.');
+    const a = await this.prisma.agent.findUnique({ where: { id: agentId }, select: { id: true, health: { select: { sample: true } } } });
+    if (!a) throw new NotFoundException('Machine not found');
+    if (mode === null) {
+      await this.prisma.agentDiskOverride.deleteMany({ where: { agentId, mount } });
+    } else {
+      const disk = ((a.health?.sample as HealthSample | null)?.disks ?? []).find((d) => d.mount === mount);
+      const totalBytes = disk?.totalBytes ? BigInt(Math.round(disk.totalBytes)) : null;
+      await this.prisma.agentDiskOverride.upsert({
+        where: { agentId_mount: { agentId, mount } },
+        update: { mode, totalBytes, createdBy: by, createdAt: new Date() },
+        create: { agentId, mount, mode, totalBytes, createdBy: by },
+      });
+    }
+    await this.loadDiskOverrides();
+    return this.machine(agentId);
+  }
+
+  /** Every saved per-disk choice, newest first (Settings → Health → Ignored disks). */
+  async listDiskOverrides(): Promise<HealthDiskOverride[]> {
+    const rows = await this.prisma.agentDiskOverride.findMany({
+      include: { agent: { select: { name: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map((r) => ({
+      agentId: r.agentId,
+      machineName: r.agent.name,
+      mount: r.mount,
+      mode: r.mode === 'watch' ? 'watch' : 'ignore',
+      totalBytes: r.totalBytes == null ? null : Number(r.totalBytes),
+      createdAt: r.createdAt.toISOString(),
+      createdBy: r.createdBy,
+    }));
+  }
+
   refresh(agentId: string): { requested: boolean } {
     return { requested: this.registry.requestHealthNow(agentId) };
   }
@@ -241,13 +302,15 @@ export class HealthService implements OnModuleInit {
    * Current assessment for every reporting machine — used by the alert loop so it
    * evaluates exactly what the page shows.
    */
-  async assessments(): Promise<Array<{ agentId: string; name: string; hostname: string | null; role: HealthRole; assessment: Assessment }>> {
+  async assessments(): Promise<Array<{ agentId: string; name: string; hostname: string | null; role: HealthRole; assessment: Assessment; unwatchedMounts: Set<string> }>> {
     const ms = await this.buildMachines();
     return ms.map((m) => ({
       agentId: m.agentId,
       name: m.name,
       hostname: m.hostname ?? null,
       role: m.role,
+      // Disks Health doesn't watch (ignored, virtual, NAS): an open alert on one closes quietly.
+      unwatchedMounts: new Set((m.latest?.disks ?? []).filter((d) => d.watched === false).map((d) => d.mount)),
       assessment: { status: m.status, score: m.score, issues: m.issues },
     }));
   }
@@ -339,7 +402,11 @@ export class HealthService implements OnModuleInit {
       const h = a.health;
       const inventory = (h?.inventory as HealthInventory | null) ?? null;
       const rawSample = h?.sample as HealthSample | Record<string, never> | undefined;
-      const latest = rawSample && typeof (rawSample as HealthSample).at === 'number' ? (rawSample as HealthSample) : null;
+      const rawLatest = rawSample && typeof (rawSample as HealthSample).at === 'number' ? (rawSample as HealthSample) : null;
+      // Each disk gets its kind (main / extra / network / virtual) and whether Health watches it.
+      const latest = rawLatest
+        ? { ...rawLatest, disks: annotateDisks(rawLatest.disks, inventory?.os ?? a.os, this.diskOverrides.get(a.id)) }
+        : null;
       const latestAt = latest && h ? h.at : null;
       const override = normalizeRole(a.healthRole);
       const role = override ?? normalizeRole(h?.autoRole) ?? detectRole(inventory, a.os);
