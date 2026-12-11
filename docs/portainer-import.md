@@ -59,8 +59,9 @@ the check; a shared host or an address-only match is a warning.
 | Can't import | Swarm or Kubernetes stack |
 | Imported | An app was already registered from it (`ReplicatorApp.importedFrom`) |
 
-Portainer's own stack (image `portainer/portainer*` or `portainer/agent`) and a compose with
-`build:` but no Git repo are blocked on the review screen.
+Portainer's own stack (image `portainer/portainer*` or `portainer/agent`) is blocked on the review
+screen, and so is a web-editor stack that builds from source files when Cerebro can't tell which
+image on the host it built (see "Stacks that build their image").
 
 ## What the draft does
 
@@ -77,6 +78,21 @@ Portainer's own stack (image `portainer/portainer*` or `portainer/agent`) and a 
   are left as they are and listed as a warning.
 - **Data inside Portainer's folder** (a host path containing `/compose/<id>/`) is flagged:
   deleting the stack in Portainer deletes that folder.
+- **Stacks that build their image** (`build:` in a web-editor stack). The stack is running, so
+  the image it built is already on its host (`apps/server/src/app-replicator/compose-builds.ts`):
+  - An **inline Dockerfile that needs no files** (`dockerfile_inline`, context `.`, no COPY/ADD
+    from the context), such as Cerebro's own "Patch the base image" recipe, is **kept**. On the
+    same host compose reuses the image already built; on a new host (Deploy a copy, Move) it builds
+    it there; Redeploy with **Rebuild** builds it fresh (`build --no-cache --pull`), picking up new
+    base fixes. Pasted-compose apps accept this kind of build too.
+  - A **build from source files** is **dropped** and the service runs the image already on the
+    host, pinned `pull_policy: missing`. With no `image:` name, compose's own tag
+    (`<project>-<service>`, or `_` for compose v1) is used when the host has it; otherwise it's a
+    blocker. Only that host has the image: Move's "Images reachable from the new host" check fails
+    for it, and a deploy elsewhere fails with a hint to push it to a registry or use the Git repo.
+  - Deploying a pasted compose with such a local-only service pulls the other services by name,
+    then `up --pull missing` (`--pull always` overrides each service's pull_policy and would try to
+    pull the local image from Docker Hub).
 - **Env values**: a value whose name the compose references as `${NAME}` becomes a deployment value
   (host-port variables are left for the deploy dialog to pick; image-tag/container-name roles are
   set by Cerebro). Everything else becomes extra env. Names that look secret (PASSWORD, PASS,

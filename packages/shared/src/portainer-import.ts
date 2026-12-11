@@ -128,7 +128,8 @@ export interface PortainerEnvEntry {
 
 /** A compose rewrite the importer made, so the review screen can show it. */
 export interface PortainerComposeChange {
-  kind: 'relative-bind' | 'env-file';
+  /** build = a build: section kept (inline Dockerfile) or swapped for the image already on the host. */
+  kind: 'relative-bind' | 'env-file' | 'build';
   service: string | null;
   from: string;
   to: string;

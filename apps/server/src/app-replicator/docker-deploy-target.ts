@@ -9,6 +9,7 @@ import { RepoIntrospectService } from './repo-introspect.service';
 import { remapComposePorts, type PortRemap } from './compose-port-remap';
 import type { ReplicatorPort } from '@cerebro/shared';
 import { explainNameConflict } from './name-conflict-hint';
+import { composeBuilds, localImageServices } from './compose-builds';
 
 /** The hardcoded ports this deployment moved, as compose rewrites. */
 function remapsOf(portList: ReplicatorPort[]): PortRemap[] {
@@ -78,11 +79,26 @@ export class DockerDeployTarget implements DeployTarget {
       let compose: string;
       try { compose = applyRemaps(spec.source.compose, remaps); }
       catch (e) { return { ok: false, message: e instanceof Error ? e.message : 'Could not adjust the compose ports.', deployedCommit: null }; }
+      // Images built on the host: an inline build (compose reuses the image, or builds
+      // it on a new host; Rebuild builds it fresh) and a local image whose build was
+      // dropped at import (pull_policy: missing — never pulled; see compose-builds.ts).
+      const builds = composeBuilds(compose);
+      const { local, pullable } = localImageServices(compose);
       const res = await this.stacks.deploy(
         target, spec.targetInstanceId, spec.project, compose, env,
-        { pull: true, forceRecreate: spec.forceRebuild }, overrideCompose, onPhase,
+        {
+          pull: true, forceRecreate: spec.forceRebuild,
+          forceRebuild: spec.forceRebuild && builds.length > 0,
+          ...(local.length ? { pullOnly: pullable } : {}),
+        },
+        overrideCompose, onPhase,
       );
-      return { ok: res.ok, message: res.ok ? res.message : explainNameConflict(res.message), deployedCommit: null };
+      let message = res.ok ? res.message : explainNameConflict(res.message);
+      if (!res.ok && local.length && /pull access denied|repository does not exist|not found|manifest unknown/i.test(message)) {
+        message += `\n\n${local.join(', ')} ${local.length > 1 ? 'run images' : 'runs an image'} built on the host the app was imported from, with no build: section. ` +
+          `If this host doesn't have ${local.length > 1 ? 'them' : 'it'}, push ${local.length > 1 ? 'them' : 'it'} to a registry, or register the app from its Git repo so it can be built here.`;
+      }
+      return { ok: res.ok, message, deployedCommit: null };
     }
     if (!spec.source.gitUrl) return { ok: false, message: 'This app has neither a Git repository nor a pasted compose file.' };
     const gitUrl = spec.source.gitUrl;

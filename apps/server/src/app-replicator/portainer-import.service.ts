@@ -15,6 +15,7 @@ import { hostAccess } from '../stack-backup/docker-host';
 import { inspectStack } from '../stack-backup/stack-inspect';
 import { dockerTargetFrom } from './docker-target';
 import { RepoIntrospectService } from './repo-introspect.service';
+import { composeBuilds, stripSourceBuilds } from './compose-builds';
 import { ReplicatorService } from './replicator.service';
 import {
   hasBuild, hasRelativeBinds, isPortainerItself, looksSecret, rewriteRelativeBinds, rewriteStackEnvFile,
@@ -69,6 +70,8 @@ export function environmentInfo(ep: PortainerEndpoint | undefined): PortainerEnv
   if (!url || url.startsWith('unix:') || url.startsWith('npipe:')) return { kind: 'local', address: null, up };
   return { kind: 'remote', address: url.replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, ''), up };
 }
+
+const list = (xs: string[]) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
 
 /** Compose's project name for a stack name (same rule App Replicator deploys under). */
 function composeProject(name: string): string {
@@ -189,13 +192,17 @@ export class PortainerImportService {
     let introspect: IntrospectResult | null = null;
 
     if (source === 'compose' && originalCompose.trim()) {
-      if (hasBuild(originalCompose)) {
-        blockers.push('This compose builds an image ("build:"), and a pasted compose can only run prebuilt images. Point it at the Git repo with the source instead, or swap "build:" for the "image:" that is already on the host.');
-      }
-      // stack.env → .env, then relative binds → the paths the containers really use.
+      // stack.env → .env, then builds, then relative binds → the paths the containers really use.
       const envRw = rewriteStackEnvFile(originalCompose);
       changes.push(...envRw.changes);
       let text = envRw.text;
+      if (hasBuild(text)) {
+        const b = await this.resolveBuilds(text, summary, stack.Name);
+        text = b.text;
+        changes.push(...b.changes);
+        warnings.push(...b.warnings);
+        blockers.push(...b.blockers);
+      }
       if (hasRelativeBinds(text)) {
         const resolver = await this.bindResolver(summary, stack.Name);
         const bindRw = rewriteRelativeBinds(text, resolver ?? (() => undefined));
@@ -444,6 +451,81 @@ export class PortainerImportService {
    * uses, from the Engine API's view of the stack on its matched host. Null when
    * the host isn't known or the stack's containers can't be found there.
    */
+  /**
+   * A Portainer stack that builds its image (docs/portainer-import.md, "Stacks that
+   * build their image"). The stack is running, so the image it built is on the host:
+   * - an inline Dockerfile that needs no files (Cerebro's "Patch the base image") is
+   *   kept as is: here compose finds the image already built, and a new host builds it;
+   * - a build from source files (which a pasted compose doesn't have) is dropped so
+   *   the app runs the image already on the host. Only that host has it, so a move or
+   *   a copy elsewhere needs it in a registry (the move checks say so);
+   * - with no image: name, compose's own tag (<project>-<service>) is used when the
+   *   host has it; otherwise it's a blocker.
+   */
+  private async resolveBuilds(text: string, summary: PortainerStackSummary, stackName: string): Promise<{
+    text: string; changes: PortainerComposeChange[]; warnings: string[]; blockers: string[];
+  }> {
+    const changes: PortainerComposeChange[] = [];
+    const warnings: string[] = [];
+    const blockers: string[] = [];
+    const builds = composeBuilds(text);
+    const host = summary.target?.name ?? 'the host';
+    const inline = builds.filter((b) => b.selfContained);
+    for (const b of inline) {
+      changes.push({
+        kind: 'build', service: b.service, from: 'build: (inline Dockerfile)', to: `kept: runs ${b.image ?? 'the image'} already on ${host}`,
+      });
+    }
+    if (inline.length) {
+      warnings.push(`${list(inline.map((b) => b.service))} ${inline.length > 1 ? 'build their images' : 'builds its image'} from an inline Dockerfile that needs no files, so Cerebro keeps the build: section. On ${host} the image built there is reused; on another host the deploy builds it, and a redeploy with Rebuild builds it fresh (picking up new base fixes).`);
+    }
+    const fromSource = builds.filter((b) => !b.selfContained);
+    if (!fromSource.length) return { text, changes, warnings, blockers };
+
+    // No image: name → compose tags the build <project>-<service>; use it if the host has it.
+    const addImage: Record<string, string> = {};
+    const unnamed = fromSource.filter((b) => !b.image);
+    if (unnamed.length) {
+      const api = await this.hostApi(summary);
+      const project = composeProject(stackName);
+      for (const b of unnamed) {
+        for (const ref of [`${project}-${b.service}`, `${project}_${b.service}`]) {
+          if (api && await api.imageExists(ref).catch(() => false)) { addImage[b.service] = ref; break; }
+        }
+      }
+      const missing = unnamed.filter((b) => !addImage[b.service]);
+      if (missing.length) {
+        blockers.push(`${list(missing.map((b) => b.service))} ${missing.length > 1 ? 'build their images' : 'builds its image'} from source files and the compose doesn't name the image, ${summary.target ? `and Cerebro couldn't find it on ${host}` : "and the host isn't in Cerebro to look it up"}. Add the image the container runs now (image: …) to the compose, or point the app at the Git repo with the source.`);
+        return { text, changes, warnings, blockers };
+      }
+    }
+    try {
+      text = stripSourceBuilds(text, fromSource.map((b) => b.service), addImage);
+    } catch (e) {
+      blockers.push(`${e instanceof Error ? e.message : "Couldn't remove the build: section."} Replace build: with the "image:" that is already on the host, or point the app at the Git repo.`);
+      return { text, changes, warnings, blockers };
+    }
+    for (const b of fromSource) {
+      const image = b.image ?? addImage[b.service];
+      changes.push({
+        kind: 'build', service: b.service, from: `build: (${b.why})`, to: `runs ${image}, already on ${host}`,
+        note: `Only ${host} has this image. Deploying it anywhere else needs the image in a registry, or the app registered from its Git repo.`,
+      });
+    }
+    return { text, changes, warnings, blockers };
+  }
+
+  private async hostApi(summary: PortainerStackSummary) {
+    if (!summary.target) return null;
+    try {
+      const inst = await this.instances.get(summary.target.instanceId);
+      const ctx = await this.instances.contextFor(inst);
+      return hostAccess(ctx, this.stacks).api;
+    } catch {
+      return null;
+    }
+  }
+
   private async bindResolver(summary: PortainerStackSummary, stackName: string) {
     if (!summary.target) return null;
     try {

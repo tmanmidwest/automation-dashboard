@@ -34,6 +34,12 @@ export interface StackDeployOpts {
   build?: boolean;
   /** `compose build --no-cache --pull` then recreate — force a full rebuild of locally-built images. */
   forceRebuild?: boolean;
+  /**
+   * With `pull`: some services run an image found only on this host, which
+   * `--pull always` would fail on (it overrides their pull_policy). Pull just these
+   * services by name, then `up --pull missing`. See app-replicator/compose-builds.ts.
+   */
+  pullOnly?: string[];
 }
 
 /** Git source for a stack. */
@@ -245,6 +251,15 @@ export class DockerStackService {
           const detail = tail(b.stderr || b.stdout, 3000);
           await this.record(instanceId, project, 'error', detail);
           return { ok: false, message: `Image rebuild failed: ${detail}` };
+        }
+      }
+      if (opts.pull && opts.pullOnly?.length) {
+        onProgress?.('Pulling images…');
+        const p = await runSsh(target.ssh, `docker compose -p ${shellQuote(project)} ${fileArgs} pull ${opts.pullOnly.map(shellQuote).join(' ')}`, undefined, UP_TIMEOUT_MS);
+        if (p.code !== 0) {
+          const detail = tail(p.stderr || p.stdout, 3000);
+          await this.record(instanceId, project, 'error', detail);
+          return { ok: false, message: `Image pull failed: ${detail}` };
         }
       }
       const flags = composeUpFlags(opts);
@@ -737,7 +752,7 @@ function safeComposeRel(gitPath?: string | null): string {
 /** `docker compose up` flags from the deploy options (shared by compose + git deploys). */
 function composeUpFlags(opts: StackDeployOpts): string {
   return [
-    opts.pull ? '--pull always' : '',
+    opts.pull ? (opts.pullOnly ? '--pull missing' : '--pull always') : '',
     (opts.build || opts.forceRebuild) ? '--build' : '',
     (opts.forceRecreate || opts.forceRebuild) ? '--force-recreate' : '',
     opts.removeOrphans ? '--remove-orphans' : '',

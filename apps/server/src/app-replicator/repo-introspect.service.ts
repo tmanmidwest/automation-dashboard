@@ -7,6 +7,7 @@ import { SecretsService } from '../secrets/secrets.service';
 import { assertSafeGitUrl, assertSafeGitRef, gitSafeEnv } from '../common/git-safety';
 import type { GitCredential, IntrospectRepoInput, IntrospectResult, ReplicatorVariable, ReplicatorStarter } from '@cerebro/shared';
 import { introspectCompose, parseDotenv, envFileVariables, mergeEnvFileVars } from './compose-introspect';
+import { composeBuilds } from './compose-builds';
 import {
   detectGeneratedCompose, dockerfileStarterCompose, UNDETECTED_REPO_MESSAGE, STARTERS_FOUND_MESSAGE,
   COMPOSE_LIKE_RE, DOCKERFILE_LIKE_RE, BUILD_ROOT_MARKERS, type GeneratedCompose,
@@ -55,7 +56,8 @@ export class RepoIntrospectService {
 
   /**
    * Read a pasted compose file (an app with no Git repo). There's no source tree to
-   * build from, so a `build:` is refused up front rather than failing at deploy.
+   * build from, so a `build:` that needs files is refused up front rather than failing
+   * at deploy (a self-contained inline Dockerfile is fine; see compose-builds.ts).
    */
   introspectText(compose: string): IntrospectResult {
     const text = String(compose ?? '').replace(/\r\n/g, '\n');
@@ -63,8 +65,14 @@ export class RepoIntrospectService {
     if (Buffer.byteLength(text) > PASTED_COMPOSE_MAX_BYTES) {
       throw new BadRequestException(`The compose file is larger than ${Math.round(PASTED_COMPOSE_MAX_BYTES / 1024)}KB.`);
     }
-    if (/^\s+build\s*:/m.test(text)) {
-      throw new BadRequestException('This compose builds an image ("build:"), which needs the source code — register the app from its Git repo instead, or use a prebuilt "image:".');
+    // An inline Dockerfile that needs no files (e.g. Cerebro's "Patch the base image")
+    // builds anywhere; a build from source files needs the repo.
+    const needsSource = composeBuilds(text).filter((b) => !b.selfContained);
+    if (needsSource.length) {
+      throw new BadRequestException(
+        `This compose builds an image from source files (${needsSource.map((b) => `${b.service} ${b.why}`).join('; ')}), and a pasted compose has no source folder. ` +
+        'Register the app from its Git repo instead, or replace that build: with the "image:" it produces.',
+      );
     }
     const parsed = introspectCompose(text);
     if (!parsed.services.length) throw new BadRequestException('No services found — the compose needs a top-level "services:" block.');
