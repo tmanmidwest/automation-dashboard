@@ -1077,7 +1077,7 @@ function RegisterDialog({ gitSecrets, onClose, onRegistered, setErr }: {
               placeholder={'services:\n  app:\n    image: ghcr.io/you/app:latest\n    container_name: ${APP_CONTAINER_NAME:-app}\n    ports:\n      - "${APP_HOST_PORT:-8080}:8080"'}
               onChange={(e) => { setCompose(e.target.value); setResult(null); }} />
             <p className="text-xs text-muted-foreground">
-              Uses prebuilt images only (no <code>build:</code>). Make the host port a <code>{'${VAR:-default}'}</code> so each
+              Uses prebuilt images (a <code>build:</code> only with an inline Dockerfile that needs no files). Make the host port a <code>{'${VAR:-default}'}</code> so each
               deployment gets its own; a redeploy pulls the latest image.
             </p>
           </div>
@@ -3488,7 +3488,7 @@ function PortainerImportDialog({ gitSecrets, initialStack, onClose, onRegistered
                 <Label>Changes Cerebro made</Label>
                 {draft.changes.map((c, i) => (
                   <div key={i} className="text-xs rounded-md border border-border/60 px-3 py-1.5">
-                    <span className="text-muted-foreground">{c.service ? `${c.service}: ` : ''}{c.kind === 'env-file' ? 'env file' : 'bind mount'}</span>{' '}
+                    <span className="text-muted-foreground">{c.service ? `${c.service}: ` : ''}{c.kind === 'env-file' ? 'env file' : c.kind === 'build' ? 'image build' : 'bind mount'}</span>{' '}
                     <code>{c.from}</code> → <code>{c.to}</code>
                     {c.note && <span className="block text-amber-400">⚠ {c.note}</span>}
                   </div>
