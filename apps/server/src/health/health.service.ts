@@ -4,6 +4,7 @@ import {
   DEFAULT_HEALTH_INTERVAL_SEC,
   DEFAULT_HEALTH_THRESHOLDS,
   annotateDisks,
+  driveKey,
   type DiskOverrideMode,
   type FabricHealthFrame,
   type HealthDiskOverride,
@@ -18,6 +19,8 @@ import {
   type HealthSettings,
   type HealthStatus,
   type HealthThresholds,
+  type HealthHardware,
+  type HealthHwBaseline,
 } from '@cerebro/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
@@ -36,6 +39,7 @@ import {
   type RecentPoint,
 } from './health-assess';
 import { toUpdateStatus, type StoredStatus } from '../os-updates/os-updates.logic';
+import { acknowledge, hardwareIssues, hardwareView, nextBaseline, sanitizeHardware, type TempPoint } from './hardware-assess';
 
 const SETTINGS_KEY = 'health.settings';
 /** Samples older than this (a very long offline backlog) are dropped on ingest. */
@@ -126,13 +130,15 @@ export class HealthService implements OnModuleInit {
         if (raw === undefined) continue;
         const v = Number(raw);
         const isPct = k.endsWith('Pct');
-        if (!Number.isFinite(v) || v < 1 || (isPct ? v > 100 : v > 1440)) {
+        const isTemp = k.endsWith('C');
+        if (!Number.isFinite(v) || v < 1 || (isPct ? v > 100 : isTemp ? v > 150 : v > 1440)) {
           throw new BadRequestException(`Invalid value for ${k}.`);
         }
         t[k] = v;
       }
       if (t.diskWarnPct > t.diskCritPct) throw new BadRequestException('Disk warning must be at or below disk critical.');
       if (t.memWarnPct > t.memCritPct) throw new BadRequestException('Memory warning must be at or below memory critical.');
+      if (t.driveWearWarnPct > t.driveWearCritPct) throw new BadRequestException('Drive wear warning must be at or below drive wear critical.');
       next.thresholds = t;
     }
     const intervalChanged = next.intervalSec !== this.settingsCache.intervalSec;
@@ -157,9 +163,11 @@ export class HealthService implements OnModuleInit {
       .map((s) => ({ ...s, at: s.at > now + 60_000 ? now : s.at, spanSec: Math.min(s.spanSec, maxSpan) }))
       .filter((s) => s.at >= now - MAX_BACKLOG_MS);
     const inventory = sanitizeInventory(frame.inventory);
+    const hardware = sanitizeHardware(frame.hardware);
     // A Waypoint deferring to an agent on the same machine: keep its inventory (so the
     // pairing stays current) but drop samples an older agent may still send.
-    if (this.sameBox.isDeferring(agentId)) samples.length = 0;
+    const deferring = this.sameBox.isDeferring(agentId);
+    if (deferring) samples.length = 0;
 
     if (samples.length) {
       // The flat "disk %" column keeps only disks Health watches (no simulator images / NAS shares).
@@ -182,23 +190,34 @@ export class HealthService implements OnModuleInit {
           diskReadBps: s.diskReadBps ?? null,
           diskWriteBps: s.diskWriteBps ?? null,
           disks: s.disks?.length ? Object.fromEntries(s.disks.map((d) => [d.mount, d.pct])) : Prisma.JsonNull,
+          cpuTempC: s.hw?.cpuTempC ?? null,
+          cpuWatts: s.hw?.cpuWatts ?? null,
+          powerWatts: s.hw?.powerWatts ?? null,
         })),
       });
     }
 
     const latest = samples.reduce<HealthSample | null>((a, s) => (!a || s.at > a.at ? s : a), null);
-    if (!latest && !inventory) return;
-    const existing = await this.prisma.agentHealth.findUnique({ where: { agentId }, select: { at: true } });
+    const hw = deferring ? null : hardware;
+    if (!latest && !inventory && !hw) return;
+    const existing = await this.prisma.agentHealth.findUnique({ where: { agentId }, select: { at: true, hardwareBaseline: true } });
     const useLatest = latest && (!existing || latest.at >= existing.at.getTime());
     const invData = inventory
       ? { inventory: inventory as unknown as Prisma.InputJsonValue, inventoryAt: new Date(), autoRole: detectRole(inventory) }
       : {};
     const sampleData = useLatest ? { at: new Date(latest.at), sample: latest as unknown as Prisma.InputJsonValue } : {};
+    const hwData = hw
+      ? {
+          hardware: hw as unknown as Prisma.InputJsonValue,
+          hardwareAt: new Date(),
+          hardwareBaseline: nextBaseline(existing?.hardwareBaseline as HealthHwBaseline | null, hw) as unknown as Prisma.InputJsonValue,
+        }
+      : {};
     await this.prisma.agentHealth.upsert({
       where: { agentId },
-      update: { ...sampleData, ...invData },
+      update: { ...sampleData, ...invData, ...hwData },
       // Inventory can arrive before the first sample: store an empty sample at epoch.
-      create: { agentId, at: new Date(0), sample: {}, ...sampleData, ...invData },
+      create: { agentId, at: new Date(0), sample: {}, ...sampleData, ...invData, ...hwData },
     });
     // New inventory can pair (or unpair) a Waypoint with an agent on the same box.
     if (inventory) void this.sameBox.refresh().catch(() => undefined);
@@ -283,6 +302,25 @@ export class HealthService implements OnModuleInit {
     return { requested: this.registry.requestHealthNow(agentId) };
   }
 
+  /** Ask the agent to re-read drives, ZFS pools and ECC now (agent 0.15+). */
+  checkHardware(agentId: string): { requested: boolean } {
+    return { requested: this.registry.requestHardwareCheck(agentId) };
+  }
+
+  /**
+   * "Mark as seen": a drive's (or the ECC) error counters as they stand now become the
+   * baseline, so the issue clears until they go up again.
+   */
+  async acknowledgeHardware(agentId: string, what: { drive?: string; ecc?: boolean }): Promise<HealthMachine> {
+    const row = await this.prisma.agentHealth.findUnique({ where: { agentId }, select: { hardware: true, hardwareBaseline: true } });
+    if (!row?.hardware) throw new NotFoundException('No hardware report from this machine yet.');
+    const hw = sanitizeHardware(row.hardware);
+    if (what.drive && !(hw?.drives ?? []).some((d) => driveKey(d) === what.drive)) throw new NotFoundException('Drive not found on this machine.');
+    const next = acknowledge(row.hardwareBaseline as HealthHwBaseline | null, hw, what);
+    await this.prisma.agentHealth.update({ where: { agentId }, data: { hardwareBaseline: next as unknown as Prisma.InputJsonValue } });
+    return this.machine(agentId);
+  }
+
   // ── Read side ─────────────────────────────────────────────────────────────
 
   async fleet(): Promise<HealthFleet> {
@@ -334,7 +372,7 @@ export class HealthService implements OnModuleInit {
 
     // Raw samples for the sustained checks — and at least the last 16 min, which also
     // fills the sparkline past the newest 5-minute rollup.
-    const recentSince = new Date(now.getTime() - (Math.max(t.memMinutes, t.cpuMinutes, 15) + 1) * 60_000);
+    const recentSince = new Date(now.getTime() - (Math.max(t.memMinutes, t.cpuMinutes, t.cpuTempMinutes, 15) + 1) * 60_000);
     const sparkCutoff = new Date(Math.floor((now.getTime() - 10 * 60_000) / 300_000) * 300_000);
     const daySince = new Date(now.getTime() - 86_400_000);
     const weekSince = hourStart(now.getTime() - 7 * 86_400_000);
@@ -346,7 +384,7 @@ export class HealthService implements OnModuleInit {
     const [recent, day, week, month, sinceCutoff, spark] = await Promise.all([
       this.prisma.agentHealthSample.findMany({
         where: { ...idFilter, at: { gte: recentSince } },
-        select: { agentId: true, at: true, cpuPct: true, memPct: true },
+        select: { agentId: true, at: true, cpuPct: true, memPct: true, cpuTempC: true },
         orderBy: { at: 'asc' },
       }),
       this.prisma.agentHealthSample.groupBy({ by: ['agentId'], where: { ...idFilter, at: { gte: daySince } }, _sum: { spanSec: true } }),
@@ -363,7 +401,7 @@ export class HealthService implements OnModuleInit {
     const recentBy = new Map<string, RecentPoint[]>();
     for (const r of recent) {
       const arr = recentBy.get(r.agentId) ?? [];
-      arr.push({ at: r.at, cpuPct: r.cpuPct, memPct: r.memPct });
+      arr.push({ at: r.at, cpuPct: r.cpuPct, memPct: r.memPct, cpuTempC: r.cpuTempC });
       recentBy.set(r.agentId, arr);
     }
     const sum = (rows: Array<{ agentId: string; _sum: Record<string, number | null> }>) =>
@@ -412,14 +450,27 @@ export class HealthService implements OnModuleInit {
       const override = normalizeRole(a.healthRole);
       const role = override ?? normalizeRole(h?.autoRole) ?? detectRole(inventory, a.os);
       const online = this.registry.statusOf(a.id, a.status) === 'online';
+      const hwReport = h?.hardware ? sanitizeHardware(h.hardware) : null;
+      const baseline = (h?.hardwareBaseline as HealthHwBaseline | null) ?? null;
+      const recent = recentBy.get(a.id) ?? [];
+      const hwIssues = hardwareIssues({
+        hardware: hwReport,
+        baseline,
+        fast: latest?.hw,
+        recent: recent.map<TempPoint>((p) => ({ at: p.at, cpuTempC: p.cpuTempC ?? null })),
+        thresholds: t,
+        intervalSec: this.settingsCache.intervalSec,
+        now,
+      });
       const assessment = assess({
         role,
         online,
         lastSeenAt: a.lastSeenAt,
         latest,
         latestAt,
-        recent: recentBy.get(a.id) ?? [],
+        recent,
         thresholds: t,
+        hardwareIssues: hwIssues,
         intervalSec: this.settingsCache.intervalSec,
         agentVersion: a.agentVersion,
         now,
@@ -450,6 +501,7 @@ export class HealthService implements OnModuleInit {
           week: availability(7 * 86_400, (weekBy.get(a.id) ?? 0) + (recentOnlineBy.get(a.id) ?? 0), now, a.createdAt),
           month: availability(30 * 86_400, (monthBy.get(a.id) ?? 0) + (recentOnlineBy.get(a.id) ?? 0), now, a.createdAt),
         },
+        hardware: hardwareView(hwReport, baseline, t),
         updates: toUpdateStatus(a.updateStatus as StoredStatus | null),
         mode: a.mode,
         alsoRunning: this.sameBox.companionsOf(a.id),
@@ -486,6 +538,9 @@ export class HealthService implements OnModuleInit {
           read: r.diskReadBps,
           write: r.diskWriteBps,
           disks: disksOf(r.disks),
+          cpuTemp: r1(r.cpuTempC),
+          cpuWatts: r1(r.cpuWatts),
+          power: r0(r.powerWatts),
         })),
       };
     }
@@ -512,6 +567,9 @@ export class HealthService implements OnModuleInit {
       read: r0(r.readAvg),
       write: r0(r.writeAvg),
       disks: disksOf(r.disks),
+      cpuTemp: r1(r.cpuTempMax),
+      cpuWatts: r1(r.cpuWattsAvg),
+      power: r0(r.powerAvg),
     }));
     const bins = new Map<number, typeof raw>();
     for (const r of raw) {
@@ -542,6 +600,9 @@ export class HealthService implements OnModuleInit {
         read: r0(avg(b.map((r) => r.diskReadBps))),
         write: r0(avg(b.map((r) => r.diskWriteBps))),
         disks: disksOf(lastDisks),
+        cpuTemp: r1(max(b.map((r) => r.cpuTempC))),
+        cpuWatts: r1(avg(b.map((r) => r.cpuWatts))),
+        power: r0(avg(b.map((r) => r.powerWatts))),
       });
     }
     return { range, resolution: spec.res, points };

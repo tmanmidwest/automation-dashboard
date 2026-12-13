@@ -7,6 +7,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **Hardware health** (docs/health-monitoring.md, "Hardware"; agent 0.15.0, migration 0084). On
+  Linux the agent now reads CPU/board temperatures and fans (hwmon), CPU power (RAPL), and, through
+  the server's management chip read locally with `ipmitool` (no iDRAC/iLO licence needed), power at
+  the wall, inlet/exhaust temps, fans and power-supply status. Every 30 min it checks every drive
+  with `smartctl` (SMART verdict, SSD/NVMe life used, temperature, bad-sector counters; sleeping
+  drives are not woken), ZFS pools and ECC memory errors. New Hardware panel, CPU temperature and
+  Power charts, fleet chips, alerts `health.drive`, `health.drive_wear`, `health.zfs`,
+  `health.temperature`, `health.hardware`, and Posture findings `hardware-failing` (Act Now) and
+  `hardware-wearing`.
+
 ### Changed
 - **Health disks: every disk shown, only real ones alert** (docs/health-monitoring.md, "Disks";
   migration 0083; agent 0.14.0). Disks are sorted into Main / Extra / Network / Virtual; only Main

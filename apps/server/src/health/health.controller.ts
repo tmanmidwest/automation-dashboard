@@ -115,6 +115,21 @@ export class HealthController {
     return this.health.setDiskOverride(agentId, body.mount, body.mode ?? null, user?.displayName || user?.email || null);
   }
 
+  /** Ask the agent to re-read drives, ZFS pools and ECC now (agent 0.15+). */
+  @Post(':agentId/hardware/check')
+  @RequirePermissions('fabric:read')
+  checkHardware(@Param('agentId') agentId: string): { requested: boolean } {
+    return this.health.checkHardware(agentId);
+  }
+
+  /** "Mark as seen": a drive's (or the ECC) error counters as they are now stop counting as new. */
+  @Post(':agentId/hardware/ack')
+  @RequirePermissions('fabric:manage')
+  ackHardware(@Param('agentId') agentId: string, @Body() body: { drive?: string; ecc?: boolean }): Promise<HealthMachine> {
+    if (!body || (typeof body.drive !== 'string' && body.ecc !== true)) throw new BadRequestException('Give drive (its key) or ecc: true.');
+    return this.health.acknowledgeHardware(agentId, { drive: typeof body.drive === 'string' ? body.drive : undefined, ecc: body.ecc === true });
+  }
+
   /** Ask the agent for a fresh sample now. */
   @Post(':agentId/refresh')
   @RequirePermissions('fabric:read')

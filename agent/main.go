@@ -38,7 +38,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const agentVersion = "0.14.0"
+const agentVersion = "0.15.0"
 
 // Connection-loop sentinels. errAgentGone means the broker positively reported
 // this agent was removed (HTTP 410) — we self-uninstall. errAuthRejected means
@@ -164,6 +164,7 @@ func agentMain(stop <-chan struct{}) {
 	// Resource health runs independently of the connection so a box that drops
 	// off the network still records what happened and reports it on reconnect.
 	go health.run()
+	go hardware.run()
 	// OS update checks (and signed install/restart commands); see updates.go.
 	updates = newUpdater(cfg)
 	go updates.run()
@@ -307,6 +308,7 @@ func run(cfg config, cred string, stop <-chan struct{}) (bool, error) {
 
 	// Fresh connection: re-send inventory so the broker always has current facts.
 	health.requestInventory()
+	hardware.resend()
 	updates.onConnect()
 
 	// Reader goroutine: routes frames and surfaces the first read error.
@@ -348,10 +350,15 @@ func run(cfg config, cred string, stop <-chan struct{}) (bool, error) {
 		case <-ticker.C:
 			sess.writeJSON(map[string]string{"t": "heartbeat"})
 		case <-healthFlush.C:
-			if samples, inv := health.drain(); len(samples) > 0 || inv != nil {
+			samples, inv := health.drain()
+			hw := hardware.take()
+			if len(samples) > 0 || inv != nil || hw != nil {
 				frame := map[string]any{"t": "health", "samples": samples}
 				if inv != nil {
 					frame["inventory"] = inv
+				}
+				if hw != nil {
+					frame["hardware"] = hw
 				}
 				sess.writeJSON(frame)
 			}
@@ -839,6 +846,8 @@ func (s *session) onControl(msg []byte) {
 		if c.HealthIntervalMs != nil {
 			health.setInterval(*c.HealthIntervalMs)
 		}
+	case "hardware-check":
+		hardware.checkNow()
 	case "health-now":
 		health.now()
 	case "updates-check":

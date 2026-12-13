@@ -14,6 +14,8 @@ import { CandidateScanService } from './candidate-scan.service';
 import { KevService } from '../vuln-intel/kev.service';
 import { coverageFindings } from '../health/coverage.findings';
 import { transportFindings } from '../fabric/agent-transport';
+import { hardwareFindings } from '../health/hardware.findings';
+import { DEFAULT_HEALTH_THRESHOLDS, type HealthSettings } from '@cerebro/shared';
 import { buildFindings, ctDomains, npmNameGuards, sortFindings, eolProducts, productVersions, wanIps, type CtInput, type VersionCveInput } from './posture';
 import { PostureTrackingService } from './posture-tracking.service';
 import { OutsideInService } from './outside-in.service';
@@ -332,7 +334,7 @@ export class TopologyService {
             void this.candidates.refresh(graph.imageFixes, (id) => !!kevMap?.has(id.toUpperCase())).then((changed) => { if (changed) this.cache = null; }).catch(() => undefined);
           // Exposure paths use the findings for their hops; path combos become a finding too.
           graph.exposure = buildExposure(graph, graph.findings, npmNameGuards(input));
-          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture()), ...(await this.coveragePosture(graph)), ...(await this.agentTransportPosture())]);
+          graph.findings = sortFindings([...graph.findings, ...comboFindings(graph.exposure, new Map(graph.nodes.map((n) => [n.id, n]))), ...(await this.osUpdatePosture()), ...(await this.stackBackupPosture()), ...(await this.coveragePosture(graph)), ...(await this.agentTransportPosture()), ...(await this.hardwarePosture())]);
           this.step('findings', 'done', `${graph.findings.length} finding${graph.findings.length === 1 ? '' : 's'}`);
         } catch (err) {
           graph.imageFixes = undefined;
@@ -399,6 +401,22 @@ export class TopologyService {
       return findings;
     } catch {
       return []; // table missing before migration
+    }
+  }
+
+  /** Failing drives, degraded ZFS pools, PSU/fan faults, worn SSDs (docs/health-monitoring.md#hardware). */
+  private async hardwarePosture() {
+    try {
+      const saved = await this.settings.get<Partial<HealthSettings>>('health.settings').catch(() => null);
+      const t = { ...DEFAULT_HEALTH_THRESHOLDS, ...(saved?.thresholds ?? {}) };
+      const rows = await this.prisma.agentHealth.findMany({
+        where: { agent: { status: { notIn: ['pending', 'revoked', 'deleting'] } } },
+        select: { agentId: true, hardware: true, hardwareBaseline: true, sample: true, agent: { select: { name: true } } },
+      });
+      const skip = this.sameBox.deferringIds();
+      return hardwareFindings(rows.filter((r) => !skip.has(r.agentId)).map((r) => ({ ...r, name: r.agent.name })), t);
+    } catch {
+      return []; // columns missing before migration
     }
   }
 

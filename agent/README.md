@@ -11,7 +11,9 @@ Over that one connection it carries:
   network. See [`docs/fabric-remote-access.md`](../docs/fabric-remote-access.md) and
   [`docs/fabric-waypoints.md`](../docs/fabric-waypoints.md).
 - **Machine health** — CPU, memory, disks, network, uptime and hardware inventory for
-  the **Health** page. See [`docs/health-monitoring.md`](../docs/health-monitoring.md).
+  the **Health** page, plus on Linux hardware health: temperatures, fans, power, power
+  supplies (local IPMI), SMART drive health and wear, ZFS pools and ECC errors. See
+  [`docs/health-monitoring.md`](../docs/health-monitoring.md) ("Hardware").
 - **OS updates** — pending updates from the machine's own package manager, signed
   installs, restarts, and apt lock **Repair**. See [`docs/os-updates.md`](../docs/os-updates.md).
 - **Signed self-updates** — the agent updates itself to the version Cerebro ships

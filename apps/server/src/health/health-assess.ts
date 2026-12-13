@@ -1,4 +1,5 @@
 import { DISK_KINDS, type DiskKind } from '@cerebro/shared';
+import { sanitizeHwFast } from './hardware-assess';
 import type {
   HealthAvailability,
   HealthInventory,
@@ -33,6 +34,8 @@ export interface RecentPoint {
   at: Date;
   cpuPct: number | null;
   memPct: number | null;
+  /** Agent 0.15+: hottest CPU temperature. */
+  cpuTempC?: number | null;
 }
 
 export interface AssessInput {
@@ -49,6 +52,8 @@ export interface AssessInput {
   intervalSec: number;
   agentVersion?: string | null;
   now?: Date;
+  /** Hardware issues (drives, ZFS, ECC, temperatures, fans, PSUs) from hardware-assess.ts. */
+  hardwareIssues?: HealthIssue[];
 }
 
 export interface Assessment {
@@ -158,6 +163,8 @@ export function assess(i: AssessInput): Assessment {
     issues.push({ key: 'cpu', severity: 'warning', message: `CPU above ${t.cpuWarnPct}% for ${t.cpuMinutes} min (now ${Math.round(i.latest.cpuPct ?? 0)}%)` });
   }
 
+  issues.push(...(i.hardwareIssues ?? []));
+
   const crit = issues.filter((x) => x.severity === 'critical').length;
   const warn = issues.length - crit;
   const score = Math.max(0, 100 - crit * 40 - warn * 15);
@@ -237,6 +244,7 @@ export function sanitizeSample(raw: unknown): HealthSample | null {
     netTxBps: num(r.netTxBps),
     uptimeSec: num(r.uptimeSec),
     procs: num(r.procs, 0, 10_000_000),
+    hw: sanitizeHwFast(r.hw),
   };
 }
 
