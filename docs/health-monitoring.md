@@ -148,14 +148,32 @@ page just says so.
 | Drive health: SMART pass/fail, SSD/NVMe life used, temperature, power-on hours, reallocated / pending / uncorrectable / media / CRC counts | `smartctl --scan-open` then `smartctl --json -a -n standby` per drive (RAID cards via the scan's `-d` type) | every 30 min, ~45 s after start, and on **Check drives** | `smartmontools` (installed with Proxmox) |
 | ZFS pools: state, capacity, error counts, last scrub | `zpool list -H -p` and `zpool status -p` | every 30 min | ZFS |
 | Memory (ECC) errors since boot | EDAC counters in `/sys/devices/system/edac/mc` | every 30 min | ECC RAM |
+| Raspberry Pi under-voltage and throttling (now / since restart) | firmware `get_throttled` in sysfs, else `vcgencmd get_throttled` (once a minute), else the `rpi_volt` hwmon alarm (under-voltage now only) | every sample | nothing (agent 0.16+) |
 
 Drives that are spun down are not woken (`-n standby`); the page keeps their last figures and says
 they were asleep. Anything a machine doesn't have is left out, never sent as zero.
+
+Behind a RAID card that smartctl can see through (`megaraid,N`, `cciss`, `aacraid` …) only the
+physical disks are listed; the card's logical volumes (e.g. "DELL PERC H730 Mini") have no SMART
+of their own and are left out so disks aren't counted twice. Inside a VM or container nothing is
+read (an LXC sees the host's `/sys`, so its readings would be the host's); agents before 0.16 sent
+those anyway and the server drops them.
+
+**Get more from this machine** (agent 0.16+ reports the board, whether the firmware lists a
+management chip, and its disk buses): the Hardware panel sorts each machine into server /
+desktop-mini PC / single-board computer / virtual and only suggests what that hardware can use.
+`ipmitool` is offered only where a management chip exists (SMBIOS type 38 or `/dev/ipmi0`);
+`smartmontools` only where a disk can report SMART (NVMe, SATA/SAS, USB), never for SD/eMMC-only
+Pis, which instead get a note to keep backups current or move to a USB SSD/NVMe. Machines with no
+wall-power meter get a pointer to a Home Assistant smart plug with energy monitoring. The same
+guidance is in the MCP tools as `hardwareKind`, `hardwareGaps` (steps) and `hardwareNotes`.
 
 **Issues** (they score and alert like the others):
 
 | Issue | Severity | Alert (default delivery) |
 | --- | --- | --- |
+| Pi under-voltage now (critical) or since the last restart (warning) | as noted | `health.hardware` (right away) |
+| Pi throttling to stay cool | warning | `health.temperature` |
 | Drive failed its SMART self-check, NVMe critical warning, spare blocks at/below the drive's limit, SSD life used ≥ wear critical (90%) | critical | `health.drive` (right away) |
 | New reallocated, pending, uncorrectable or media errors since the drive was first seen or last **Mark as seen** | warning | `health.drive` (right away) |
 | SSD life used ≥ wear warning (80%), drive above its temperature limit (HDD 55 °C, SSD/NVMe 70 °C), new CRC (cable) errors | warning | `health.drive_wear` (digest) |

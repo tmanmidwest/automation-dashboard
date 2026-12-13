@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 const smartNVMe = `{
   "smartctl": {"exit_status": 0, "messages": []},
@@ -222,5 +225,70 @@ func TestSummarizeHwmon(t *testing.T) {
 	summarizeHwmon([]hwmonReading{{Chip: "k10temp", Label: "Tctl", C: 70.25}}, f2)
 	if f2.CPUTempC == nil || *f2.CPUTempC != 70.3 {
 		t.Fatalf("amd: %+v", f2.CPUTempC)
+	}
+}
+
+func TestDropRaidVolumes(t *testing.T) {
+	in := []hwDrive{
+		{Device: "/dev/bus/0", DevType: "sat+megaraid,4", Model: "CT2000MX500SSD1", Serial: "A", Type: "ssd", Health: "passed"},
+		{Device: "/dev/bus/0", DevType: "megaraid,1", Model: "SEAGATE ST91000640SS", Serial: "B", Type: "hdd", Health: "passed"},
+		{Device: "/dev/sda", Model: "DELL PERC H730 Mini", Serial: "VD1", Type: "unknown", Health: "unknown"},
+		{Device: "/dev/sdb", Model: "DELL PERC H730 Mini", Serial: "VD2", Type: "unknown", Health: "unknown"},
+		{Device: "/dev/nvme0", Model: "Samsung 980", Serial: "C", Type: "nvme", Health: "passed"},
+	}
+	out := dedupeDrives(in)
+	if len(out) != 3 {
+		t.Fatalf("want 3 physical drives, got %d: %+v", len(out), out)
+	}
+	for _, d := range out {
+		if d.Model == "DELL PERC H730 Mini" {
+			t.Fatalf("RAID volume kept: %+v", d)
+		}
+	}
+	// Without passthrough the volume is all there is: keep it.
+	solo := dedupeDrives([]hwDrive{{Device: "/dev/sda", Model: "DELL PERC H730 Mini", Serial: "VD1", Type: "unknown", Health: "unknown"}})
+	if len(solo) != 1 {
+		t.Fatalf("lone RAID volume dropped")
+	}
+}
+
+func TestClassifyDiskBuses(t *testing.T) {
+	names := []string{"loop0", "mmcblk0", "mmcblk0boot0", "sda", "sdb", "nvme0n1", "dm-0", "zram0", "sr0"}
+	paths := map[string]string{
+		"sda": "/sys/devices/platform/scb/fd500000.pcie/pci0000:00/0000:01:00.0/usb2/2-1/2-1:1.0/host0/target0:0:0/0:0:0:0/block/sda",
+		"sdb": "/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sdb",
+	}
+	got := strings.Join(classifyDiskBuses(names, paths), ",")
+	if got != "mmc,nvme,sata,usb" {
+		t.Fatalf("got %q", got)
+	}
+	if b := classifyDiskBuses([]string{"vda", "loop1"}, nil); len(b) != 1 || b[0] != "virtio" {
+		t.Fatalf("virtio: %v", b)
+	}
+}
+
+func TestJoinBoard(t *testing.T) {
+	if g := joinBoard("Dell Inc.", "PowerEdge R730"); g != "Dell Inc. PowerEdge R730" {
+		t.Fatal(g)
+	}
+	if g := joinBoard("To Be Filled By O.E.M.", "Default string"); g != "" {
+		t.Fatal(g)
+	}
+	if g := joinBoard("System manufacturer", "B550M DS3H"); g != "B550M DS3H" {
+		t.Fatal(g)
+	}
+}
+
+func TestParseThrottled(t *testing.T) {
+	p, ok := parseThrottled("throttled=0x50005")
+	if !ok || !p.UnderVoltNow || !p.ThrottledNow || p.CappedNow || !p.UnderVoltSinceBoot || !p.ThrottledSinceBoot || p.SoftTempSinceBoot {
+		t.Fatalf("%+v", p)
+	}
+	p, ok = parseThrottled("0\n")
+	if !ok || p.UnderVoltNow || p.UnderVoltSinceBoot || p.Raw != "0x0" {
+		t.Fatalf("%+v", p)
+	}
+	if _, ok := parseThrottled("garbage"); ok {
+		t.Fatal("garbage parsed")
 	}
 }

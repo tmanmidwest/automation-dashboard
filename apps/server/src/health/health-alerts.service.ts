@@ -22,6 +22,7 @@ const ALERT_FOR: Partial<Record<HealthIssue['key'], string>> = {
   fan: 'health.hardware',
   psu: 'health.hardware',
   ecc: 'health.hardware',
+  power: 'health.hardware',
 };
 
 /** What "back to normal" refers to in a Recovered alert. */
@@ -40,13 +41,15 @@ function recoveredWhat(key: string, subject: string): string {
     case 'zfs':
       return `ZFS pool ${subject}`;
     case 'temp':
-      return subject === 'cpu' ? 'CPU temperature' : `${subject} temperature`;
+      return subject === 'cpu' ? 'CPU temperature' : subject === 'throttle' ? 'Thermal throttling' : `${subject} temperature`;
     case 'fan':
       return `Fan ${subject}`;
     case 'psu':
       return subject;
     case 'ecc':
       return 'Memory (ECC) errors';
+    case 'power':
+      return 'Power supply voltage';
   }
   return key;
 }

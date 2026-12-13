@@ -90,6 +90,7 @@ func readFastSensors(rs *raplState) *hwFast {
 		}
 	}
 	summarizeHwmon(temps, f)
+	f.Pi = readPiPower()
 	if len(f.Fans) > 24 {
 		f.Fans = f.Fans[:24]
 	}
@@ -97,6 +98,69 @@ func readFastSensors(rs *raplState) *hwFast {
 		f.CPUWatts = w
 	}
 	return f
+}
+
+var (
+	piMu       sync.Mutex
+	piVcAt     time.Time
+	piVcLast   *hwPiPower
+	piVcAbsent bool
+)
+
+// readPiPower: Raspberry Pi under-voltage / throttling flags. The firmware's
+// get_throttled sysfs file (Raspberry Pi kernels), else `vcgencmd get_throttled`
+// (at most once a minute), else the mainline rpi_volt hwmon alarm (under-voltage now
+// only). nil on anything that isn't a Pi.
+func readPiPower() *hwPiPower {
+	for _, g := range []string{
+		"/sys/devices/platform/soc/soc:firmware/get_throttled",
+		"/sys/devices/platform/soc*/*firmware/get_throttled",
+		"/sys/devices/platform/*firmware*/get_throttled",
+	} {
+		m, _ := filepath.Glob(g)
+		for _, p := range m {
+			if pw, ok := parseThrottled(readTrim(p)); ok {
+				pw.Source = "firmware"
+				return pw
+			}
+		}
+	}
+	piMu.Lock()
+	defer piMu.Unlock()
+	if !piVcAbsent {
+		if time.Since(piVcAt) < time.Minute {
+			if piVcLast != nil {
+				return piVcLast
+			}
+		} else if _, err := exec.LookPath("vcgencmd"); err == nil {
+			piVcAt = time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			out, code, err := runOutStdout(ctx, "vcgencmd", "get_throttled")
+			cancel()
+			if err == nil && code == 0 {
+				if pw, ok := parseThrottled(out); ok {
+					pw.Source = "vcgencmd"
+					piVcLast = pw
+					return pw
+				}
+			}
+			piVcLast = nil
+		} else {
+			piVcAbsent = true
+		}
+	}
+	dirs, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
+	for _, d := range dirs {
+		if readTrim(filepath.Join(d, "name")) != "rpi_volt" {
+			continue
+		}
+		v := readTrim(filepath.Join(d, "in0_lcrit_alarm"))
+		if v == "" {
+			continue
+		}
+		return &hwPiPower{UnderVoltNow: v == "1", Source: "hwmon"}
+	}
+	return nil
 }
 
 // watts: CPU package power from the RAPL energy counters since the last call.
@@ -232,14 +296,56 @@ func collectHardwareReport() *hardwareReport {
 		rep.Tools.Sensors = true
 	}
 
+	rep.Tools.BMC = rep.Tools.IpmiDev || smbiosHasIPMI()
+	rep.Tools.Board = boardName()
+	if !rep.Tools.Virtual {
+		rep.Tools.DiskBuses = diskBuses()
+	}
+
 	if rep.Tools.Smartctl && !rep.Tools.Virtual {
 		rep.Drives = collectSmart()
 	}
 	if rep.Tools.Zpool {
 		rep.Pools = collectZFS()
 	}
-	rep.ECC = collectEDAC()
+	// A container reads the host's EDAC counters: they aren't its own.
+	if !rep.Tools.Virtual {
+		rep.ECC = collectEDAC()
+	}
 	return rep
+}
+
+// smbiosHasIPMI: the firmware lists an IPMI device (SMBIOS type 38), i.e. the board
+// has a management chip even before the ipmi_si driver is loaded.
+func smbiosHasIPMI() bool {
+	m, _ := filepath.Glob("/sys/firmware/dmi/entries/38-*")
+	return len(m) > 0
+}
+
+// boardName: the device-tree model on ARM boards, else DMI vendor + product.
+func boardName() string {
+	if b, err := os.ReadFile("/proc/device-tree/model"); err == nil {
+		if s := strings.TrimSpace(strings.TrimRight(string(b), "\x00")); s != "" {
+			return truncate(s, 80)
+		}
+	}
+	return truncate(joinBoard(readTrim("/sys/class/dmi/id/sys_vendor"), readTrim("/sys/class/dmi/id/product_name")), 80)
+}
+
+// diskBuses lists the buses of the machine's whole disks (not partitions, loop, RAM,
+// device-mapper or optical drives).
+func diskBuses() []string {
+	ents, _ := os.ReadDir("/sys/block")
+	var names []string
+	paths := map[string]string{}
+	for _, e := range ents {
+		n := e.Name()
+		names = append(names, n)
+		if real, err := filepath.EvalSymlinks(filepath.Join("/sys/block", n)); err == nil {
+			paths[n] = real
+		}
+	}
+	return classifyDiskBuses(names, paths)
 }
 
 func collectSmart() []hwDrive {

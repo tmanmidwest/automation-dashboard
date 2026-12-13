@@ -26,8 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Power charts, fleet chips, alerts `health.drive`, `health.drive_wear`, `health.zfs`,
   `health.temperature`, `health.hardware`, and Posture findings `hardware-failing` (Act Now) and
   `hardware-wearing`.
+- **Health hardware: "Get more from this machine"** (agent 0.16.0, no migration). Per-machine
+  guidance on the Hardware panel and in MCP (`hardwareKind`, `hardwareGaps`, `hardwareNotes`):
+  ipmitool only on servers with a management chip, smartmontools only where a drive has SMART,
+  SD-card Pis get a backup/USB-SSD note, no-meter boxes get a smart-plug pointer.
+- **Raspberry Pi under-voltage and throttling** (agent 0.16.0): read from the Pi firmware; under-voltage
+  now = critical, since restart = warning (`health.hardware`); throttling to stay cool = warning
+  (`health.temperature`). Shown as a Power supply / CPU speed row on the Hardware panel.
 
 ### Changed
+- **Health hardware fixes:** RAID logical volumes (PERC etc.) no longer listed beside the physical
+  disks behind them (proxmoxmain showed 18 drives for 11); VMs/containers no longer report the
+  host's CPU temperature, watts or ECC counts (server drops them now; agent 0.16 stops sending).
 - **Health disks: every disk shown, only real ones alert** (docs/health-monitoring.md, "Disks";
   migration 0083; agent 0.14.0). Disks are sorted into Main / Extra / Network / Virtual; only Main
   and Extra (or disks you choose to Watch) score, drive the fleet row and send `health.disk`

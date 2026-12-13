@@ -74,6 +74,23 @@ type hwFast struct {
 	Temps      []hwTemp `json:"temps,omitempty"`
 	Fans       []hwFan  `json:"fans,omitempty"`
 	PSUs       []hwPSU  `json:"psus,omitempty"`
+	// Raspberry Pi firmware flags: under-voltage and throttling (agent 0.16+).
+	Pi *hwPiPower `json:"pi,omitempty"`
+}
+
+// hwPiPower is the Raspberry Pi firmware's get_throttled bitfield, decoded. "Now" is
+// the current state; "SinceBoot" stays set until the next restart.
+type hwPiPower struct {
+	UnderVoltNow       bool   `json:"underVoltNow"`
+	UnderVoltSinceBoot bool   `json:"underVoltSinceBoot"`
+	CappedNow          bool   `json:"cappedNow"`
+	CappedSinceBoot    bool   `json:"cappedSinceBoot"`
+	ThrottledNow       bool   `json:"throttledNow"`
+	ThrottledSinceBoot bool   `json:"throttledSinceBoot"`
+	SoftTempNow        bool   `json:"softTempNow"`
+	SoftTempSinceBoot  bool   `json:"softTempSinceBoot"`
+	Raw                string `json:"raw,omitempty"`
+	Source             string `json:"source"` // firmware | vcgencmd | hwmon
 }
 
 // hwDrive is one physical drive's SMART summary.
@@ -131,6 +148,15 @@ type hwTools struct {
 	Zpool    bool `json:"zpool"`
 	Sensors  bool `json:"sensors"` // any hwmon temperature at all
 	Virtual  bool `json:"virtual"` // a VM/container: no physical sensors or drives to read
+	// The firmware describes a management chip (SMBIOS type 38) or /dev/ipmi0 exists:
+	// only then is ipmitool worth installing (agent 0.16+).
+	BMC bool `json:"bmc"`
+	// What the machine says it is: device-tree model on ARM boards ("Raspberry Pi 5
+	// Model B Rev 1.0"), DMI vendor + product on PCs and servers.
+	Board string `json:"board,omitempty"`
+	// Buses its physical disks sit on: nvme, sata (also SAS/RAID), usb, mmc (SD/eMMC,
+	// which has no SMART), virtio. Lets the page say whether smartctl would help.
+	DiskBuses []string `json:"diskBuses,omitempty"`
 }
 
 // hardwareReport is the slow report, sent as "hardware" on the health frame.
@@ -222,7 +248,8 @@ func (h *hardwareCollector) collectSlow() {
 
 // fast builds the per-sample block (nil when there is nothing to say).
 func (h *hardwareCollector) fast() *hwFast {
-	if !hardwareSupported() {
+	// A container sees the host's /sys (hwmon, RAPL): those readings aren't its own.
+	if !hardwareSupported() || runningVirtual() {
 		return nil
 	}
 	f := readFastSensors(&h.rapl)
@@ -260,7 +287,7 @@ func (h *hardwareCollector) resend() {
 
 func (f *hwFast) empty() bool {
 	return f.CPUTempC == nil && f.CPUWatts == nil && f.PowerWatts == nil && f.InletC == nil &&
-		len(f.Temps) == 0 && len(f.Fans) == 0 && len(f.PSUs) == 0
+		len(f.Temps) == 0 && len(f.Fans) == 0 && len(f.PSUs) == 0 && f.Pi == nil
 }
 
 // mergeIPMI adds BMC readings to the hwmon ones. The BMC's CPU temperature only

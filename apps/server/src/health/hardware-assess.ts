@@ -71,7 +71,23 @@ export function sanitizeHwFast(raw: unknown): HealthHwFast | undefined {
         return [{ label, ok: p.ok !== false, status: str(p.status, 160), watts: num(p.watts, 0, 100_000) }];
       })
     : undefined;
+  const pi = obj(r.pi);
+  const flag = (k: string) => pi?.[k] === true;
   const out: HealthHwFast = {
+    pi: pi
+      ? {
+          underVoltNow: flag('underVoltNow'),
+          underVoltSinceBoot: flag('underVoltSinceBoot'),
+          cappedNow: flag('cappedNow'),
+          cappedSinceBoot: flag('cappedSinceBoot'),
+          throttledNow: flag('throttledNow'),
+          throttledSinceBoot: flag('throttledSinceBoot'),
+          softTempNow: flag('softTempNow'),
+          softTempSinceBoot: flag('softTempSinceBoot'),
+          raw: str(pi.raw, 16),
+          source: str(pi.source, 16) ?? 'firmware',
+        }
+      : undefined,
     cpuTempC: temp(r.cpuTempC),
     cpuTempHigh: temp(r.cpuTempHigh),
     cpuTempCrit: temp(r.cpuTempCrit),
@@ -142,20 +158,47 @@ export function sanitizeHardware(raw: unknown): HealthHardware | null {
     : undefined;
   const e = obj(r.ecc);
   const t = obj(r.tools) ?? {};
+  const virtual = t.virtual === true;
+  const BUSES = new Set(['nvme', 'sata', 'usb', 'mmc', 'virtio']);
   return {
     at,
-    drives,
+    drives: drives ? dropRaidVolumes(drives) : undefined,
     pools,
-    ecc: e ? { corrected: cnt(e.corrected) ?? 0, uncorrected: cnt(e.uncorrected) ?? 0 } : undefined,
+    // A container reads the host's EDAC counters (agents before 0.16 sent them): not its own.
+    ecc: e && !virtual ? { corrected: cnt(e.corrected) ?? 0, uncorrected: cnt(e.uncorrected) ?? 0 } : undefined,
     tools: {
       smartctl: t.smartctl === true,
       ipmitool: t.ipmitool === true,
       ipmiDevice: t.ipmiDevice === true,
       zpool: t.zpool === true,
       sensors: t.sensors === true,
-      virtual: t.virtual === true,
+      virtual,
+      bmc: typeof t.bmc === 'boolean' ? t.bmc : undefined,
+      board: str(t.board, 80),
+      diskBuses: Array.isArray(t.diskBuses) ? [...new Set(t.diskBuses.filter((b): b is string => typeof b === 'string' && BUSES.has(b)))] : undefined,
     },
   };
+}
+
+/** smartctl -d types that read a physical disk behind a RAID card. */
+const RAID_PASSTHROUGH = /\b(megaraid|cciss|aacraid|3ware|areca|hpt|sssraid)\b/i;
+
+/**
+ * When the disks behind a RAID card are read directly (megaraid,N …), the card's
+ * logical volumes (/dev/sda = "DELL PERC H730 Mini") are left out: they have no SMART
+ * of their own and would count every disk twice. Agent 0.16+ does this too.
+ */
+export function dropRaidVolumes(drives: HealthDrive[]): HealthDrive[] {
+  if (!drives.some((d) => d.devType && RAID_PASSTHROUGH.test(d.devType))) return drives;
+  return drives.filter((d) => !(!d.devType && d.health === 'unknown' && d.type === 'unknown'));
+}
+
+/**
+ * A VM or container has no hardware of its own. Agents before 0.16 inside an LXC read
+ * the host's /sys and sent its CPU temperature and watts as their own: drop those.
+ */
+export function isGuest(hw: Pick<HealthHardware, 'tools'> | null | undefined, inventory: { virtRole?: string } | null | undefined): boolean {
+  return hw?.tools?.virtual === true || inventory?.virtRole === 'guest';
 }
 
 // ── Baselines ("since you last looked") ─────────────────────────────────────
@@ -343,6 +386,16 @@ export function hardwareIssues(i: HardwareIssueInput): HealthIssue[] {
   }
   for (const p of f?.psus ?? []) {
     if (!p.ok) out.push({ key: 'psu', severity: 'critical', subject: p.label, message: `${p.label}: ${p.status ?? 'fault'}` });
+  }
+  // Raspberry Pi firmware flags (agent 0.16+).
+  const pi = f?.pi;
+  if (pi?.underVoltNow) {
+    out.push({ key: 'power', severity: 'critical', subject: 'under-voltage', message: 'Under-voltage now: the power supply can\'t keep up, which corrupts SD cards and causes random crashes. Use the official supply and a short, thick cable; power USB drives from a powered hub.' });
+  } else if (pi?.underVoltSinceBoot) {
+    out.push({ key: 'power', severity: 'warning', subject: 'under-voltage', message: 'Under-voltage happened since the last restart (the supply dipped under load). Check the power supply and cable; this clears after a restart once the supply holds up.' });
+  }
+  if (pi && !pi.underVoltNow && (pi.throttledNow || pi.softTempNow)) {
+    out.push({ key: 'temp', severity: 'warning', subject: 'throttle', message: 'The Pi is slowing itself down to stay cool. Add a heatsink or fan, or improve airflow.' });
   }
   return out;
 }

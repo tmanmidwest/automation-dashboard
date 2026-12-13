@@ -253,7 +253,84 @@ func dedupeDrives(in []hwDrive) []hwDrive {
 		}
 		out = append(out, d)
 	}
+	return dropRaidVolumes(out)
+}
+
+// raidPassthrough: smartctl -d types that read a physical disk behind a RAID card.
+var raidPassthrough = regexp.MustCompile(`(?i)\b(megaraid|cciss|aacraid|3ware|areca|hpt|sssraid)\b`)
+
+// dropRaidVolumes: when the disks behind a RAID card are read directly (megaraid,N …),
+// the card's logical volumes (/dev/sda = "DELL PERC H730 Mini") are left out: they
+// have no SMART of their own and would count every disk twice.
+func dropRaidVolumes(in []hwDrive) []hwDrive {
+	pass := false
+	for _, d := range in {
+		if raidPassthrough.MatchString(d.DevType) {
+			pass = true
+			break
+		}
+	}
+	if !pass {
+		return in
+	}
+	out := in[:0:0]
+	for _, d := range in {
+		if d.DevType == "" && d.Health == "unknown" && d.Type == "unknown" {
+			continue
+		}
+		out = append(out, d)
+	}
 	return out
+}
+
+// classifyDiskBuses turns /sys/block names (and where each links to) into the set of
+// buses the machine's disks use.
+func classifyDiskBuses(names []string, realPath map[string]string) []string {
+	seen := map[string]bool{}
+	for _, n := range names {
+		var bus string
+		switch {
+		case strings.HasPrefix(n, "nvme"):
+			bus = "nvme"
+		case strings.HasPrefix(n, "mmcblk"):
+			if strings.Contains(n, "boot") || strings.Contains(n, "rpmb") {
+				continue
+			}
+			bus = "mmc"
+		case strings.HasPrefix(n, "sd"):
+			if strings.Contains(realPath[n], "/usb") {
+				bus = "usb"
+			} else {
+				bus = "sata"
+			}
+		case strings.HasPrefix(n, "vd"), strings.HasPrefix(n, "xvd"):
+			bus = "virtio"
+		default:
+			continue // loop, ram, zram, dm-, md, sr, nbd …
+		}
+		seen[bus] = true
+	}
+	out := make([]string, 0, len(seen))
+	for b := range seen {
+		out = append(out, b)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// joinBoard: "Dell Inc." + "PowerEdge R730" → "Dell Inc. PowerEdge R730", leaving out
+// the placeholders cheap boards ship with.
+func joinBoard(vendor, product string) string {
+	junk := regexp.MustCompile(`(?i)^(to be filled|default string|system product name|system manufacturer|not specified|none|o\.e\.m\.?)`)
+	var parts []string
+	for _, p := range []string{vendor, product} {
+		p = strings.TrimSpace(p)
+		if p == "" || junk.MatchString(p) {
+			continue
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, " ")
 }
 
 // ── ipmitool ────────────────────────────────────────────────────────────────
@@ -596,4 +673,29 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+// ── Raspberry Pi power ──────────────────────────────────────────────────────
+
+// parseThrottled decodes the firmware's get_throttled value ("0x50005", "50005" or
+// vcgencmd's "throttled=0x50005").
+func parseThrottled(s string) (*hwPiPower, bool) {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '='); i >= 0 {
+		s = s[i+1:]
+	}
+	s = strings.TrimPrefix(strings.ToLower(s), "0x")
+	if s == "" {
+		return nil, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return nil, false
+	}
+	bit := func(n uint) bool { return v&(1<<n) != 0 }
+	return &hwPiPower{
+		UnderVoltNow: bit(0), CappedNow: bit(1), ThrottledNow: bit(2), SoftTempNow: bit(3),
+		UnderVoltSinceBoot: bit(16), CappedSinceBoot: bit(17), ThrottledSinceBoot: bit(18), SoftTempSinceBoot: bit(19),
+		Raw: "0x" + strconv.FormatUint(v, 16),
+	}, true
 }

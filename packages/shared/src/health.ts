@@ -198,6 +198,22 @@ export interface HealthHwFast {
   temps?: HealthHwTemp[];
   fans?: HealthHwFan[];
   psus?: HealthHwPSU[];
+  /** Raspberry Pi firmware flags (agent 0.16+): "Now" = current, "SinceBoot" = until next restart. */
+  pi?: HealthPiPower;
+}
+
+export interface HealthPiPower {
+  underVoltNow: boolean;
+  underVoltSinceBoot: boolean;
+  cappedNow: boolean;
+  cappedSinceBoot: boolean;
+  throttledNow: boolean;
+  throttledSinceBoot: boolean;
+  softTempNow: boolean;
+  softTempSinceBoot: boolean;
+  raw?: string;
+  /** firmware | vcgencmd | hwmon (hwmon only knows under-voltage now). */
+  source: string;
 }
 
 export type HealthDriveType = 'hdd' | 'ssd' | 'nvme' | 'unknown';
@@ -255,6 +271,12 @@ export interface HealthHwTools {
   sensors: boolean;
   /** A VM / container: nothing physical to read. */
   virtual: boolean;
+  /** Agent 0.16+: the firmware lists a management chip (SMBIOS type 38) or /dev/ipmi0 exists. Undefined on older agents. */
+  bmc?: boolean;
+  /** Agent 0.16+: device-tree model on ARM boards, DMI vendor + product elsewhere. */
+  board?: string;
+  /** Agent 0.16+: buses its physical disks sit on (nvme, sata, usb, mmc, virtio). */
+  diskBuses?: string[];
 }
 
 /** The slow hardware report (every 30 min): drives, ZFS pools, ECC memory errors. */
@@ -362,7 +384,9 @@ export type HealthStatus = 'ok' | 'warning' | 'critical' | 'offline' | 'unknown'
 export type HealthIssueKey =
   | 'offline' | 'disk' | 'memory' | 'cpu' | 'inodes' | 'stale'
   // Hardware (agent 0.15+)
-  | 'temp' | 'drive' | 'drive_wear' | 'zfs' | 'fan' | 'psu' | 'ecc';
+  | 'temp' | 'drive' | 'drive_wear' | 'zfs' | 'fan' | 'psu' | 'ecc'
+  // Raspberry Pi under-voltage (agent 0.16+)
+  | 'power';
 
 export interface HealthIssue {
   key: HealthIssueKey;
@@ -517,4 +541,149 @@ export interface HealthSeries {
   /** "raw" | "5m" | "1h" — the resolution the points came from. */
   resolution: string;
   points: HealthSeriesPoint[];
+}
+
+// ── "Get more from this machine" (Health → Hardware, MCP hardwareGaps) ──────
+
+export type HardwareKind = 'server' | 'pc' | 'sbc' | 'virtual' | 'other-os' | 'unknown';
+
+export interface HardwareStep {
+  /** What it unlocks, e.g. "Drive health (SMART)". */
+  title: string;
+  /** Command to run on the machine. */
+  command?: string;
+  /** One sentence on why / what to expect. */
+  detail?: string;
+}
+
+export interface HardwareAdvice {
+  kind: HardwareKind;
+  /** "Raspberry Pi 5 Model B Rev 1.0", "Server with a management chip", … */
+  label: string;
+  /** What Cerebro already reads on it. */
+  reading: string[];
+  /** Things to install or turn on to see more. */
+  steps: HardwareStep[];
+  /** Limits no install fixes, with what to do instead. */
+  notes: string[];
+}
+
+export interface HardwareAdviceInput {
+  os?: string | null;
+  agentVersion?: string | null;
+  tools?: HealthHwTools | null;
+  inventory?: Pick<HealthInventory, 'arch' | 'virtRole' | 'cpuModel'> | null;
+  fast?: HealthHwFast | null;
+  driveCount?: number;
+  poolCount?: number;
+  hasEcc?: boolean;
+}
+
+const SBC_RE = /raspberry pi|odroid|orange pi|rock ?(pi|\d)|radxa|jetson|pine64|banana pi|libre computer|khadas/i;
+
+function verAtLeast(v: string, min: string): boolean {
+  const a = v.replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const b = min.split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  return true;
+}
+
+/** Which kind of box this is, from what the agent reports. */
+export function hardwareKind(i: HardwareAdviceInput): HardwareKind {
+  const os = (i.os ?? '').toLowerCase();
+  if (os && os !== 'linux') return 'other-os';
+  const t = i.tools;
+  if (t?.virtual || i.inventory?.virtRole === 'guest') return 'virtual';
+  if (!t) return 'unknown';
+  if (t.board && SBC_RE.test(t.board)) return 'sbc';
+  if (t.bmc || t.ipmiDevice || i.fast?.powerWatts != null || i.fast?.psus?.length) return 'server';
+  const arch = (i.inventory?.arch ?? '').toLowerCase();
+  if (/^(arm|aarch)/.test(arch)) return 'sbc';
+  return 'pc';
+}
+
+/**
+ * Plain-words guidance for one machine: what is read, what to install to read more,
+ * and what can't be read on this kind of hardware (with the alternative).
+ */
+export function hardwareAdvice(i: HardwareAdviceInput): HardwareAdvice {
+  const kind = hardwareKind(i);
+  const t = i.tools;
+  const f = i.fast ?? undefined;
+  const steps: HardwareStep[] = [];
+  const notes: string[] = [];
+  const reading: string[] = [];
+  const board = t?.board;
+
+  if (kind === 'other-os') {
+    return { kind, label: 'Not Linux', reading, steps, notes: ['Hardware readings (temperatures, drives, power) are Linux-only for now.'] };
+  }
+  if (kind === 'virtual') {
+    return { kind, label: 'Virtual machine or container', reading, steps, notes: ['Temperatures, fans, drives and power are read on the host it runs on, not inside it.'] };
+  }
+  if (!t) {
+    const old = i.agentVersion && !verAtLeast(i.agentVersion, '0.15.0');
+    return {
+      kind,
+      label: 'Unknown',
+      reading,
+      steps: old ? [{ title: 'Update the agent', detail: `Agent ${i.agentVersion} is too old to read hardware (needs 0.15.0+). It updates itself on its next connect.` }] : [],
+      notes: old ? [] : ['No hardware report yet. The agent sends one a minute or so after it connects, then every 30 minutes.'],
+    };
+  }
+
+  if (f?.cpuTempC != null) reading.push('CPU temperature');
+  if (f?.cpuWatts != null) reading.push('CPU power');
+  if (f?.fans?.length) reading.push(`${f.fans.length} fan${f.fans.length === 1 ? '' : 's'}`);
+  if (f?.powerWatts != null) reading.push('power at the wall');
+  if (f?.inletC != null) reading.push('inlet temperature');
+  if (f?.psus?.length) reading.push('power supplies');
+  if (f?.pi) reading.push('supply voltage and throttling');
+  if (i.driveCount) reading.push(`SMART on ${i.driveCount} drive${i.driveCount === 1 ? '' : 's'}`);
+  if (i.poolCount) reading.push('ZFS pools');
+  if (i.hasEcc) reading.push('ECC memory errors');
+
+  const buses = t.diskBuses;
+  const smartable = buses ? buses.some((b) => b === 'nvme' || b === 'sata' || b === 'usb') : undefined;
+  const sdOnly = buses ? buses.includes('mmc') && !smartable : false;
+  const oldAgent = t.bmc === undefined;
+
+  // Drives
+  if (!t.smartctl) {
+    if (kind === 'sbc') {
+      if (smartable) steps.push({ title: 'Drive health (SMART) for its USB / NVMe drive', command: 'apt install smartmontools', detail: 'Reads wear, temperature and bad sectors. SD cards report nothing either way.' });
+      else if (smartable === undefined) steps.push({ title: 'Drive health (SMART), if it has a USB or NVMe drive', command: 'apt install smartmontools', detail: 'SD cards and eMMC have no SMART, so skip this if it only boots from a card.' });
+    } else if (smartable !== false) {
+      steps.push({ title: 'Drive health (SMART)', command: 'apt install smartmontools', detail: 'Reads each drive\'s wear, temperature, power-on hours and bad sectors. Cerebro checks every 30 minutes and never wakes sleeping disks.' });
+    }
+  }
+  if (sdOnly) {
+    notes.push('It runs from an SD card or eMMC, which has no health data at all. Cards tend to fail without warning, so keep its backups current; moving the system to a USB SSD or NVMe drive makes drive health readable.');
+  }
+
+  // Management chip
+  if (kind === 'server') {
+    if (!t.ipmitool) steps.push({ title: 'Fans, inlet temperature, power at the wall and power supplies', command: 'apt install ipmitool', detail: 'Reads the server\'s management chip locally, so no iDRAC / iLO licence or network access is needed.' });
+    else if (!t.ipmiDevice) steps.push({ title: 'Load the management chip driver', command: 'modprobe ipmi_devintf ipmi_si', detail: 'ipmitool is installed but /dev/ipmi0 is missing. Cerebro tries this itself once; if it still fails, check the BIOS has IPMI over KCS enabled.' });
+  } else if (kind === 'pc' && oldAgent && !t.ipmitool) {
+    steps.push({ title: 'Only if this is a server with a management chip (Dell, Supermicro, HPE)', command: 'apt install ipmitool', detail: 'Desktops, mini PCs and NAS boxes don\'t have one; skip it there.' });
+  }
+
+  // Sensors
+  if (kind === 'pc' && (!t.sensors || !f?.fans?.length)) {
+    steps.push({ title: t.sensors ? 'Fan speeds and board temperatures' : 'Temperatures and fan speeds', command: 'apt install lm-sensors && sensors-detect --auto', detail: 'Loads the motherboard\'s sensor driver (nct6775, it87 …). Mini PCs and laptops often have no fan sensor to find.' });
+  }
+  if (kind === 'sbc' && !t.sensors) {
+    notes.push('No temperature sensor found. On Raspberry Pi OS the CPU sensor appears once the board\'s firmware drivers load; a minimal image may lack them.');
+  }
+
+  // Power
+  if (f?.powerWatts == null && kind !== 'server') {
+    notes.push(kind === 'sbc'
+      ? 'Boards like this have no power meter. To see watts, plug it into a smart plug with energy monitoring in Home Assistant.'
+      : `There is no wall-power meter on ${kind === 'pc' ? 'a desktop or mini PC' : 'this machine'}${f?.cpuWatts != null ? ' (CPU power is shown)' : ''}. A smart plug with energy monitoring in Home Assistant gives whole-machine watts.`);
+  }
+
+  const label = board || (kind === 'server' ? 'Server with a management chip' : kind === 'sbc' ? 'Single-board computer' : kind === 'pc' ? 'Desktop / mini PC' : 'Linux machine');
+  return { kind, label, reading, steps, notes };
 }

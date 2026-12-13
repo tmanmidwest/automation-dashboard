@@ -39,7 +39,7 @@ import {
   type RecentPoint,
 } from './health-assess';
 import { toUpdateStatus, type StoredStatus } from '../os-updates/os-updates.logic';
-import { acknowledge, hardwareIssues, hardwareView, nextBaseline, sanitizeHardware, type TempPoint } from './hardware-assess';
+import { acknowledge, hardwareIssues, hardwareView, isGuest, nextBaseline, sanitizeHardware, type TempPoint } from './hardware-assess';
 
 const SETTINGS_KEY = 'health.settings';
 /** Samples older than this (a very long offline backlog) are dropped on ingest. */
@@ -170,8 +170,15 @@ export class HealthService implements OnModuleInit {
     if (deferring) samples.length = 0;
 
     if (samples.length) {
+      const row = await this.prisma.agent.findUnique({
+        where: { id: agentId },
+        select: { os: true, health: { select: { inventory: true, hardware: true } } },
+      });
+      // Inside a VM/container any sensor readings are the host's (agents before 0.16 in an LXC sent them).
+      const guest = isGuest(hardware ?? sanitizeHardware(row?.health?.hardware), inventory ?? (row?.health?.inventory as HealthInventory | null));
+      if (guest) for (const s of samples) delete s.hw;
       // The flat "disk %" column keeps only disks Health watches (no simulator images / NAS shares).
-      const os = (await this.prisma.agent.findUnique({ where: { id: agentId }, select: { os: true } }))?.os ?? null;
+      const os = row?.os ?? null;
       const overrides = this.diskOverrides.get(agentId);
       await this.prisma.agentHealthSample.createMany({
         skipDuplicates: true,
@@ -443,14 +450,20 @@ export class HealthService implements OnModuleInit {
       const rawSample = h?.sample as HealthSample | Record<string, never> | undefined;
       const rawLatest = rawSample && typeof (rawSample as HealthSample).at === 'number' ? (rawSample as HealthSample) : null;
       // Each disk gets its kind (main / extra / network / virtual) and whether Health watches it.
+      const hwReport = h?.hardware ? sanitizeHardware(h.hardware) : null;
+      const guest = isGuest(hwReport, inventory);
       const latest = rawLatest
-        ? { ...rawLatest, disks: annotateDisks(rawLatest.disks, inventory?.os ?? a.os, this.diskOverrides.get(a.id)) }
+        ? {
+            ...rawLatest,
+            disks: annotateDisks(rawLatest.disks, inventory?.os ?? a.os, this.diskOverrides.get(a.id)),
+            // Sensors seen from inside a VM/container belong to the host.
+            hw: guest ? undefined : rawLatest.hw,
+          }
         : null;
       const latestAt = latest && h ? h.at : null;
       const override = normalizeRole(a.healthRole);
       const role = override ?? normalizeRole(h?.autoRole) ?? detectRole(inventory, a.os);
       const online = this.registry.statusOf(a.id, a.status) === 'online';
-      const hwReport = h?.hardware ? sanitizeHardware(h.hardware) : null;
       const baseline = (h?.hardwareBaseline as HealthHwBaseline | null) ?? null;
       const recent = recentBy.get(a.id) ?? [];
       const hwIssues = hardwareIssues({
