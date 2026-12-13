@@ -238,6 +238,17 @@ export interface OsUpdateProxmoxGuest {
   name: string;
 }
 
+/** This machine is a Proxmox node: the guests on it go down when it restarts. */
+export interface OsUpdateProxmoxHost {
+  instanceId: string;
+  instanceName: string;
+  node: string;
+  /** Names of the VMs / containers running on it now ("name (VM 101)"). */
+  running: string[];
+  /** Every guest on the node, running or not (templates excluded). */
+  total: number;
+}
+
 /** Per-machine update state shown on Health. */
 export interface OsUpdateStatus {
   /** ISO; null before the first report. */
@@ -418,6 +429,8 @@ export interface OsUpdateMachine extends OsUpdateStatus {
   /** Can take Repair (apt, agent 0.9+). */
   canRepair: boolean;
   proxmoxGuest: OsUpdateProxmoxGuest | null;
+  /** Set when the machine is itself a Proxmox node: its guests restart with it. */
+  proxmoxHost?: OsUpdateProxmoxHost | null;
   lastRun: OsUpdateRun | null;
 }
 
