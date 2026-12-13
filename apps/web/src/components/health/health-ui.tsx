@@ -1,4 +1,4 @@
-import type { DiskKind, HealthAvailability, HealthDisk, HealthMachine, HealthRole, HealthStatus } from '@cerebro/shared';
+import type { DiskKind, HealthAvailability, HealthDisk, HealthMachine, HealthRole, HealthStatus, HealthThresholds } from '@cerebro/shared';
 import { Laptop, Server } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -184,5 +184,37 @@ export function Sparkline({ values, className, tone = 'stroke-primary' }: { valu
     <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} className={cn('overflow-visible', className)} aria-hidden>
       {segs.map((d, i) => <path key={i} d={d} fill="none" className={tone} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />)}
     </svg>
+  );
+}
+
+/** "61 °C" under the CPU sparkline when the agent reads a CPU temperature (agent 0.15+). */
+export function CpuTempChip({ m, t }: { m: HealthMachine; t?: HealthThresholds }) {
+  const hw = m.latest?.hw;
+  if (hw?.cpuTempC == null) return null;
+  const high = hw.cpuTempHigh ?? t?.cpuTempWarnC ?? 90;
+  const crit = hw.cpuTempCrit ?? high + 10;
+  const tone = hw.cpuTempC >= crit ? 'text-red-400' : hw.cpuTempC >= high ? 'text-amber-400' : 'text-muted-foreground';
+  return (
+    <div className={cn('text-[11px] tabular-nums mt-0.5', tone)} title={`Hottest CPU sensor${hw.powerWatts != null ? ` · ${Math.round(hw.powerWatts)} W at the wall` : ''}`}>
+      {Math.round(hw.cpuTempC)} °C{hw.powerWatts != null ? ` · ${Math.round(hw.powerWatts)} W` : ''}
+    </div>
+  );
+}
+
+/** "4 drives healthy" / "1 drive failing" chip for the fleet row (agent 0.15+). */
+export function DriveChip({ m }: { m: HealthMachine }) {
+  const drives = m.hardware?.drives ?? [];
+  if (!drives.length) return null;
+  const bad = drives.filter((d) => d.status === 'critical').length;
+  const watch = drives.filter((d) => d.status === 'warning').length;
+  const pools = (m.hardware?.pools ?? []).filter((p) => p.state !== 'ONLINE').length;
+  const title = drives.map((d) => `${d.model ?? d.device}  ${d.status === 'ok' ? 'healthy' : d.problems.join('; ')}`).join('\n');
+  return (
+    <div className="text-[11px] whitespace-nowrap mt-0.5" title={title}>
+      {bad ? <span className="text-red-400">{bad} drive{bad === 1 ? '' : 's'} failing</span>
+        : watch ? <span className="text-amber-400">{watch} drive{watch === 1 ? '' : 's'} to watch</span>
+        : <span className="text-muted-foreground">{drives.length} drive{drives.length === 1 ? '' : 's'} healthy</span>}
+      {pools > 0 && <span className="text-red-400"> · {pools} pool{pools === 1 ? '' : 's'} degraded</span>}
+    </div>
   );
 }

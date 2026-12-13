@@ -14,7 +14,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import { useAppTimeZone } from '@/lib/timezone';
 import {
-  PctBar, RoleIcon, Sparkline, STATUS_STYLE, StatusDot, fmtAgo, fmtDuration, fmtPct, osLabel, roleLabel, worstDisk, DiskCountChip,
+  PctBar, RoleIcon, Sparkline, STATUS_STYLE, StatusDot, fmtAgo, fmtDuration, fmtPct, osLabel, roleLabel, worstDisk, DiskCountChip, CpuTempChip, DriveChip,
 } from '@/components/health/health-ui';
 import { UpdatesChip } from '@/components/health/updates-ui';
 import { UpdatesTab } from '@/components/health/UpdatesTab';
@@ -268,6 +268,7 @@ function Row({ m, t, restart, onOpen }: { m: HealthMachine; t?: HealthThresholds
           <span className="w-10 tabular-nums text-right">{live ? fmtPct(m.latest?.cpuPct) : '—'}</span>
           <Sparkline values={m.spark.map((p) => p.cpu)} tone="stroke-sky-400" />
         </div>
+        {live && <CpuTempChip m={m} t={t} />}
       </td>
       <td className="px-3 py-2.5">
         <div className="flex items-center gap-2">
@@ -283,6 +284,7 @@ function Row({ m, t, restart, onOpen }: { m: HealthMachine; t?: HealthThresholds
             <div className="mt-1"><DiskCountChip m={m} warn={t?.diskWarnPct} /></div>
           </div>
         ) : m.latest?.disks?.length ? <DiskCountChip m={m} warn={t?.diskWarnPct} /> : <span className="text-muted-foreground">—</span>}
+        <DriveChip m={m} />
       </td>
       <td className="px-3 py-2.5 text-xs tabular-nums">
         <span className="text-emerald-400">{fmtDuration(m.availability.week.onlineSec)}</span>
@@ -310,6 +312,7 @@ function MobileCard({ m, t, restart, onOpen }: { m: HealthMachine; t?: HealthThr
           <p className="text-muted-foreground truncate">Disk {d ? diskLabel(d, m.inventory?.os ?? m.os) : ''}</p>
           <p className="tabular-nums">{d ? `${Math.round(d.pct)}%` : '—'}</p>
           {d && <PctBar pct={d.pct} warn={t?.diskWarnPct} crit={t?.diskCritPct} className="mt-1" />}
+          <DriveChip m={m} />
         </div>
       </div>
       <div className="mt-2 text-xs"><IssueText m={m} restart={restart} /></div>
@@ -334,6 +337,12 @@ function SettingsDialog({ settings, onClose, onSaved }: { settings: HealthSettin
     { key: 'cpuWarnPct', label: 'CPU warning', suffix: '%' },
     { key: 'cpuMinutes', label: 'CPU must stay high for', suffix: 'min' },
     { key: 'offlineMinutes', label: 'Server counts as offline after', suffix: 'min' },
+    { key: 'cpuTempWarnC', label: 'CPU temperature limit (if the sensor has none)', suffix: '°C' },
+    { key: 'cpuTempMinutes', label: 'CPU must stay hot for', suffix: 'min' },
+    { key: 'driveWearWarnPct', label: 'SSD wear warning', suffix: '%' },
+    { key: 'driveWearCritPct', label: 'SSD wear critical', suffix: '%' },
+    { key: 'hddTempWarnC', label: 'Hard drive temperature limit', suffix: '°C' },
+    { key: 'ssdTempWarnC', label: 'SSD / NVMe temperature limit', suffix: '°C' },
   ];
   async function save() {
     setBusy(true); setErr(null);

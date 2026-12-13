@@ -1172,6 +1172,11 @@ model AgentHealth {
   inventoryAt DateTime?
   /// Detected role: "server" | "workstation" (battery or desktop OS ⇒ workstation).
   autoRole    String?
+  /// Agent 0.15+: drives (SMART), ZFS pools, ECC counters (HealthHardware), every 30 min.
+  hardware         Json?
+  hardwareAt       DateTime?
+  /// Per-drive error counters when first seen / last "Mark as seen" (HealthHwBaseline).
+  hardwareBaseline Json?
   updatedAt   DateTime  @updatedAt
 }
 
@@ -1213,6 +1218,10 @@ model AgentHealthSample {
   diskWriteBps Float?
   /// { "<mount>": usedPct } for every filesystem.
   disks        Json?
+  /// Agent 0.15+: hottest CPU °C, CPU package W (RAPL), whole-system W (BMC).
+  cpuTempC     Float?
+  cpuWatts     Float?
+  powerWatts   Float?
 
   @@unique([agentId, at])
   @@index([at])
@@ -1242,6 +1251,9 @@ model AgentHealthRollup {
   writeAvg  Float?
   /// Last sample's per-mount used % in the bucket.
   disks     Json?
+  cpuTempMax  Float?
+  cpuWattsAvg Float?
+  powerAvg    Float?
 
   @@unique([agentId, res, bucket])
   @@index([res, bucket])

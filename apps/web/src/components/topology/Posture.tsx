@@ -31,6 +31,7 @@ export const CATEGORY_LABEL: Record<PostureCategory, string> = {
   backups: 'Backups',
   patching: 'Patching',
   hygiene: 'Hygiene',
+  hardware: 'Hardware',
 };
 
 export function SevPill({ severity, count, className }: { severity: PostureSeverity; count?: number; className?: string }) {

@@ -133,6 +133,52 @@ On the machine page each disk has **Ignore** (stop scoring and alerting) or **Wa
 Network or Virtual disk), saved on the server per machine and mount. Ignoring a disk with an open
 alert closes it without a "Recovered" email. Every choice is listed in Health settings with an Undo.
 
+## Hardware
+
+Agent 0.15+ on Linux also reads the machine's hardware. Put the agent on the physical host (a
+Proxmox node, a bare-metal Docker host, a Pi): a VM has no sensors or real drives to read, so its
+page just says so.
+
+| What | Where it comes from | How often | Needs on the host |
+| --- | --- | --- | --- |
+| CPU temperature (hottest package), board and GPU temps | hwmon in `/sys/class/hwmon` (coretemp, k10temp, acpitz…) | every sample | nothing; `lm-sensors` + `sensors-detect --auto` if no sensors show |
+| Fan speeds | hwmon fan inputs, or the management chip | every sample | as above, or `ipmitool` |
+| CPU power (W) | RAPL energy counters in `/sys/class/powercap` | every sample | nothing |
+| Power at the wall (W), inlet/exhaust temps, power-supply status, fans | the server's management chip (Dell iDRAC, Supermicro, HPE iLO) read **locally** with `ipmitool sdr elist` through `/dev/ipmi0` | every minute | `apt install ipmitool`. No BMC licence or network access needed; the agent runs `modprobe ipmi_devintf ipmi_si` once if the device is missing |
+| Drive health: SMART pass/fail, SSD/NVMe life used, temperature, power-on hours, reallocated / pending / uncorrectable / media / CRC counts | `smartctl --scan-open` then `smartctl --json -a -n standby` per drive (RAID cards via the scan's `-d` type) | every 30 min, ~45 s after start, and on **Check drives** | `smartmontools` (installed with Proxmox) |
+| ZFS pools: state, capacity, error counts, last scrub | `zpool list -H -p` and `zpool status -p` | every 30 min | ZFS |
+| Memory (ECC) errors since boot | EDAC counters in `/sys/devices/system/edac/mc` | every 30 min | ECC RAM |
+
+Drives that are spun down are not woken (`-n standby`); the page keeps their last figures and says
+they were asleep. Anything a machine doesn't have is left out, never sent as zero.
+
+**Issues** (they score and alert like the others):
+
+| Issue | Severity | Alert (default delivery) |
+| --- | --- | --- |
+| Drive failed its SMART self-check, NVMe critical warning, spare blocks at/below the drive's limit, SSD life used ≥ wear critical (90%) | critical | `health.drive` (right away) |
+| New reallocated, pending, uncorrectable or media errors since the drive was first seen or last **Mark as seen** | warning | `health.drive` (right away) |
+| SSD life used ≥ wear warning (80%), drive above its temperature limit (HDD 55 °C, SSD/NVMe 70 °C), new CRC (cable) errors | warning | `health.drive_wear` (digest) |
+| ZFS pool not ONLINE | critical | `health.zfs` (right away) |
+| ZFS read/write/checksum or data errors on an ONLINE pool | warning | `health.zfs` |
+| CPU at/over its own "high" mark (or the CPU temperature setting, 90 °C) for 5 min | warning | `health.temperature` (right away) |
+| CPU at its critical mark (or limit + 10 °C), or the management chip flags a temperature | critical / warning | `health.temperature` |
+| Management chip flags a fan, or a power supply reports a fault (AC lost, failure, redundancy lost) | critical | `health.hardware` (right away) |
+| ECC: uncorrectable errors (critical) or new corrected errors (warning) | as noted | `health.hardware` |
+
+Error counters are compared with a per-drive baseline (`AgentHealth.hardwareBaseline`): a drive's
+counters when first seen (pending starts at 0, since pending sectors are unreadable now). **Mark as
+seen** on a drive (or the ECC line) makes the current counts the baseline. Thresholds are in Health
+settings.
+
+Failing hardware also shows in **Posture** (category Hardware): `hardware-failing` (high, so it
+lands on Act Now) for failing drives, degraded pools and PSU/fan faults; `hardware-wearing`
+(medium) for worn SSDs, hot drives and corrected ECC errors. Temperatures stay out of Posture.
+
+On the page: a **Hardware** panel (sensor tiles, fans, temperatures, power supplies, drives, ZFS
+pools, ECC, and what to install to see more), **CPU temperature** and **Power** charts, and on the
+fleet list the CPU temperature / wall watts under the CPU sparkline and a drives chip under Disks.
+
 ## API
 
 All endpoints are under `/api/machine-health`. `/api/health` is the container liveness probe and is
@@ -148,6 +194,8 @@ not part of this API.
 | GET / PUT | `/api/machine-health/settings` | read `fabric:read`, write `fabric:manage` |
 | PUT | `/api/machine-health/:agentId/disks` `{ "mount": "…", "mode": "ignore" \| "watch" \| null }` | `fabric:manage` |
 | GET | `/api/machine-health/disk-overrides` | `fabric:read` |
+| POST | `/api/machine-health/:agentId/hardware/check` (re-read drives, ZFS, ECC now) | `fabric:read` |
+| POST | `/api/machine-health/:agentId/hardware/ack` `{ "drive": "<key>" }` or `{ "ecc": true }` | `fabric:manage` |
 
 ## Protocol
 
@@ -156,7 +204,8 @@ not part of this API.
 | broker → agent | `hello-ack.healthIntervalMs` | Cadence on connect (0 = off) |
 | broker → agent | `{ t: "health-config", healthIntervalMs }` | Live cadence change |
 | broker → agent | `{ t: "health-now" }` | Report immediately |
-| agent → broker | `{ t: "health", samples: HealthSample[], inventory?: HealthInventory }` | Queued samples (a backlog after a reconnect) and inventory when due |
+| broker → agent | `{ t: "hardware-check" }` | Re-read drives, ZFS and ECC now (0.15+) |
+| agent → broker | `{ t: "health", samples: HealthSample[], inventory?: HealthInventory, hardware?: HealthHardware }` | Queued samples (each may carry `hw`: temps, fans, watts, PSUs), inventory when due, and the 30-minute hardware report |
 
 Types are in `packages/shared/src/health.ts`. The server clamps and validates every field
 (`health-assess.ts`). It drops samples older than 24 h or more than 1 min in the future, and limits
@@ -165,12 +214,15 @@ how much time one sample can claim.
 ## Code map
 
 - Agent: `agent/health.go` (collector built on gopsutil), `agent/health_{linux,darwin,windows}.go`
-  (battery detection).
+  (battery detection), `agent/hardware*.go` (hardware: `hardware_parse.go` holds the smartctl /
+  ipmitool / zpool / hwmon parsers, unit-tested in `hardware_test.go`).
 - Server: `apps/server/src/health/`, including `health-assess.ts` (pure scoring and role logic),
   `health.service.ts` (ingest and read side), `health-retention.service.ts` and
   `health-alerts.service.ts`. Fabric hands health frames over through hooks set on
   `AgentRegistryService`, so Fabric doesn't depend on Health. Same-machine pairing of a Waypoint
   with an endpoint agent: `apps/server/src/fabric/same-box.ts` + `same-box.service.ts`.
+- Hardware: `hardware-assess.ts` (pure: sanitize, baselines, issues), `hardware.findings.ts`
+  (Posture). Migration `0084_agent_hardware`.
 - Tables: `AgentHealth` (latest snapshot + inventory), `AgentHealthSample` (raw) and
   `AgentHealthRollup` (5m/1h). Migration `0055_agent_health`.
 - Web: `apps/web/src/pages/Health.tsx`, `HealthDetail.tsx`, `components/health/`.

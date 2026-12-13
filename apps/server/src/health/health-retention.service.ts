@@ -63,14 +63,16 @@ export class HealthRetentionService {
     await this.prisma.$executeRaw(Prisma.sql`
       INSERT INTO "AgentHealthRollup" ("agentId", "res", "bucket", "samples", "onlineSec",
         "cpuAvg", "cpuMax", "memAvg", "memMax", "swapMax", "diskMax",
-        "netRxAvg", "netTxAvg", "readAvg", "writeAvg", "disks")
+        "netRxAvg", "netTxAvg", "readAvg", "writeAvg", "disks",
+        "cpuTempMax", "cpuWattsAvg", "powerAvg")
       SELECT "agentId", ${res}, b,
              count(*)::int,
              LEAST(sum("spanSec"), extract(epoch from ${width}::interval))::int,
              avg("cpuPct"), max(COALESCE("cpuMaxPct", "cpuPct")),
              avg("memPct"), max("memPct"), max("swapPct"), max("diskPct"),
              avg("netRxBps"), avg("netTxBps"), avg("diskReadBps"), avg("diskWriteBps"),
-             (array_agg("disks" ORDER BY "at" DESC) FILTER (WHERE "disks" IS NOT NULL))[1]
+             (array_agg("disks" ORDER BY "at" DESC) FILTER (WHERE "disks" IS NOT NULL))[1],
+             max("cpuTempC"), avg("cpuWatts"), avg("powerWatts")
       FROM (
         SELECT *, date_bin(${width}::interval, "at", TIMESTAMP '2000-01-01') AS b
         FROM "AgentHealthSample" WHERE "at" >= ${since}
@@ -83,7 +85,8 @@ export class HealthRetentionService {
         "swapMax" = EXCLUDED."swapMax", "diskMax" = EXCLUDED."diskMax",
         "netRxAvg" = EXCLUDED."netRxAvg", "netTxAvg" = EXCLUDED."netTxAvg",
         "readAvg" = EXCLUDED."readAvg", "writeAvg" = EXCLUDED."writeAvg",
-        "disks" = EXCLUDED."disks"
+        "disks" = EXCLUDED."disks",
+        "cpuTempMax" = EXCLUDED."cpuTempMax", "cpuWattsAvg" = EXCLUDED."cpuWattsAvg", "powerAvg" = EXCLUDED."powerAvg"
     `);
   }
 }

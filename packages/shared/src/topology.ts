@@ -185,7 +185,7 @@ export interface OutsideInSummary {
 }
 
 export type PostureSeverity = 'high' | 'medium' | 'low';
-export type PostureCategory = 'exposure' | 'encryption' | 'backups' | 'patching' | 'hygiene';
+export type PostureCategory = 'exposure' | 'encryption' | 'backups' | 'patching' | 'hygiene' | 'hardware';
 
 /** One thing worth fixing, computed from what the connectors already report. */
 export interface PostureFinding {

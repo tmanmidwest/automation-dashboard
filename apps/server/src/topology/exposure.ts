@@ -150,7 +150,7 @@ export function comboFindings(entries: ExposureEntry[], byId: Map<string, TopoNo
   if (!hits.length) return [];
   const sevOf = (h: Hit): PostureSeverity => (h.flags.some((f) => f.severity === 'high') || h.cats.size >= 3 ? 'high' : 'medium');
   hits.sort((a, b) => RANK[sevOf(b)] - RANK[sevOf(a)] || b.cats.size - a.cats.size);
-  const CAT: Record<string, string> = { exposure: 'exposure', encryption: 'no encryption', backups: 'backups', patching: 'unpatched', hygiene: 'hygiene' };
+  const CAT: Record<string, string> = { exposure: 'exposure', encryption: 'no encryption', backups: 'backups', patching: 'unpatched', hygiene: 'hygiene', hardware: 'hardware' };
   const last = (p: ExposurePath) => p.hops[p.hops.length - 1];
   return [
     {

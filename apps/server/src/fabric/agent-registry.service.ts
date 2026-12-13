@@ -199,6 +199,13 @@ export class AgentRegistryService {
     return true;
   }
 
+  /** Ask one connected agent to re-read drives / ZFS / ECC now (agent 0.15+). */
+  requestHardwareCheck(agentId: string): boolean {
+    if (!this.live.has(agentId)) return false;
+    this.send(agentId, { t: 'hardware-check' });
+    return true;
+  }
+
   /** Verify a presented agent credential; returns the agent id or null. */
   async authenticate(credential: string): Promise<string | null> {
     const outcome = await this.authenticateOutcome(credential);

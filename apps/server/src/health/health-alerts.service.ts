@@ -14,7 +14,42 @@ const ALERT_FOR: Partial<Record<HealthIssue['key'], string>> = {
   inodes: 'health.disk',
   memory: 'health.memory',
   cpu: 'health.cpu',
+  // Hardware (agent 0.15+, docs/health-monitoring.md#hardware)
+  drive: 'health.drive',
+  drive_wear: 'health.drive_wear',
+  zfs: 'health.zfs',
+  temp: 'health.temperature',
+  fan: 'health.hardware',
+  psu: 'health.hardware',
+  ecc: 'health.hardware',
 };
+
+/** What "back to normal" refers to in a Recovered alert. */
+function recoveredWhat(key: string, subject: string): string {
+  switch (key) {
+    case 'disk':
+    case 'inodes':
+      return `${subject || 'Disk'} usage`;
+    case 'memory':
+      return 'Memory';
+    case 'cpu':
+      return 'CPU';
+    case 'drive':
+    case 'drive_wear':
+      return 'Drive';
+    case 'zfs':
+      return `ZFS pool ${subject}`;
+    case 'temp':
+      return subject === 'cpu' ? 'CPU temperature' : `${subject} temperature`;
+    case 'fan':
+      return `Fan ${subject}`;
+    case 'psu':
+      return subject;
+    case 'ecc':
+      return 'Memory (ECC) errors';
+  }
+  return key;
+}
 
 /**
  * Turns Health issues into alerts (docs/health-monitoring.md). Runs every minute
@@ -105,7 +140,7 @@ export class HealthAlertsService implements OnModuleInit {
         // You ignored this disk (or it's now known to be a simulator image / NAS share):
         // close the alert without a "Recovered" email — nothing recovered.
         if ((key === 'disk' || key === 'inodes') && subject && m.unwatchedMounts.has(subject)) continue;
-        const what = key === 'disk' || key === 'inodes' ? `${subject || 'Disk'} usage` : key === 'memory' ? 'Memory' : 'CPU';
+        const what = recoveredWhat(key, subject ?? '');
         await this.notifications
           .dispatchAlert('health.recovered', {
             title: `Recovered: ${label} — ${what} back to normal`,

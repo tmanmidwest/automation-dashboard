@@ -80,6 +80,8 @@ type healthSample struct {
 	NetTxBps     *float64     `json:"netTxBps,omitempty"`
 	UptimeSec    uint64       `json:"uptimeSec,omitempty"`
 	Procs        int          `json:"procs,omitempty"`
+	// Temperatures, fans, power (hardware.go); absent in VMs and on non-Linux.
+	HW *hwFast `json:"hw,omitempty"`
 }
 
 type healthInventory struct {
@@ -316,6 +318,7 @@ func (h *healthCollector) collect(span time.Duration) healthSample {
 	h.lastNetRx, h.lastNetTx, h.haveNet = rx, tx, okNet
 	h.lastRead, h.lastWrite, h.haveDisk = rd, wr, okDisk
 	h.lastRateAt = now
+	s.HW = hardware.fast()
 	return s
 }
 

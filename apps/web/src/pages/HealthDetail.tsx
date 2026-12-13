@@ -15,6 +15,7 @@ import {
 } from '@/components/health/health-ui';
 import { useUpdatesLive } from '@/components/health/useUpdatesLive';
 import { DisksPanel } from '@/components/health/DisksPanel';
+import { HardwarePanel } from '@/components/health/HardwarePanel';
 import { connectionText } from '@/components/health/ConnectionChip';
 import { ReinstallDialog } from '@/components/fabric/InstallCommand';
 
@@ -92,6 +93,9 @@ export function HealthDetail() {
       values: pts.map((p) => p.disks?.[mount] ?? null),
     }));
   }, [series, m]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const hasTemp = pts.some((p) => p.cpuTemp != null);
+  const hasPower = pts.some((p) => p.power != null || p.cpuWatts != null);
 
   if (err && !m) return <div className="text-sm rounded-md px-3 py-2 border border-destructive/40 bg-destructive/10 text-destructive">{err}</div>;
   if (!m) return <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>;
@@ -240,9 +244,25 @@ export function HealthDetail() {
             { key: 'w', label: 'Write', stroke: 'stroke-orange-400', swatch: 'bg-orange-400', values: pts.map((p) => p.write) },
           ]} />
         </ChartCard>
+        {hasTemp && (
+          <ChartCard title="CPU temperature">
+            <MetricChart times={times} unit="value" format={(v) => `${Math.round(v)} °C`}
+              limits={m.latest?.hw?.cpuTempHigh ?? t?.cpuTempWarnC ? [{ value: (m.latest?.hw?.cpuTempHigh ?? t?.cpuTempWarnC)!, tone: 'warn' }] : undefined}
+              series={[{ key: 'ct', label: 'Hottest CPU (peak)', stroke: 'stroke-red-400', swatch: 'bg-red-400', values: pts.map((p) => p.cpuTemp ?? null) }]} />
+          </ChartCard>
+        )}
+        {hasPower && (
+          <ChartCard title="Power">
+            <MetricChart times={times} unit="value" format={(v) => `${Math.round(v)} W`} series={[
+              { key: 'pw', label: 'At the wall', stroke: 'stroke-yellow-400', swatch: 'bg-yellow-400', values: pts.map((p) => p.power ?? null) },
+              { key: 'cw', label: 'CPU', stroke: 'stroke-orange-400', swatch: 'bg-orange-400', values: pts.map((p) => p.cpuWatts ?? null), dashed: true },
+            ]} />
+          </ChartCard>
+        )}
       </div>
 
       <DisksPanel m={m} t={t} canManage={can('fabric:manage')} onChanged={setM} />
+      <HardwarePanel m={m} t={t} canManage={can('fabric:manage')} onChanged={setM} />
 
       <div className="grid gap-3 lg:grid-cols-2">
         {/* Inventory */}
