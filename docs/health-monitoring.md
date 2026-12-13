@@ -148,6 +148,7 @@ page just says so.
 | Drive health: SMART pass/fail, SSD/NVMe life used, temperature, power-on hours, reallocated / pending / uncorrectable / media / CRC counts | `smartctl --scan-open` then `smartctl --json -a -n standby` per drive (RAID cards via the scan's `-d` type) | every 30 min, ~45 s after start, and on **Check drives** | `smartmontools` (installed with Proxmox) |
 | ZFS pools: state, capacity, error counts, last scrub | `zpool list -H -p` and `zpool status -p` | every 30 min | ZFS |
 | Memory (ECC) errors since boot | EDAC counters in `/sys/devices/system/edac/mc` | every 30 min | ECC RAM |
+| Raspberry Pi under-voltage and throttling (now / since restart) | firmware `get_throttled` in sysfs, else `vcgencmd get_throttled` (once a minute), else the `rpi_volt` hwmon alarm (under-voltage now only) | every sample | nothing (agent 0.16+) |
 
 Drives that are spun down are not woken (`-n standby`); the page keeps their last figures and says
 they were asleep. Anything a machine doesn't have is left out, never sent as zero.
@@ -171,6 +172,8 @@ guidance is in the MCP tools as `hardwareKind`, `hardwareGaps` (steps) and `hard
 
 | Issue | Severity | Alert (default delivery) |
 | --- | --- | --- |
+| Pi under-voltage now (critical) or since the last restart (warning) | as noted | `health.hardware` (right away) |
+| Pi throttling to stay cool | warning | `health.temperature` |
 | Drive failed its SMART self-check, NVMe critical warning, spare blocks at/below the drive's limit, SSD life used ≥ wear critical (90%) | critical | `health.drive` (right away) |
 | New reallocated, pending, uncorrectable or media errors since the drive was first seen or last **Mark as seen** | warning | `health.drive` (right away) |
 | SSD life used ≥ wear warning (80%), drive above its temperature limit (HDD 55 °C, SSD/NVMe 70 °C), new CRC (cable) errors | warning | `health.drive_wear` (digest) |

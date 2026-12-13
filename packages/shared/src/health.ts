@@ -198,6 +198,22 @@ export interface HealthHwFast {
   temps?: HealthHwTemp[];
   fans?: HealthHwFan[];
   psus?: HealthHwPSU[];
+  /** Raspberry Pi firmware flags (agent 0.16+): "Now" = current, "SinceBoot" = until next restart. */
+  pi?: HealthPiPower;
+}
+
+export interface HealthPiPower {
+  underVoltNow: boolean;
+  underVoltSinceBoot: boolean;
+  cappedNow: boolean;
+  cappedSinceBoot: boolean;
+  throttledNow: boolean;
+  throttledSinceBoot: boolean;
+  softTempNow: boolean;
+  softTempSinceBoot: boolean;
+  raw?: string;
+  /** firmware | vcgencmd | hwmon (hwmon only knows under-voltage now). */
+  source: string;
 }
 
 export type HealthDriveType = 'hdd' | 'ssd' | 'nvme' | 'unknown';
@@ -368,7 +384,9 @@ export type HealthStatus = 'ok' | 'warning' | 'critical' | 'offline' | 'unknown'
 export type HealthIssueKey =
   | 'offline' | 'disk' | 'memory' | 'cpu' | 'inodes' | 'stale'
   // Hardware (agent 0.15+)
-  | 'temp' | 'drive' | 'drive_wear' | 'zfs' | 'fan' | 'psu' | 'ecc';
+  | 'temp' | 'drive' | 'drive_wear' | 'zfs' | 'fan' | 'psu' | 'ecc'
+  // Raspberry Pi under-voltage (agent 0.16+)
+  | 'power';
 
 export interface HealthIssue {
   key: HealthIssueKey;
@@ -620,6 +638,7 @@ export function hardwareAdvice(i: HardwareAdviceInput): HardwareAdvice {
   if (f?.powerWatts != null) reading.push('power at the wall');
   if (f?.inletC != null) reading.push('inlet temperature');
   if (f?.psus?.length) reading.push('power supplies');
+  if (f?.pi) reading.push('supply voltage and throttling');
   if (i.driveCount) reading.push(`SMART on ${i.driveCount} drive${i.driveCount === 1 ? '' : 's'}`);
   if (i.poolCount) reading.push('ZFS pools');
   if (i.hasEcc) reading.push('ECC memory errors');

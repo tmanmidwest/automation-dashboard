@@ -74,6 +74,23 @@ type hwFast struct {
 	Temps      []hwTemp `json:"temps,omitempty"`
 	Fans       []hwFan  `json:"fans,omitempty"`
 	PSUs       []hwPSU  `json:"psus,omitempty"`
+	// Raspberry Pi firmware flags: under-voltage and throttling (agent 0.16+).
+	Pi *hwPiPower `json:"pi,omitempty"`
+}
+
+// hwPiPower is the Raspberry Pi firmware's get_throttled bitfield, decoded. "Now" is
+// the current state; "SinceBoot" stays set until the next restart.
+type hwPiPower struct {
+	UnderVoltNow       bool   `json:"underVoltNow"`
+	UnderVoltSinceBoot bool   `json:"underVoltSinceBoot"`
+	CappedNow          bool   `json:"cappedNow"`
+	CappedSinceBoot    bool   `json:"cappedSinceBoot"`
+	ThrottledNow       bool   `json:"throttledNow"`
+	ThrottledSinceBoot bool   `json:"throttledSinceBoot"`
+	SoftTempNow        bool   `json:"softTempNow"`
+	SoftTempSinceBoot  bool   `json:"softTempSinceBoot"`
+	Raw                string `json:"raw,omitempty"`
+	Source             string `json:"source"` // firmware | vcgencmd | hwmon
 }
 
 // hwDrive is one physical drive's SMART summary.
@@ -270,7 +287,7 @@ func (h *hardwareCollector) resend() {
 
 func (f *hwFast) empty() bool {
 	return f.CPUTempC == nil && f.CPUWatts == nil && f.PowerWatts == nil && f.InletC == nil &&
-		len(f.Temps) == 0 && len(f.Fans) == 0 && len(f.PSUs) == 0
+		len(f.Temps) == 0 && len(f.Fans) == 0 && len(f.PSUs) == 0 && f.Pi == nil
 }
 
 // mergeIPMI adds BMC readings to the hwmon ones. The BMC's CPU temperature only

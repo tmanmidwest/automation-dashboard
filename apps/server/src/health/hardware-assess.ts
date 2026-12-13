@@ -71,7 +71,23 @@ export function sanitizeHwFast(raw: unknown): HealthHwFast | undefined {
         return [{ label, ok: p.ok !== false, status: str(p.status, 160), watts: num(p.watts, 0, 100_000) }];
       })
     : undefined;
+  const pi = obj(r.pi);
+  const flag = (k: string) => pi?.[k] === true;
   const out: HealthHwFast = {
+    pi: pi
+      ? {
+          underVoltNow: flag('underVoltNow'),
+          underVoltSinceBoot: flag('underVoltSinceBoot'),
+          cappedNow: flag('cappedNow'),
+          cappedSinceBoot: flag('cappedSinceBoot'),
+          throttledNow: flag('throttledNow'),
+          throttledSinceBoot: flag('throttledSinceBoot'),
+          softTempNow: flag('softTempNow'),
+          softTempSinceBoot: flag('softTempSinceBoot'),
+          raw: str(pi.raw, 16),
+          source: str(pi.source, 16) ?? 'firmware',
+        }
+      : undefined,
     cpuTempC: temp(r.cpuTempC),
     cpuTempHigh: temp(r.cpuTempHigh),
     cpuTempCrit: temp(r.cpuTempCrit),
@@ -370,6 +386,16 @@ export function hardwareIssues(i: HardwareIssueInput): HealthIssue[] {
   }
   for (const p of f?.psus ?? []) {
     if (!p.ok) out.push({ key: 'psu', severity: 'critical', subject: p.label, message: `${p.label}: ${p.status ?? 'fault'}` });
+  }
+  // Raspberry Pi firmware flags (agent 0.16+).
+  const pi = f?.pi;
+  if (pi?.underVoltNow) {
+    out.push({ key: 'power', severity: 'critical', subject: 'under-voltage', message: 'Under-voltage now: the power supply can\'t keep up, which corrupts SD cards and causes random crashes. Use the official supply and a short, thick cable; power USB drives from a powered hub.' });
+  } else if (pi?.underVoltSinceBoot) {
+    out.push({ key: 'power', severity: 'warning', subject: 'under-voltage', message: 'Under-voltage happened since the last restart (the supply dipped under load). Check the power supply and cable; this clears after a restart once the supply holds up.' });
+  }
+  if (pi && !pi.underVoltNow && (pi.throttledNow || pi.softTempNow)) {
+    out.push({ key: 'temp', severity: 'warning', subject: 'throttle', message: 'The Pi is slowing itself down to stay cool. Add a heatsink or fan, or improve airflow.' });
   }
   return out;
 }

@@ -163,6 +163,7 @@ function Sensors({ f, t, server }: { f: HealthHwFast; t?: HealthThresholds; serv
           sub={f.powerWatts == null ? (server ? 'needs ipmitool' : 'no meter: use a smart plug') : undefined} />
         <Tile icon={Zap} label="CPU power" value={f.cpuWatts != null ? `${f.cpuWatts.toFixed(0)} W` : '—'} />
       </div>
+      {f.pi && <PiPower p={f.pi} />}
       {(!!f.fans?.length || !!others.length || !!f.psus?.length) && (
         <div className="grid gap-3 md:grid-cols-3 text-sm">
           {!!f.fans?.length && (
@@ -206,6 +207,33 @@ function Sensors({ f, t, server }: { f: HealthHwFast; t?: HealthThresholds; serv
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Raspberry Pi firmware flags: supply voltage and throttling. */
+function PiPower({ p }: { p: NonNullable<HealthHwFast['pi']> }) {
+  const volt = p.underVoltNow
+    ? { text: 'Under-voltage now', tone: 'text-red-400', hint: 'The supply can\'t keep up: use the official power supply and a short, thick cable, and power USB drives from a powered hub.' }
+    : p.underVoltSinceBoot
+      ? { text: 'Dipped since last restart', tone: 'text-amber-400', hint: 'The voltage dropped under load at some point. Check the supply and cable; this clears after a restart.' }
+      : { text: 'OK', tone: 'text-emerald-400', hint: '' };
+  const hwmonOnly = p.source === 'hwmon';
+  const thr = hwmonOnly
+    ? null
+    : p.throttledNow || p.softTempNow || p.cappedNow
+      ? { text: p.underVoltNow ? 'Slowed (low voltage)' : 'Slowed to stay cool', tone: 'text-amber-400' }
+      : p.throttledSinceBoot || p.softTempSinceBoot || p.cappedSinceBoot
+        ? { text: 'Slowed earlier since restart', tone: 'text-muted-foreground' }
+        : { text: 'Full speed', tone: 'text-emerald-400' };
+  return (
+    <div className="rounded-lg border border-border bg-background/40 px-3 py-2 text-sm space-y-1">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+        <span className="flex items-center gap-1.5"><Plug className="h-3.5 w-3.5 text-muted-foreground" /> Power supply: <span className={cn('font-medium', volt.tone)}>{volt.text}</span></span>
+        {thr && <span className="flex items-center gap-1.5"><Cpu className="h-3.5 w-3.5 text-muted-foreground" /> CPU speed: <span className={cn('font-medium', thr.tone)}>{thr.text}</span></span>}
+        <span className="text-xs text-muted-foreground ml-auto" title={p.raw ? `get_throttled ${p.raw}` : undefined}>from the Pi firmware</span>
+      </div>
+      {volt.hint && <p className="text-xs text-muted-foreground">{volt.hint}</p>}
     </div>
   );
 }

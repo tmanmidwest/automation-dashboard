@@ -90,6 +90,7 @@ func readFastSensors(rs *raplState) *hwFast {
 		}
 	}
 	summarizeHwmon(temps, f)
+	f.Pi = readPiPower()
 	if len(f.Fans) > 24 {
 		f.Fans = f.Fans[:24]
 	}
@@ -97,6 +98,69 @@ func readFastSensors(rs *raplState) *hwFast {
 		f.CPUWatts = w
 	}
 	return f
+}
+
+var (
+	piMu       sync.Mutex
+	piVcAt     time.Time
+	piVcLast   *hwPiPower
+	piVcAbsent bool
+)
+
+// readPiPower: Raspberry Pi under-voltage / throttling flags. The firmware's
+// get_throttled sysfs file (Raspberry Pi kernels), else `vcgencmd get_throttled`
+// (at most once a minute), else the mainline rpi_volt hwmon alarm (under-voltage now
+// only). nil on anything that isn't a Pi.
+func readPiPower() *hwPiPower {
+	for _, g := range []string{
+		"/sys/devices/platform/soc/soc:firmware/get_throttled",
+		"/sys/devices/platform/soc*/*firmware/get_throttled",
+		"/sys/devices/platform/*firmware*/get_throttled",
+	} {
+		m, _ := filepath.Glob(g)
+		for _, p := range m {
+			if pw, ok := parseThrottled(readTrim(p)); ok {
+				pw.Source = "firmware"
+				return pw
+			}
+		}
+	}
+	piMu.Lock()
+	defer piMu.Unlock()
+	if !piVcAbsent {
+		if time.Since(piVcAt) < time.Minute {
+			if piVcLast != nil {
+				return piVcLast
+			}
+		} else if _, err := exec.LookPath("vcgencmd"); err == nil {
+			piVcAt = time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			out, code, err := runOutStdout(ctx, "vcgencmd", "get_throttled")
+			cancel()
+			if err == nil && code == 0 {
+				if pw, ok := parseThrottled(out); ok {
+					pw.Source = "vcgencmd"
+					piVcLast = pw
+					return pw
+				}
+			}
+			piVcLast = nil
+		} else {
+			piVcAbsent = true
+		}
+	}
+	dirs, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
+	for _, d := range dirs {
+		if readTrim(filepath.Join(d, "name")) != "rpi_volt" {
+			continue
+		}
+		v := readTrim(filepath.Join(d, "in0_lcrit_alarm"))
+		if v == "" {
+			continue
+		}
+		return &hwPiPower{UnderVoltNow: v == "1", Source: "hwmon"}
+	}
+	return nil
 }
 
 // watts: CPU package power from the RAPL energy counters since the last call.

@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guidance on the Hardware panel and in MCP (`hardwareKind`, `hardwareGaps`, `hardwareNotes`):
   ipmitool only on servers with a management chip, smartmontools only where a drive has SMART,
   SD-card Pis get a backup/USB-SSD note, no-meter boxes get a smart-plug pointer.
+- **Raspberry Pi under-voltage and throttling** (agent 0.16.0): read from the Pi firmware; under-voltage
+  now = critical, since restart = warning (`health.hardware`); throttling to stay cool = warning
+  (`health.temperature`). Shown as a Power supply / CPU speed row on the Hardware panel.
 
 ### Changed
 - **Health hardware fixes:** RAID logical volumes (PERC etc.) no longer listed beside the physical

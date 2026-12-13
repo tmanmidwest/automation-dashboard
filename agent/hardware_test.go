@@ -278,3 +278,17 @@ func TestJoinBoard(t *testing.T) {
 		t.Fatal(g)
 	}
 }
+
+func TestParseThrottled(t *testing.T) {
+	p, ok := parseThrottled("throttled=0x50005")
+	if !ok || !p.UnderVoltNow || !p.ThrottledNow || p.CappedNow || !p.UnderVoltSinceBoot || !p.ThrottledSinceBoot || p.SoftTempSinceBoot {
+		t.Fatalf("%+v", p)
+	}
+	p, ok = parseThrottled("0\n")
+	if !ok || p.UnderVoltNow || p.UnderVoltSinceBoot || p.Raw != "0x0" {
+		t.Fatalf("%+v", p)
+	}
+	if _, ok := parseThrottled("garbage"); ok {
+		t.Fatal("garbage parsed")
+	}
+}

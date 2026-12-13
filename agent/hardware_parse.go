@@ -674,3 +674,28 @@ func truncate(s string, n int) string {
 	}
 	return s
 }
+
+// ── Raspberry Pi power ──────────────────────────────────────────────────────
+
+// parseThrottled decodes the firmware's get_throttled value ("0x50005", "50005" or
+// vcgencmd's "throttled=0x50005").
+func parseThrottled(s string) (*hwPiPower, bool) {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '='); i >= 0 {
+		s = s[i+1:]
+	}
+	s = strings.TrimPrefix(strings.ToLower(s), "0x")
+	if s == "" {
+		return nil, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return nil, false
+	}
+	bit := func(n uint) bool { return v&(1<<n) != 0 }
+	return &hwPiPower{
+		UnderVoltNow: bit(0), CappedNow: bit(1), ThrottledNow: bit(2), SoftTempNow: bit(3),
+		UnderVoltSinceBoot: bit(16), CappedSinceBoot: bit(17), ThrottledSinceBoot: bit(18), SoftTempSinceBoot: bit(19),
+		Raw: "0x" + strconv.FormatUint(v, 16),
+	}, true
+}
