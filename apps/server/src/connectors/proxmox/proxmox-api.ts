@@ -176,6 +176,11 @@ export class ProxmoxApi {
     return this.request('GET', '/nodes');
   }
 
+  /** One node's live status (needs Sys.Audit on /nodes/<node>): load, I/O wait, swap, root fs, CPU, kernel, PVE version. */
+  async nodeStatus(node: string): Promise<ProxmoxNodeStatus> {
+    return this.request('GET', `/nodes/${encodeURIComponent(node)}/status`);
+  }
+
   /** Storages on a node, optionally filtered by supported content (images | iso | vztmpl). */
   async nodeStorages(node: string, content?: string): Promise<Array<{ storage: string; type: string; content: string; active?: number }>> {
     const q = content ? `?content=${encodeURIComponent(content)}` : '';
@@ -304,4 +309,19 @@ export class ProxmoxApi {
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
+}
+
+/** GET /nodes/{node}/status — only the fields Cerebro reads. */
+export interface ProxmoxNodeStatus {
+  cpu?: number;
+  wait?: number;
+  loadavg?: Array<string | number>;
+  uptime?: number;
+  memory?: { used?: number; total?: number };
+  swap?: { used?: number; total?: number };
+  rootfs?: { used?: number; total?: number };
+  cpuinfo?: { model?: string; sockets?: number; cores?: number; cpus?: number };
+  kversion?: string;
+  'current-kernel'?: { release?: string };
+  pveversion?: string;
 }

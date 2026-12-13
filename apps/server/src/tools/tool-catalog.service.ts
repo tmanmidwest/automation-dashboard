@@ -33,6 +33,8 @@ import { OsUpdatesService } from '../os-updates/os-updates.service';
 import { ActNowService } from '../act-now/act-now.service';
 import { TopologyService } from '../topology/topology.service';
 import { CoverageService } from '../health/coverage.service';
+import { HealthService } from '../health/health.service';
+import { machineDetail, machineRow } from '../health/health-mcp';
 
 /**
  * One tool in the shared catalog: a name, an LLM-facing description, a zod input shape,
@@ -94,6 +96,7 @@ export class ToolCatalogService {
     private readonly portainerImport: PortainerImportService,
     private readonly prisma: PrismaService,
     private readonly coverage: CoverageService,
+    private readonly health: HealthService,
   ) {}
 
   /** Every tool the given user is permitted to use. */
@@ -142,6 +145,15 @@ export class ToolCatalogService {
           kind: z.string().describe('Resource kind, as reported by the connector'),
         },
         run: ({ instanceId, kind }) => this.instances.listResources(instanceId as string, kind as string),
+      });
+
+      read({
+        name: 'list_connector_nodes',
+        description:
+          'The hosts behind one connector instance — Proxmox nodes, Docker engines, UniFi devices — with status, CPU %, memory, vCPUs and uptime. Proxmox nodes also carry load average, I/O wait %, swap, root disk, CPU model / sockets / cores, kernel, PVE version and guests running / total on that node (detailError says when the API token lacks Sys.Audit). Connectors without hosts return [].',
+        permission: 'connectors:read',
+        inputSchema: { instanceId: z.string().describe('Connector instance id') },
+        run: ({ instanceId }) => this.instances.listNodes(instanceId as string),
       });
 
       read({
@@ -556,6 +568,45 @@ export class ToolCatalogService {
           if (!q) return fixes.map((f) => ({ key: f.key, image: f.image, containers: f.containers.length, hosts: f.hosts, exposed: f.exposed, counts: f.counts, action: f.plan.action, risk: f.plan.risk }));
           const hit = fixes.find((f) => f.key.toLowerCase() === q || f.image.toLowerCase() === q) ?? fixes.find((f) => f.image.toLowerCase().includes(q));
           return hit ?? { message: `No fix card for "${image}". Call get_image_fix without an image to list them.` };
+        },
+      });
+    }
+
+    // ── Machine health (fabric:read) — docs/health-monitoring.md#mcp ──
+    if (has('fabric:read')) {
+      read({
+        name: 'list_machine_health',
+        description:
+          'Health → Machines: every machine running the Cerebro agent, worst first. Per machine: status (ok / warning / critical / offline / unknown), 0–100 score, open issues, latest CPU / memory / swap %, load, fullest watched disk, uptime, 30-day availability, hardware summary (agent 0.15+, Linux: CPU temperature, CPU and whole-system watts, inlet temperature, failing power supplies, drives by status, ZFS pools, ECC errors), hardwareGaps (what to install for hardware readings, e.g. ipmitool), and pending OS updates. Pass status to filter. Use get_machine_health for one machine in full.',
+        permission: 'fabric:read',
+        inputSchema: {
+          status: z.enum(['ok', 'warning', 'critical', 'offline', 'unknown']).optional().describe('Only machines in this state'),
+        },
+        run: async ({ status }) => {
+          const f = await this.health.fleet();
+          const rank = { critical: 0, warning: 1, offline: 2, unknown: 3, ok: 4 } as const;
+          const rows = f.machines
+            .filter((m) => !status || m.status === status)
+            .sort((a, b) => rank[a.status] - rank[b.status] || (a.score ?? 101) - (b.score ?? 101) || a.name.localeCompare(b.name))
+            .map(machineRow);
+          return { totals: f.totals, thresholds: f.settings.thresholds, machines: rows };
+        },
+      });
+
+      read({
+        name: 'get_machine_health',
+        description:
+          'One machine on Health in full: status, score and issues; the latest sample (CPU, memory, swap, load, every disk with its kind and whether it is watched, network and disk I/O, uptime, and on agent 0.15+ Linux the hardware readings: every temperature sensor, fan and power supply from hwmon and the local IPMI chip, CPU and whole-system watts); every drive\'s SMART health (wear, temperature, power-on hours, reallocated / pending / uncorrectable sectors, media errors, problems and which counters are rising); ZFS pools; ECC memory errors; which hardware helpers are installed and hardwareGaps (what to install); inventory (CPU model, cores, memory, kernel, virtualisation); availability over 24 h / 7 d / 30 d; connection; OS update status. Pass range (1h, 24h, 7d, 30d) to also get the chart points (CPU, memory, disk, network, CPU temperature, watts). Pass the agent id or the machine name.',
+        permission: 'fabric:read',
+        inputSchema: {
+          machine: z.string().describe('Agent id, or the machine name as shown on Health (case-insensitive)'),
+          range: z.enum(['1h', '24h', '7d', '30d']).optional().describe('Also return chart points over this range'),
+        },
+        run: async ({ machine, range }) => {
+          const id = await this.healthAgentId(String(machine ?? ''));
+          const m = machineDetail(await this.health.machine(id));
+          if (!range) return m;
+          return { ...m, series: await this.health.series(id, range as '1h' | '24h' | '7d' | '30d') };
         },
       });
     }
@@ -1195,6 +1246,22 @@ export class ToolCatalogService {
   }
 
   /** Mirror of ConnectorsController.summary — keeps tool output identical to the REST API. */
+  /** Agent id from an id or a Health machine name (exact id, then exact name, then one partial match). */
+  private async healthAgentId(machine: string): Promise<string> {
+    const q = machine.trim();
+    if (!q) throw new Error('Pass a machine name or agent id.');
+    const { machines } = await this.health.fleet();
+    const lc = q.toLowerCase();
+    const hit = machines.find((m) => m.agentId === q)
+      ?? machines.find((m) => m.name.toLowerCase() === lc)
+      ?? machines.find((m) => (m.hostname ?? '').toLowerCase() === lc);
+    if (hit) return hit.agentId;
+    const close = machines.filter((m) => m.name.toLowerCase().includes(lc));
+    if (close.length === 1) return close[0].agentId;
+    if (!close.length) throw new Error(`No machine on Health called "${q}". Call list_machine_health to see them.`);
+    throw new Error(`"${q}" matches several machines: ${close.map((m) => m.name).join(', ')}. Use the full name or the agent id.`);
+  }
+
   /** Agent id from an id or a machine name (exact id first, then case-insensitive name). */
   private async osUpdateAgentId(machine: string): Promise<string> {
     const q = machine.trim();

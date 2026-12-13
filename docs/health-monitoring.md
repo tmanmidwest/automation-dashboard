@@ -197,6 +197,21 @@ not part of this API.
 | POST | `/api/machine-health/:agentId/hardware/check` (re-read drives, ZFS, ECC now) | `fabric:read` |
 | POST | `/api/machine-health/:agentId/hardware/ack` `{ "drive": "<key>" }` or `{ "ecc": true }` | `fabric:manage` |
 
+## MCP
+
+Two read-only tools (`fabric:read`) give an AI client the same data as this page:
+
+- `list_machine_health` — every agent machine, worst first: status, score, issues, latest CPU /
+  memory / swap / load, fullest watched disk, uptime, 30-day availability, a hardware summary
+  (CPU temperature, CPU and whole-system watts, inlet temperature, failing power supplies, drives
+  by status, ZFS pools, ECC) and pending updates. Filter with `status`.
+- `get_machine_health` — one machine (agent id or name) in full: every disk, sensor, fan, power
+  supply, drive (SMART) and pool, inventory, availability; `range` adds the chart points.
+
+Both carry `hardwareGaps`: plain-words reasons hardware readings are missing on a physical Linux
+machine, with the fix (`apt install ipmitool`, `apt install smartmontools`, no `/dev/ipmi0`, agent
+older than 0.15.0, no report yet). VMs and containers never have gaps.
+
 ## Protocol
 
 | Direction | Frame | Purpose |

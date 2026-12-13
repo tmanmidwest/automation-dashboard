@@ -21,6 +21,11 @@ privileges for what you want Cerebro to do (VM.PowerMgmt, VM.Allocate, VM.Snapsh
 VM.Backup, Datastore.AllocateSpace, and so on). For **Build template from image**, enable the
 "Import" content type on the staging storage (Datacenter → Storage → Edit → Content).
 
+**Nodes.** `GET /api/connectors/:id/nodes` and the MCP tool `list_connector_nodes` list each node
+with CPU, memory, uptime and guest counts. With **Sys.Audit** on `/nodes` (the PVEAuditor role is
+enough) they also show load average, I/O wait, swap, root disk, CPU model / sockets / cores, kernel
+and PVE version; without it those fields are blank and `detailError` says why.
+
 ## Resource kinds
 
 | Kind | Actions | Notes |

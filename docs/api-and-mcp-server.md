@@ -355,6 +355,13 @@ things had no agent-reachable surface. Added, all scope-gated as usual:
   run; one machine's packages and last 30 runs (by agent id or name); one run's result message,
   snapshot note and the agent's streamed output (last `lines` lines, default 300). Same data as
   Health → Updates. See `docs/os-updates.md`.
+- **Connector hosts** — `list_connector_nodes` (`connectors:read`): the hosts behind a connector
+  (same as `GET /api/connectors/:id/nodes`); Proxmox nodes include load, I/O wait, swap, root disk,
+  CPU model, kernel, PVE version and guest counts.
+- **Machine health** — `list_machine_health`, `get_machine_health` (`fabric:read`, read-only): the
+  Health page per machine (status, score, issues, CPU / memory / disks, hardware readings, SMART
+  drives, ZFS pools, ECC, what to install for missing readings) and, with `range`, its chart points.
+  See `docs/health-monitoring.md#mcp`.
 - **Act Now** — `list_act_now` (any of `fabric:read`, `connectors:read`, `backup:read`; read-only):
   the worst-first worklist across OS updates, posture and backups, in four tiers, with reasons,
   CVEs, EPSS/CVSS, overdue flags and the in-app page to fix each item on. Only the sources the

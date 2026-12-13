@@ -15,7 +15,7 @@ import type {
   TestConnectionResult,
 } from '@cerebro/shared';
 import type { ConnectorSubResourceKind } from '@cerebro/shared';
-import { ProxmoxApi, ProxmoxAuth, ProxmoxResource } from './proxmox-api';
+import { ProxmoxApi, ProxmoxAuth, ProxmoxNodeStatus, ProxmoxResource } from './proxmox-api';
 
 const POWER_ACTIONS = ['start', 'stop', 'shutdown', 'reboot', 'suspend', 'resume', 'reset'];
 
@@ -604,19 +604,32 @@ export class ProxmoxConnector implements Connector {
 
   async listNodes(ctx: ConnectorContext): Promise<ConnectorNode[]> {
     const api = new ProxmoxApi(this.authFrom(ctx));
-    const nodes = await api.nodes();
-    return nodes
-      .slice()
-      .sort((a, b) => a.node.localeCompare(b.node))
-      .map((n) => ({
-        name: n.node,
-        status: n.status,
-        cpuPct: Math.round((n.cpu ?? 0) * 100),
-        memUsedBytes: n.mem,
-        memTotalBytes: n.maxmem,
-        vcpus: n.maxcpu,
-        uptimeSeconds: n.uptime,
-      }));
+    const [nodes, resources] = await Promise.all([api.nodes(), api.clusterResources().catch(() => [])]);
+    const guests = resources.filter((r) => (r.type === 'qemu' || r.type === 'lxc') && r.template !== 1);
+    const rows = await Promise.all(
+      nodes.map(async (n) => {
+        const mine = guests.filter((g) => g.node === n.node);
+        const row: ConnectorNode = {
+          name: n.node,
+          status: n.status,
+          cpuPct: Math.round((n.cpu ?? 0) * 100),
+          memUsedBytes: n.mem,
+          memTotalBytes: n.maxmem,
+          vcpus: n.maxcpu,
+          uptimeSeconds: n.uptime,
+          guestsRunning: mine.filter((g) => g.status === 'running').length,
+          guestsTotal: mine.length,
+        };
+        if (n.status !== 'online') return row;
+        try {
+          return { ...row, ...nodeStatusFields(await withTimeout(api.nodeStatus(n.node), 5000)) };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { ...row, detailError: /\b403\b|permission/i.test(msg) ? 'The API token needs Sys.Audit on /nodes to read load, swap, root disk and versions.' : msg };
+        }
+      }),
+    );
+    return rows.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async openConsole(ctx: ConnectorContext, kind: string, resourceId: string, mode: 'vnc' | 'serial' | 'shell' | 'logs'): Promise<ConnectorConsoleTarget> {
@@ -1285,4 +1298,23 @@ export function firstNic(cfg: Record<string, unknown>): { mac: string; vlan: str
     return { mac: mac.toLowerCase(), vlan: tag };
   }
   return null;
+}
+
+/** The extra node fields Cerebro shows, from GET /nodes/{node}/status. */
+export function nodeStatusFields(st: ProxmoxNodeStatus): Partial<ConnectorNode> {
+  const num = (v: unknown) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
+  const load = (st.loadavg ?? []).map(num).filter((v): v is number => v !== undefined);
+  return {
+    loadAvg: load.length ? load : undefined,
+    ioWaitPct: num(st.wait) !== undefined ? Math.round(num(st.wait)! * 1000) / 10 : undefined,
+    swapUsedBytes: st.swap?.used,
+    swapTotalBytes: st.swap?.total,
+    rootUsedBytes: st.rootfs?.used,
+    rootTotalBytes: st.rootfs?.total,
+    cpuModel: st.cpuinfo?.model,
+    cpuSockets: st.cpuinfo?.sockets,
+    cpuCores: st.cpuinfo?.cores,
+    kernel: st['current-kernel']?.release ?? st.kversion,
+    version: st.pveversion,
+  };
 }
