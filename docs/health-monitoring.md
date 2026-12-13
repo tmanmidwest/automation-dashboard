@@ -184,6 +184,10 @@ guidance is in the MCP tools as `hardwareKind`, `hardwareGaps` (steps) and `hard
 | Management chip flags a fan, or a power supply reports a fault (AC lost, failure, redundancy lost) | critical | `health.hardware` (right away) |
 | ECC: uncorrectable errors (critical) or new corrected errors (warning) | as noted | `health.hardware` |
 
+A drive that already had bad sectors or errors when first seen (or when last marked as seen) is shown
+as **Watch** with "Already had …": no alert and no score change, but it is not shown as plain Healthy.
+If those counters go up it becomes a normal warning and alerts.
+
 Error counters are compared with a per-drive baseline (`AgentHealth.hardwareBaseline`): a drive's
 counters when first seen (pending starts at 0, since pending sectors are unreadable now). **Mark as
 seen** on a drive (or the ECC line) makes the current counts the baseline. Thresholds are in Health

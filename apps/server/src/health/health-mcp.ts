@@ -46,7 +46,13 @@ function hardwareSummary(m: HealthMachine) {
     inletC: round(hw?.inletC),
     fans: hw?.fans?.length ?? 0,
     psusFailing: (hw?.psus ?? []).filter((p) => !p.ok).map((p) => p.label),
-    drives: { total: drives.length, warning: drives.filter((d) => d.status === 'warning').length, critical: drives.filter((d) => d.status === 'critical').length },
+    drives: {
+      total: drives.length,
+      warning: drives.filter((d) => d.status === 'warning').length,
+      critical: drives.filter((d) => d.status === 'critical').length,
+      // Healthy now but with old bad sectors / errors that aren't growing.
+      watch: drives.filter((d) => d.status === 'ok' && d.watch?.length).map((d) => `${d.model ?? d.device} (${d.devType ?? d.device}): ${d.watch!.join(', ')}`),
+    },
     pools: (view?.pools ?? []).map((p) => ({ name: p.name, state: p.state, capPct: p.capPct ?? null, errors: p.errors })),
     ecc: view?.ecc ?? null,
     reportAt: view?.at ?? null,

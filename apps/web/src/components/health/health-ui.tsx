@@ -207,12 +207,14 @@ export function DriveChip({ m }: { m: HealthMachine }) {
   if (!drives.length) return null;
   const bad = drives.filter((d) => d.status === 'critical').length;
   const watch = drives.filter((d) => d.status === 'warning').length;
+  const old = drives.filter((d) => d.status === 'ok' && d.watch?.length).length;
   const pools = (m.hardware?.pools ?? []).filter((p) => p.state !== 'ONLINE').length;
-  const title = drives.map((d) => `${d.model ?? d.device}  ${d.status === 'ok' ? 'healthy' : d.problems.join('; ')}`).join('\n');
+  const title = drives.map((d) => `${d.model ?? d.device}  ${d.status !== 'ok' ? d.problems.join('; ') : d.watch?.length ? `watch: already had ${d.watch.join(', ')}` : 'healthy'}`).join('\n');
   return (
     <div className="text-[11px] whitespace-nowrap mt-0.5" title={title}>
       {bad ? <span className="text-red-400">{bad} drive{bad === 1 ? '' : 's'} failing</span>
         : watch ? <span className="text-amber-400">{watch} drive{watch === 1 ? '' : 's'} to watch</span>
+        : old ? <span className="text-muted-foreground">{drives.length - old} healthy · <span className="text-yellow-300">{old} with old errors</span></span>
         : <span className="text-muted-foreground">{drives.length} drive{drives.length === 1 ? '' : 's'} healthy</span>}
       {pools > 0 && <span className="text-red-400"> · {pools} pool{pools === 1 ? '' : 's'} degraded</span>}
     </div>
