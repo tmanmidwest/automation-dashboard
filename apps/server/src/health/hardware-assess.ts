@@ -142,20 +142,47 @@ export function sanitizeHardware(raw: unknown): HealthHardware | null {
     : undefined;
   const e = obj(r.ecc);
   const t = obj(r.tools) ?? {};
+  const virtual = t.virtual === true;
+  const BUSES = new Set(['nvme', 'sata', 'usb', 'mmc', 'virtio']);
   return {
     at,
-    drives,
+    drives: drives ? dropRaidVolumes(drives) : undefined,
     pools,
-    ecc: e ? { corrected: cnt(e.corrected) ?? 0, uncorrected: cnt(e.uncorrected) ?? 0 } : undefined,
+    // A container reads the host's EDAC counters (agents before 0.16 sent them): not its own.
+    ecc: e && !virtual ? { corrected: cnt(e.corrected) ?? 0, uncorrected: cnt(e.uncorrected) ?? 0 } : undefined,
     tools: {
       smartctl: t.smartctl === true,
       ipmitool: t.ipmitool === true,
       ipmiDevice: t.ipmiDevice === true,
       zpool: t.zpool === true,
       sensors: t.sensors === true,
-      virtual: t.virtual === true,
+      virtual,
+      bmc: typeof t.bmc === 'boolean' ? t.bmc : undefined,
+      board: str(t.board, 80),
+      diskBuses: Array.isArray(t.diskBuses) ? [...new Set(t.diskBuses.filter((b): b is string => typeof b === 'string' && BUSES.has(b)))] : undefined,
     },
   };
+}
+
+/** smartctl -d types that read a physical disk behind a RAID card. */
+const RAID_PASSTHROUGH = /\b(megaraid|cciss|aacraid|3ware|areca|hpt|sssraid)\b/i;
+
+/**
+ * When the disks behind a RAID card are read directly (megaraid,N …), the card's
+ * logical volumes (/dev/sda = "DELL PERC H730 Mini") are left out: they have no SMART
+ * of their own and would count every disk twice. Agent 0.16+ does this too.
+ */
+export function dropRaidVolumes(drives: HealthDrive[]): HealthDrive[] {
+  if (!drives.some((d) => d.devType && RAID_PASSTHROUGH.test(d.devType))) return drives;
+  return drives.filter((d) => !(!d.devType && d.health === 'unknown' && d.type === 'unknown'));
+}
+
+/**
+ * A VM or container has no hardware of its own. Agents before 0.16 inside an LXC read
+ * the host's /sys and sent its CPU temperature and watts as their own: drop those.
+ */
+export function isGuest(hw: Pick<HealthHardware, 'tools'> | null | undefined, inventory: { virtRole?: string } | null | undefined): boolean {
+  return hw?.tools?.virtual === true || inventory?.virtRole === 'guest';
 }
 
 // ── Baselines ("since you last looked") ─────────────────────────────────────

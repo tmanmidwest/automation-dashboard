@@ -411,7 +411,7 @@ export class TopologyService {
       const t = { ...DEFAULT_HEALTH_THRESHOLDS, ...(saved?.thresholds ?? {}) };
       const rows = await this.prisma.agentHealth.findMany({
         where: { agent: { status: { notIn: ['pending', 'revoked', 'deleting'] } } },
-        select: { agentId: true, hardware: true, hardwareBaseline: true, sample: true, agent: { select: { name: true } } },
+        select: { agentId: true, hardware: true, hardwareBaseline: true, sample: true, inventory: true, agent: { select: { name: true } } },
       });
       const skip = this.sameBox.deferringIds();
       return hardwareFindings(rows.filter((r) => !skip.has(r.agentId)).map((r) => ({ ...r, name: r.agent.name })), t);

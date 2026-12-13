@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { CheckCheck, Cpu, Fan, HardDrive, Loader2, Plug, RefreshCw, Thermometer, Zap } from 'lucide-react';
-import type { HealthDriveView, HealthHwFast, HealthMachine, HealthPool, HealthThresholds } from '@cerebro/shared';
+import { Check, CheckCheck, Copy, Cpu, Fan, HardDrive, Info, Lightbulb, Loader2, Plug, RefreshCw, Thermometer, Zap } from 'lucide-react';
+import { hardwareAdvice, hardwareKind, type HardwareKind, type HealthDriveView, type HealthHwFast, type HealthMachine, type HealthPool, type HealthThresholds } from '@cerebro/shared';
 import { api, ApiError } from '@/lib/api';
 import { getAppTimeZone } from '@/lib/timezone';
 import { Button } from '@/components/ui/button';
@@ -77,7 +77,7 @@ export function HardwarePanel({ m, t, canManage, onChanged }: {
         </p>
       )}
 
-      {fast && <Sensors f={fast} t={t} />}
+      {fast && <Sensors f={fast} t={t} server={hardwareKind({ os: m.os, tools: hw?.tools, inventory: m.inventory, fast }) === 'server'} />}
 
       {hw && (
         <>
@@ -90,7 +90,7 @@ export function HardwarePanel({ m, t, canManage, onChanged }: {
               </div>
             ) : (
               <p className="px-4 py-3 text-sm text-muted-foreground">
-                {hw.tools?.smartctl ? 'smartctl found no drives it can read.' : <>smartctl isn't installed, so drive health can't be read. Run <code className="text-xs">apt install smartmontools</code> on this machine.</>}
+                {hw.tools?.smartctl ? 'smartctl found no drives it can read.' : 'Drive health isn\'t read on this machine yet. See "Get more from this machine" below.'}
               </p>
             )}
           </Section>
@@ -147,7 +147,7 @@ function statusTone(s?: string): string {
   return s === 'critical' ? 'text-red-400' : s === 'warning' ? 'text-amber-400' : '';
 }
 
-function Sensors({ f, t }: { f: HealthHwFast; t?: HealthThresholds }) {
+function Sensors({ f, t, server }: { f: HealthHwFast; t?: HealthThresholds; server: boolean }) {
   const high = f.cpuTempHigh ?? t?.cpuTempWarnC;
   const crit = f.cpuTempCrit ?? (high != null ? high + 10 : undefined);
   const others = (f.temps ?? []).filter((x) => x.kind !== 'cpu' || x.source === 'ipmi');
@@ -160,7 +160,7 @@ function Sensors({ f, t }: { f: HealthHwFast; t?: HealthThresholds }) {
           tone={tempTone(f.cpuTempC, high, crit)} />
         <Tile icon={Thermometer} label="Inlet (room)" value={f.inletC != null ? `${Math.round(f.inletC)} °C` : '—'} />
         <Tile icon={Plug} label="Power at the wall" value={f.powerWatts != null ? `${Math.round(f.powerWatts)} W` : '—'}
-          sub={f.powerWatts == null ? 'needs ipmitool' : undefined} />
+          sub={f.powerWatts == null ? (server ? 'needs ipmitool' : 'no meter: use a smart plug') : undefined} />
         <Tile icon={Zap} label="CPU power" value={f.cpuWatts != null ? `${f.cpuWatts.toFixed(0)} W` : '—'} />
       </div>
       {(!!f.fans?.length || !!others.length || !!f.psus?.length) && (
@@ -301,28 +301,80 @@ function PoolRow({ p }: { p: HealthPool }) {
   );
 }
 
-/** What to install to see more, for a physical Linux box. */
+/**
+ * "Get more from this machine": what kind of box it is, what Cerebro reads, what to
+ * install for more (only what this hardware can use) and what it can't report.
+ */
 function ToolHints({ m }: { m: HealthMachine }) {
-  const tools = m.hardware?.tools;
-  if (!tools || tools.virtual) return null;
-  const hints: React.ReactNode[] = [];
-  if (!tools.smartctl) hints.push(<>Drive health: <code>apt install smartmontools</code></>);
-  if (!tools.ipmitool && m.latest?.hw?.powerWatts == null) {
-    hints.push(<>Fans, power at the wall and power supplies on servers with a management chip (Dell, Supermicro, HPE): <code>apt install ipmitool</code>. It reads the chip locally, so no iDRAC/iLO licence or network access is needed.</>);
-  } else if (tools.ipmitool && !tools.ipmiDevice) {
-    hints.push(<>ipmitool is installed but there's no IPMI device. Run <code>modprobe ipmi_devintf ipmi_si</code>; if it still doesn't appear, this machine has no management chip.</>);
+  const a = hardwareAdvice({
+    os: m.os,
+    agentVersion: m.agentVersion,
+    tools: m.hardware?.tools,
+    inventory: m.inventory,
+    fast: m.latest?.hw,
+    driveCount: m.hardware?.drives.length,
+    poolCount: m.hardware?.pools.length,
+    hasEcc: !!m.hardware?.ecc,
+  });
+  const [copied, setCopied] = useState<string | null>(null);
+  if (a.kind === 'virtual' || (!a.steps.length && !a.notes.length)) return null;
+  async function copy(cmd: string) {
+    try { await navigator.clipboard.writeText(cmd); setCopied(cmd); setTimeout(() => setCopied(null), 1500); } catch { /* clipboard blocked */ }
   }
-  if (!tools.sensors && !m.latest?.hw?.fans?.length) {
-    hints.push(<>No temperature sensors found. <code>apt install lm-sensors && sensors-detect --auto</code> loads the board's sensor drivers.</>);
-  }
-  if (!hints.length) return null;
   return (
-    <div className="border-t border-border px-4 py-2.5 text-xs text-muted-foreground space-y-1">
-      <p className="font-medium text-foreground/80">See more on this machine</p>
-      {hints.map((h, i) => <p key={i} className="[&_code]:text-[11px] [&_code]:bg-muted [&_code]:px-1 [&_code]:rounded">{h}</p>)}
+    <div className="border-t border-border">
+      <div className="flex items-center justify-between gap-2 px-4 py-2 bg-muted/40">
+        <span className="text-xs uppercase tracking-wider font-medium flex items-center gap-2"><Lightbulb className="h-3.5 w-3.5 text-muted-foreground" /> Get more from this machine</span>
+        <span className="text-xs text-muted-foreground truncate" title={a.label}>{KIND_LABEL[a.kind]}{a.label && a.label !== KIND_LABEL[a.kind] ? ` · ${a.label}` : ''}</span>
+      </div>
+      <div className="px-4 py-3 space-y-3 text-sm">
+        {!!a.reading.length && (
+          <p className="text-xs text-muted-foreground">Reading now: {a.reading.join(', ')}.</p>
+        )}
+        {!!a.steps.length && (
+          <ol className="space-y-2">
+            {a.steps.map((st, i) => (
+              <li key={i} className="flex gap-3">
+                <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-primary/15 text-primary text-[11px] font-semibold flex items-center justify-center">{i + 1}</span>
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium">{st.title}</p>
+                  {st.command && (
+                    <div className="flex items-center gap-2">
+                      <code className="text-xs bg-muted px-2 py-1 rounded font-mono truncate">sudo {st.command}</code>
+                      <Button variant="ghost" size="sm" className="h-6 px-1.5" onClick={() => copy(`sudo ${st.command}`)} title="Copy command">
+                        {copied === `sudo ${st.command}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                      </Button>
+                    </div>
+                  )}
+                  {st.detail && <p className="text-xs text-muted-foreground">{st.detail}</p>}
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
+        {!!a.steps.length && (
+          <p className="text-xs text-muted-foreground">New readings show up within 30 minutes, or press Check drives after installing.</p>
+        )}
+        {!!a.notes.length && (
+          <ul className="space-y-1">
+            {a.notes.map((n, i) => (
+              <li key={i} className="text-xs text-muted-foreground flex gap-2"><Info className="h-3.5 w-3.5 shrink-0 mt-px" /> <span>{n}</span></li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   );
 }
+
+const KIND_LABEL: Record<HardwareKind, string> = {
+  server: 'Server',
+  pc: 'Desktop / mini PC',
+  sbc: 'Single-board computer',
+  virtual: 'Virtual',
+  'other-os': 'Not Linux',
+  unknown: 'Unknown',
+};
 
 function versionLess(a: string, b: string): boolean {
   const pa = a.split('.').map((x) => parseInt(x, 10) || 0);

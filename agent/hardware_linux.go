@@ -232,14 +232,56 @@ func collectHardwareReport() *hardwareReport {
 		rep.Tools.Sensors = true
 	}
 
+	rep.Tools.BMC = rep.Tools.IpmiDev || smbiosHasIPMI()
+	rep.Tools.Board = boardName()
+	if !rep.Tools.Virtual {
+		rep.Tools.DiskBuses = diskBuses()
+	}
+
 	if rep.Tools.Smartctl && !rep.Tools.Virtual {
 		rep.Drives = collectSmart()
 	}
 	if rep.Tools.Zpool {
 		rep.Pools = collectZFS()
 	}
-	rep.ECC = collectEDAC()
+	// A container reads the host's EDAC counters: they aren't its own.
+	if !rep.Tools.Virtual {
+		rep.ECC = collectEDAC()
+	}
 	return rep
+}
+
+// smbiosHasIPMI: the firmware lists an IPMI device (SMBIOS type 38), i.e. the board
+// has a management chip even before the ipmi_si driver is loaded.
+func smbiosHasIPMI() bool {
+	m, _ := filepath.Glob("/sys/firmware/dmi/entries/38-*")
+	return len(m) > 0
+}
+
+// boardName: the device-tree model on ARM boards, else DMI vendor + product.
+func boardName() string {
+	if b, err := os.ReadFile("/proc/device-tree/model"); err == nil {
+		if s := strings.TrimSpace(strings.TrimRight(string(b), "\x00")); s != "" {
+			return truncate(s, 80)
+		}
+	}
+	return truncate(joinBoard(readTrim("/sys/class/dmi/id/sys_vendor"), readTrim("/sys/class/dmi/id/product_name")), 80)
+}
+
+// diskBuses lists the buses of the machine's whole disks (not partitions, loop, RAM,
+// device-mapper or optical drives).
+func diskBuses() []string {
+	ents, _ := os.ReadDir("/sys/block")
+	var names []string
+	paths := map[string]string{}
+	for _, e := range ents {
+		n := e.Name()
+		names = append(names, n)
+		if real, err := filepath.EvalSymlinks(filepath.Join("/sys/block", n)); err == nil {
+			paths[n] = real
+		}
+	}
+	return classifyDiskBuses(names, paths)
 }
 
 func collectSmart() []hwDrive {

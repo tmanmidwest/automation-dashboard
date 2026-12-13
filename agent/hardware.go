@@ -131,6 +131,15 @@ type hwTools struct {
 	Zpool    bool `json:"zpool"`
 	Sensors  bool `json:"sensors"` // any hwmon temperature at all
 	Virtual  bool `json:"virtual"` // a VM/container: no physical sensors or drives to read
+	// The firmware describes a management chip (SMBIOS type 38) or /dev/ipmi0 exists:
+	// only then is ipmitool worth installing (agent 0.16+).
+	BMC bool `json:"bmc"`
+	// What the machine says it is: device-tree model on ARM boards ("Raspberry Pi 5
+	// Model B Rev 1.0"), DMI vendor + product on PCs and servers.
+	Board string `json:"board,omitempty"`
+	// Buses its physical disks sit on: nvme, sata (also SAS/RAID), usb, mmc (SD/eMMC,
+	// which has no SMART), virtio. Lets the page say whether smartctl would help.
+	DiskBuses []string `json:"diskBuses,omitempty"`
 }
 
 // hardwareReport is the slow report, sent as "hardware" on the health frame.
@@ -222,7 +231,8 @@ func (h *hardwareCollector) collectSlow() {
 
 // fast builds the per-sample block (nil when there is nothing to say).
 func (h *hardwareCollector) fast() *hwFast {
-	if !hardwareSupported() {
+	// A container sees the host's /sys (hwmon, RAPL): those readings aren't its own.
+	if !hardwareSupported() || runningVirtual() {
 		return nil
 	}
 	f := readFastSensors(&h.rapl)

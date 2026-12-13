@@ -1,5 +1,5 @@
 import type { HealthHwBaseline, HealthHwFast, HealthThresholds, PostureFinding } from '@cerebro/shared';
-import { hardwareIssues, sanitizeHardware } from './hardware-assess';
+import { hardwareIssues, isGuest, sanitizeHardware } from './hardware-assess';
 
 /**
  * Hardware problems as Posture findings (docs/health-monitoring.md#hardware). Pure:
@@ -19,6 +19,7 @@ export interface HardwareFindingRow {
   hardware: unknown;
   hardwareBaseline: unknown;
   sample: unknown;
+  inventory?: unknown;
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -28,7 +29,9 @@ export function hardwareFindings(rows: HardwareFindingRow[], t: HealthThresholds
   const wearing: { label: string; note: string; url: string }[] = [];
   for (const r of rows) {
     const hw = sanitizeHardware(r.hardware);
-    const fast = (r.sample && typeof r.sample === 'object' ? (r.sample as { hw?: HealthHwFast }).hw : undefined) ?? undefined;
+    const fast = isGuest(hw, r.inventory as { virtRole?: string } | null)
+      ? undefined
+      : (r.sample && typeof r.sample === 'object' ? (r.sample as { hw?: HealthHwFast }).hw : undefined) ?? undefined;
     const issues = hardwareIssues({
       hardware: hw,
       baseline: r.hardwareBaseline as HealthHwBaseline | null,
