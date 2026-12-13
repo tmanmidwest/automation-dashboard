@@ -312,6 +312,12 @@ export interface HealthDriveView extends HealthDrive {
   problems: string[];
   /** Counters that went up since they were last marked as seen. */
   rising?: (keyof HealthHwCounters)[];
+  /**
+   * "Watch": bad-sector / error counts the drive already had when Cerebro first saw it
+   * (or when they were last marked as seen). They don't alert or lower the score, but
+   * the drive isn't shown as plain Healthy. Plain words, e.g. "86 uncorrectable errors".
+   */
+  watch?: string[];
 }
 
 export interface HealthHardwareView {

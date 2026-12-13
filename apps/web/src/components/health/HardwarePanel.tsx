@@ -251,7 +251,8 @@ function Tile({ icon: Icon, label, value, sub, tone }: { icon: typeof Cpu; label
 const TYPE_LABEL: Record<string, string> = { hdd: 'HDD', ssd: 'SSD', nvme: 'NVMe', unknown: 'Drive' };
 
 function DriveRow({ d, t, canAck, busy, onAck }: { d: HealthDriveView; t?: HealthThresholds; canAck: boolean; busy: boolean; onAck: () => void }) {
-  const tone = d.status === 'critical' ? 'text-red-400' : d.status === 'warning' ? 'text-amber-400' : 'text-emerald-400';
+  const watchOnly = d.status === 'ok' && !!d.watch?.length;
+  const tone = d.status === 'critical' ? 'text-red-400' : d.status === 'warning' ? 'text-amber-400' : watchOnly ? 'text-yellow-300' : 'text-emerald-400';
   const counters: [string, number | undefined][] = [
     ['reallocated', d.reallocated], ['pending', d.pending], ['uncorrectable', d.uncorrectable], ['media errors', d.mediaErrors], ['CRC', d.crcErrors],
   ];
@@ -269,10 +270,15 @@ function DriveRow({ d, t, canAck, busy, onAck }: { d: HealthDriveView; t?: Healt
           {d.standby && ' · asleep at last check (not woken)'}
         </div>
         {!!d.problems.length && <div className={cn('text-xs mt-0.5', tone)}>{d.problems.join('; ')}</div>}
+        {watchOnly && (
+          <div className="text-xs mt-0.5 text-yellow-300/90" title="These counts were already there when Cerebro first saw the drive (or when they were last marked as seen). They don't alert; you'll be alerted if they go up.">
+            Already had {d.watch!.join(', ')}. Not growing, so no alert; keep a spare and a current backup.
+          </div>
+        )}
         {d.error && !d.problems.length && <div className="text-xs mt-0.5 text-muted-foreground">{d.error}</div>}
       </div>
       <span className={cn('hidden md:inline text-xs font-medium', tone)}>
-        {d.health === 'failed' ? 'SMART failed' : d.status === 'ok' ? (d.health === 'passed' ? 'Healthy' : 'No SMART verdict') : d.status === 'critical' ? 'Failing' : 'Watch'}
+        {d.health === 'failed' ? 'SMART failed' : d.status === 'ok' ? (watchOnly ? 'Watch' : d.health === 'passed' ? 'Healthy' : 'No SMART verdict') : d.status === 'critical' ? 'Failing' : 'Watch'}
       </span>
       <div className="hidden md:block">
         {d.wearPct != null && d.type !== 'hdd' ? (

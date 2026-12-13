@@ -253,6 +253,16 @@ const RISING_TEXT: Record<keyof HealthHwCounters, (n: number) => string> = {
   crcErrors: (n) => `${n} more cable/connection (CRC) error${n === 1 ? '' : 's'}: reseat or replace the cable`,
 };
 
+/** Error counters that mean the media itself is damaged (CRC is the cable, not the drive). */
+const WATCH_COUNTERS: (keyof HealthHwCounters)[] = ['reallocated', 'pending', 'uncorrectable', 'mediaErrors'];
+const WATCH_TEXT: Record<keyof HealthHwCounters, (n: number) => string> = {
+  reallocated: (n) => `${n} reallocated sector${n === 1 ? '' : 's'}`,
+  pending: (n) => `${n} sector${n === 1 ? '' : 's'} waiting to be remapped`,
+  uncorrectable: (n) => `${n} uncorrectable error${n === 1 ? '' : 's'}`,
+  mediaErrors: (n) => `${n} media error${n === 1 ? '' : 's'}`,
+  crcErrors: (n) => `${n} CRC error${n === 1 ? '' : 's'}`,
+};
+
 export function driveLabel(d: Pick<HealthDrive, 'model' | 'device'>): string {
   return d.model ? `${d.model} (${d.device})` : d.device;
 }
@@ -291,11 +301,24 @@ function judgeDrive(d: HealthDrive, base: HealthHwCounters | undefined, t: Healt
     const lim = d.type === 'hdd' ? t.hddTempWarnC : t.ssdTempWarnC;
     if (d.tempC >= lim) wearing.push({ sev: 'warning', text: `running at ${Math.round(d.tempC)} °C (limit ${lim} °C)` });
   }
+  // Old damage that isn't growing: shown as "Watch", never alerted.
+  const watch: string[] = [];
+  for (const k of WATCH_COUNTERS) {
+    const cur = d[k];
+    if (cur != null && cur > 0 && !rising.includes(k)) watch.push(WATCH_TEXT[k](cur));
+  }
   const all = [...failing, ...wearing];
   const status = all.some((x) => x.sev === 'critical') ? 'critical' : all.length ? 'warning' : 'ok';
   const order = (a: { sev: string }, b: { sev: string }) => (a.sev === b.sev ? 0 : a.sev === 'critical' ? -1 : 1);
   return {
-    view: { ...d, key: driveKey(d), status, problems: [...all].sort(order).map((x) => x.text), rising: rising.length ? rising : undefined },
+    view: {
+      ...d,
+      key: driveKey(d),
+      status,
+      problems: [...all].sort(order).map((x) => x.text),
+      rising: rising.length ? rising : undefined,
+      watch: watch.length ? watch : undefined,
+    },
     failing,
     wearing,
   };

@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`health.temperature`). Shown as a Power supply / CPU speed row on the Hardware panel.
 
 ### Changed
+- **Health drives: "Watch" for old damage.** Drives that already had reallocated / pending /
+  uncorrectable / media errors when Cerebro first saw them now show as Watch ("Already had 5
+  reallocated sectors, 86 uncorrectable errors") instead of Healthy. Still no alert unless they grow.
+  MCP `hardware.drives.watch` lists them.
 - **Health hardware fixes:** RAID logical volumes (PERC etc.) no longer listed beside the physical
   disks behind them (proxmoxmain showed 18 drives for 11); VMs/containers no longer report the
   host's CPU temperature, watts or ECC counts (server drops them now; agent 0.16 stops sending).
