@@ -424,7 +424,9 @@ detector (`gateway/guard/secret-rules.ts`, used through `GatewayRedactor`). Each
   the value part of `password=…`, `client_secret: …`, `Bearer …`, `https://user:pw@host` and
   `?api_key=…` style query parameters; any value of 8+ characters held in Cerebro's vault,
   including the secret fields inside JSON values (OAuth access and refresh tokens, a typed
-  credential's password) but not names such as username or host. Vault matching uses keyed
+  credential's password) but not names such as username or host, account fields with a prefix
+  (`smtpUser`, `fromEmail`, a plain value stored as `….username`), or any bare email address (those
+  are who someone is, not a secret; the email switch below covers them). Vault matching uses keyed
   digests (`SecretsService.redactionDigests`), so no plaintext leaves the vault service.
 - **Personal data, each a switch** (`redactPii` in `GET|PUT /api/gateway/settings`): card numbers
   (15–16 digits, Luhn-checked; default on), US SSNs (default on), phone numbers and email

@@ -125,6 +125,7 @@ export function UpdatesCard({ agentId, canManage }: { agentId: string; canManage
         )}
         {m.error && <p className="text-xs text-amber-300 flex gap-1"><ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-px" /> {m.error}</p>}
         {m.note && <p className="text-xs text-muted-foreground">{m.note}</p>}
+        {m.proxmoxHost && <p className="text-xs text-muted-foreground">Proxmox host ({m.proxmoxHost.instanceName}): {m.proxmoxHost.running.length} of {m.proxmoxHost.total} guests running. Restarting it restarts them too.</p>}
         {m.proxmoxGuest && <p className="text-xs text-muted-foreground">Proxmox {m.proxmoxGuest.kind === 'lxc' ? 'container' : 'VM'} {m.proxmoxGuest.vmid} on {m.proxmoxGuest.instanceName}: installs can take a snapshot first.</p>}
 
         {pkgs.length > 0 && (

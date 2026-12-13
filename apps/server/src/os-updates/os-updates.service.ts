@@ -18,6 +18,7 @@ import {
   type OsUpdateOverview,
   type OsUpdatePackage,
   type OsUpdateProxmoxGuest,
+  type OsUpdateProxmoxHost,
   type OsUpdateRebootRequest,
   type OsUpdateRestartPhase,
   type OsUpdateRepairRequest,
@@ -106,7 +107,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
   private dispatching = false;
   /** Runs whose snapshot / send is in flight in this process. */
   private readonly busyRuns = new Set<string>();
-  private guestCache: { at: number; byMac: Map<string, OsUpdateProxmoxGuest> } | null = null;
+  private guestCache: { at: number; byMac: Map<string, OsUpdateProxmoxGuest>; byNode: Map<string, OsUpdateProxmoxHost> } | null = null;
   /** Proxmox connectors the last guest lookup couldn't read (their guests are missing from the map). */
   private guestLookupFailed: string[] = [];
   private alertState: Record<string, string> = {};
@@ -568,9 +569,9 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
         include: { agent: { select: { name: true } } },
       }),
       this.scheduleNames(),
-      this.guestsByMac().catch(() => {
+      this.proxmoxIndex().catch(() => {
         this.guestLookupFailed = ['the Proxmox connectors'];
-        return new Map<string, OsUpdateProxmoxGuest>();
+        return { byMac: new Map<string, OsUpdateProxmoxGuest>(), byNode: new Map<string, OsUpdateProxmoxHost>() };
       }),
       this.usualByAgent(ids),
     ]);
@@ -579,7 +580,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
       const inv = (a.health?.inventory as HealthInventory | null) ?? null;
       const role = normalizeRole(a.healthRole) ?? normalizeRole(a.health?.autoRole) ?? detectRole(inv, a.os);
       const st = toUpdateStatus(a.updateStatus as StoredStatus | null);
-      const guest = (inv?.macs ?? []).map((m) => guests.get(m.toLowerCase())).find(Boolean) ?? null;
+      const guest = (inv?.macs ?? []).map((m) => guests.byMac.get(m.toLowerCase())).find(Boolean) ?? null;
       const last = lastBy.get(a.id);
       const base = st ?? {
         checkedAt: null, manager: null, supported: false, error: null, note: null, total: 0, security: 0, heldBack: 0, fullUpgradeRemoves: [], securityKnown: false,
@@ -599,6 +600,7 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
         canFullUpgrade: base.manager === 'apt' && !base.proxmox && versionAtLeast(a.agentVersion, MIN_AGENT_FULL),
         canRepair: base.manager === 'apt' && versionAtLeast(a.agentVersion, MIN_AGENT_REPAIR),
         proxmoxGuest: guest,
+        proxmoxHost: base.proxmox ? proxmoxHostFor(guests.byNode, inv?.hostname, a.name) : null,
         lastRun: last ? this.toRun(last, names, false, usual) : null,
       };
     });
@@ -968,9 +970,11 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
   // ── Proxmox ───────────────────────────────────────────────────────────────
 
   /** NIC MAC → Proxmox guest, across every Proxmox connector. */
-  private async guestsByMac(): Promise<Map<string, OsUpdateProxmoxGuest>> {
-    if (this.guestCache && Date.now() - this.guestCache.at < GUEST_CACHE_MS) return this.guestCache.byMac;
+  /** Guests by NIC MAC (to spot a Proxmox guest) and nodes by name (to list what a host restart takes down). */
+  private async proxmoxIndex(): Promise<{ byMac: Map<string, OsUpdateProxmoxGuest>; byNode: Map<string, OsUpdateProxmoxHost> }> {
+    if (this.guestCache && Date.now() - this.guestCache.at < GUEST_CACHE_MS) return this.guestCache;
     const byMac = new Map<string, OsUpdateProxmoxGuest>();
+    const byNode = new Map<string, OsUpdateProxmoxHost>();
     const failed = new Set<string>();
     const insts = await this.prisma.connectorInstance.findMany({ where: { connectorId: 'proxmox', enabled: true }, select: { id: true, name: true } });
     for (const inst of insts) {
@@ -981,6 +985,14 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
             const mac = typeof r.details?.mac === 'string' ? r.details.mac.toLowerCase() : null;
             const vmid = Number(r.details?.vmid ?? r.id);
             if (mac && Number.isFinite(vmid) && !byMac.has(mac)) byMac.set(mac, { instanceId: inst.id, instanceName: inst.name, vmid, kind, name: r.name });
+            const node = typeof r.details?.node === 'string' ? r.details.node : null;
+            if (!node) continue;
+            const key = node.toLowerCase();
+            const h = byNode.get(key) ?? { instanceId: inst.id, instanceName: inst.name, node, running: [], total: 0 };
+            if (h.instanceId !== inst.id) continue; // same node name on two connectors: keep the first
+            h.total++;
+            if (r.status === 'running') h.running.push(`${r.name} (${kind === 'lxc' ? 'CT' : 'VM'} ${vmid})`);
+            byNode.set(key, h);
           }
         } catch {
           // Connector unreachable: those guests aren't matched. Remembered so a run that
@@ -991,8 +1003,8 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
     }
     this.guestLookupFailed = [...failed];
     // A partial answer is only kept briefly, so the next look tries Proxmox again.
-    this.guestCache = { at: failed.size ? Date.now() - GUEST_CACHE_MS + 60_000 : Date.now(), byMac };
-    return byMac;
+    this.guestCache = { at: failed.size ? Date.now() - GUEST_CACHE_MS + 60_000 : Date.now(), byMac, byNode };
+    return this.guestCache;
   }
 
   private async takeSnapshot(g: OsUpdateProxmoxGuest, runId: string): Promise<string> {
@@ -1218,4 +1230,13 @@ export class OsUpdatesService implements OnModuleInit, OnModuleDestroy {
     }
     if (changed) await this.settings.set(KEV_ALERT_STATE_KEY, this.kevAlertState).catch(() => undefined);
   }
+}
+
+/** The Proxmox node this machine is, by hostname (short, case-insensitive) or agent name. */
+export function proxmoxHostFor(byNode: Map<string, OsUpdateProxmoxHost>, hostname: string | null | undefined, name: string): OsUpdateProxmoxHost | null {
+  for (const n of [hostname, name]) {
+    const key = (n ?? '').trim().toLowerCase().split('.')[0];
+    if (key && byNode.has(key)) return byNode.get(key)!;
+  }
+  return null;
 }

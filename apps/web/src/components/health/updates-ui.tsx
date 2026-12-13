@@ -286,6 +286,7 @@ export function InstallDialog({ machines, onClose, onDone }: { machines: OsUpdat
               {reboot !== 'never' && servers.length > 0 && (
                 <p className="text-xs text-amber-300 mt-1 flex gap-1"><AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-px" /> {servers.map((m) => m.name).join(', ')} will go down briefly. Anything running on {servers.length === 1 ? 'it' : 'them'} (containers, VMs on a Proxmox host) restarts too.</p>
               )}
+              {reboot !== 'never' && <HostGuestsWarning machines={machines.filter((m) => reboot === 'always' || m.rebootRequired)} />}
             </div>
             {guests.length > 0 && (
               <label className="flex items-start gap-2">
@@ -301,6 +302,29 @@ export function InstallDialog({ machines, onClose, onDone }: { machines: OsUpdat
         )}
       </div>
     </Dialog>
+  );
+}
+
+/** Proxmox hosts in the list: name the guests that go down with them. */
+export function HostGuestsWarning({ machines }: { machines: OsUpdateMachine[] }) {
+  const hosts = machines.filter((m) => m.proxmoxHost && m.proxmoxHost.running.length > 0);
+  if (!hosts.length) return null;
+  return (
+    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 space-y-1 text-xs">
+      {hosts.map((m) => {
+        const h = m.proxmoxHost!;
+        const n = h.running.length;
+        return (
+          <p key={m.agentId} className="flex gap-1">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-px text-amber-300" />
+            <span>
+              <span className="font-medium text-amber-300">{m.name} is a Proxmox host.</span>{' '}
+              Its {n} running guest{n === 1 ? '' : 's'} go{n === 1 ? 'es' : ''} down with it and come back only if set to start at boot: {h.running.join(', ')}.
+            </span>
+          </p>
+        );
+      })}
+    </div>
   );
 }
 
@@ -339,6 +363,7 @@ export function RebootDialog({ machines, onClose, onDone }: { machines: OsUpdate
         ) : (
           <>
             {machines.length > 1 && <p className="text-xs text-muted-foreground">{machines.map((m) => m.name).join(', ')}</p>}
+            <HostGuestsWarning machines={machines} />
             <WhenPicker later={later} setLater={setLater} at={at} setAt={setAt} />
             <div>
               <Label htmlFor="rbconfirm">Type <span className="font-mono">{word}</span> to confirm</Label>

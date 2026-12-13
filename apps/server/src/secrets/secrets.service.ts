@@ -39,6 +39,17 @@ function isJsonObject(value: string): boolean {
 }
 /** JSON fields of a stored credential that name things rather than hold the secret. */
 const NOT_SECRET_FIELD = /^(user(name)?|login|email|host(name)?|domain|url|uri|endpoint|server|port|kind|type|label|name|key_?type|token_?type|scope|scopes|expires(_?(in|at))?|issuer|client_?id|redirect_?uri)$/i;
+/** Fields that name an account, also with a prefix ("smtpUser", "from_email", "adminLogin"). */
+const ACCOUNT_FIELD = /(user(_?name)?|login|e_?mail|from|sender|upn)$/i;
+/** A bare email address is who someone is, not a secret: never redact it as a vault value. */
+const EMAIL_ONLY = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+/** Exported for tests: would this credential field/value be redacted as a vault value? */
+export function isRedactableVaultValue(field: string | null, value: string): boolean {
+  const t = value.trim();
+  if (t.length < 8 || EMAIL_ONLY.test(t)) return false;
+  if (field !== null && (NOT_SECRET_FIELD.test(field) || ACCOUNT_FIELD.test(field))) return false;
+  return true;
+}
 
 /** Only re-stamp lastUsedAt if the stored value is older than this (throttle polls). */
 const TOUCH_THROTTLE_MS = 5 * 60 * 1000;
@@ -155,16 +166,14 @@ export class SecretsService implements OnModuleInit {
 
     const rows = await this.prisma.secret.findMany();
     const set = new Set<string>();
-    const add = (v: string) => {
-      const t = v.trim();
-      if (t.length >= 8) set.add(this.crypto.valueDigest(t));
+    const add = (field: string | null, v: string) => {
+      if (isRedactableVaultValue(field, v)) set.add(this.crypto.valueDigest(v.trim()));
     };
     const walk = (v: unknown, depth: number) => {
       if (depth > 4 || !v || typeof v !== 'object') return;
       for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-        if (typeof x === 'string') {
-          if (!NOT_SECRET_FIELD.test(k)) add(x);
-        } else walk(x, depth + 1);
+        if (typeof x === 'string') add(k, x);
+        else walk(x, depth + 1);
       }
     };
     for (const row of rows) {
@@ -176,7 +185,8 @@ export class SecretsService implements OnModuleInit {
       }
       const obj = parseObject(value);
       if (obj) walk(obj, 0);
-      else add(value);
+      // A plain value stored under an account-naming key ("smtp.user", "o365.username") is not a secret.
+      else add(ACCOUNT_FIELD.test(row.key) ? row.key.split('.').pop()! : null, value);
     }
     this.redactionCache = { token, set };
     return set;

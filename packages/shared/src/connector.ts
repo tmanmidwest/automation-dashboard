@@ -397,6 +397,25 @@ export interface ConnectorNode {
   memTotalBytes?: number;
   vcpus?: number;
   uptimeSeconds?: number;
+  /** 1 / 5 / 15 minute load averages, when the source reports them. */
+  loadAvg?: number[];
+  /** CPU time spent waiting on disk I/O, %. */
+  ioWaitPct?: number;
+  swapUsedBytes?: number;
+  swapTotalBytes?: number;
+  /** Root filesystem of the node. */
+  rootUsedBytes?: number;
+  rootTotalBytes?: number;
+  cpuModel?: string;
+  cpuSockets?: number;
+  cpuCores?: number;
+  kernel?: string;
+  /** Platform version (e.g. Proxmox "pve-manager/9.1.2/…"). */
+  version?: string;
+  guestsRunning?: number;
+  guestsTotal?: number;
+  /** Why the node's detail (beyond the summary figures) couldn't be read. */
+  detailError?: string;
 }
 
 /** The runtime interface every connector module must implement. */

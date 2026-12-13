@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Machine health over MCP** (docs/health-monitoring.md#mcp): `list_machine_health` and
+  `get_machine_health` give an AI client the Health page per machine (metrics, disks, hardware
+  readings, SMART drives, ZFS, ECC, chart points) plus `hardwareGaps` naming what to install
+  (`ipmitool`, `smartmontools`) when hardware readings are missing.
+- **Proxmox node detail** (docs/connectors/proxmox.md): nodes now carry load average, I/O wait,
+  swap, root disk, CPU model, kernel, PVE version and guest counts (needs Sys.Audit); new MCP tool
+  `list_connector_nodes`.
+- **Hypervisor restart warning**: Install-with-restart and Restart on a Proxmox host name the
+  running guests that go down with it; its Updates card shows the guest count.
 - **Hardware health** (docs/health-monitoring.md, "Hardware"; agent 0.15.0, migration 0084). On
   Linux the agent now reads CPU/board temperatures and fans (hwmon), CPU power (RAPL), and, through
   the server's management chip read locally with `ipmitool` (no iDRAC/iLO licence needed), power at
@@ -28,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   page has a grouped Disks panel.
 
 ### Security
+- **Gateway no longer hides account names as secrets**: vault-value matching skips bare email
+  addresses and account fields (`smtpUser`, `fromEmail`, keys ending `.username`), so fields like
+  an update run's "requested by" stop coming back as `[redacted:vault]`.
 - **Agents must connect encrypted** (docs/fabric-remote-access.md, "Encrypted connection"; agent
   0.14.0, migration 0082). Installers and new enrollments refuse a plain `http://` Cerebro URL
   unless `CEREBRO_ALLOW_INSECURE=1`; already-enrolled agents keep working but warn. Cerebro now
