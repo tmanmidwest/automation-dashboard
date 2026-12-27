@@ -966,7 +966,7 @@ export class ToolCatalogService {
       read({
         name: 'list_replicator_deployments',
         description:
-          'List App Replicator deployments (materialized instances) with their status, host, and update availability. Optionally filter to one app.',
+          'List App Replicator deployments (materialized instances) with their status, host, and update availability: `updateAvailable` = new Git commits; `images.updates` = newer published registry images (pull), moved base images (base), newer pinned tags (newer) or images that could not be checked (unknown), from the Docker Fleet registry check; `links` = browser links to the deployed commit and the waiting changes. Optionally filter to one app.',
         permission: 'replicator:read',
         inputSchema: { appId: z.string().optional().describe('Optional app id to filter by') },
         run: ({ appId }) =>
@@ -976,7 +976,7 @@ export class ToolCatalogService {
       read({
         name: 'check_replicator_update',
         description:
-          "Check one deployment against its app's Git repo tip and report whether a newer commit is available to redeploy.",
+          "Check one deployment against its app's Git repo tip and report whether a newer commit is available to redeploy. Git only: newer published images are in list_replicator_deployments' `images`, and a newer release tag for an app pinned to a version is the app's `newerRelease` (get_replicator_app).",
         permission: 'replicator:read',
         inputSchema: { deploymentId: z.string().describe('Replicator deployment id') },
         run: ({ deploymentId }) => this.updateCheck.checkOne(deploymentId as string),
@@ -985,7 +985,7 @@ export class ToolCatalogService {
       read({
         name: 'get_replicator_deployment',
         description:
-          'Full detail for one App Replicator deployment — status, live phase, resolved values, ports, and ingress. Poll this after deploy/redeploy until status is "deployed" or "error".',
+          'Full detail for one App Replicator deployment — status, live phase, resolved values, ports, ingress, update news (`updateAvailable` for Git commits, `images.updates` for newer registry images) and `links` to the commit / changes. Poll this after deploy/redeploy until status is "deployed" or "error".',
         permission: 'replicator:read',
         inputSchema: { deploymentId: z.string().describe('Replicator deployment id') },
         run: async ({ deploymentId }) => {

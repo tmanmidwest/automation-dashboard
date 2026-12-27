@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **App Replicator shows image and release updates** (docs/app-replicator.md#update-checks,
+  migration 0085). Deployments now show newer published images (e.g. a new `ghcr.io/…:latest`) and
+  moved base images from the Docker Fleet registry check, not only new Git commits; the Update
+  button covers both. Apps pinned to a version tag show a newer release ("v1.5.0 out") with
+  **Switch app to v1.5.0**. A "What's new" section and link (new tab) points at the compare view,
+  the image's release notes, or the release page. **Check for updates** also re-checks the
+  registries on the hosts that run deployments.
+### Fixed
+- **App Replicator false "Update available" on tag-pinned apps**: an app pinned to an annotated
+  Git tag compared the tag object id with the deployed commit and never cleared. The check now
+  uses the commit the tag points at.
 - **Machine health over MCP** (docs/health-monitoring.md#mcp): `list_machine_health` and
   `get_machine_health` give an AI client the Health page per machine (metrics, disks, hardware
   readings, SMART drives, ZFS, ECC, chart points) plus `hardwareGaps` naming what to install

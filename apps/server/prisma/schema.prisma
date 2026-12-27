@@ -711,6 +711,10 @@ model ReplicatorApp {
   /// Where the app was imported from (ReplicatorImportSource JSON, e.g. a Portainer
   /// stack). Null for apps registered by hand. See docs/portainer-import.md.
   importedFrom         Json?
+  /// Set by the update-check sweep when `gitRef` is a version tag ("v1.4.2") and the
+  /// repo has a newer stable release tag ("v1.5.0"). Moving to it is the operator's
+  /// call (change the app's ref). Null = none newer, or not pinned to a version.
+  newerRelease         String?
   createdAt            DateTime               @default(now())
   updatedAt            DateTime               @updatedAt
   deployments          ReplicatorDeployment[]

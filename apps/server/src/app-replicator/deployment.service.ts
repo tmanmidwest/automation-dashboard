@@ -17,12 +17,15 @@ import { sanitizeMounts } from './compose-override';
 import { parseDotenv } from './compose-introspect';
 import { runSsh, shellQuote } from '../connectors/docker/docker-ssh';
 import { bindSources, missingPathsCommand, parseMissingPaths } from './mount-preflight';
+import { fleetStackFor, imageStatusFrom } from './fleet-images';
+import { repoWebLinks } from './git-refs';
 import { deleteHoldSeconds, deleteRequestOutcome, formatCountdown, heldMessage, isDue, secondsLeft } from './deletion-hold';
 import type { DeployTarget, DestroyContext } from './deploy-target';
 import type {
   DeployInput, RedeployInput, ReplicatorVariable, ReplicatorPort, ReplicatorDeployment, ReplicatorDeploymentStatus, DeployTargetInfo, PortSuggestion,
   ReplicatorIngress, ReplicatorIngressKind, TargetKind, EcsDeploymentRefs, ExtraEnvEntry, ReplicatorMount,
   DeploymentEnvView, DeploymentEnvEntry, DeploymentEnvOrigin, DeploymentEnvDrift, ReplicatorFixedPort, ReplicatorDeleteResult,
+  DockerFleet,
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import type { ReplicatorApp as AppRow, ReplicatorDeployment as DeploymentRow, ReplicatorIngress as IngressRow } from '@prisma/client';
@@ -914,22 +917,53 @@ export class DeploymentService {
   // ── Listing ────────────────────────────────────────────────────────
 
   async listForApp(appId: string): Promise<ReplicatorDeployment[]> {
-    const [app, rows] = await Promise.all([
+    const [app, rows, fleet] = await Promise.all([
       this.prisma.replicatorApp.findUnique({ where: { id: appId } }),
       this.prisma.replicatorDeployment.findMany({ where: { appId }, orderBy: { createdAt: 'desc' }, include: { ingress: true } }),
+      this.fleetSnapshot(),
     ]);
     const names = await this.instanceNames();
-    return rows.map((r) => this.map(r, app?.name, names.get(r.dockerInstanceId), this.mapIngress(r.ingress, names)));
+    return rows.map((r) => this.withUpdateNews(this.map(r, app?.name, names.get(r.dockerInstanceId), this.mapIngress(r.ingress, names)), app, fleet));
   }
 
   async listAll(): Promise<ReplicatorDeployment[]> {
-    const [apps, rows, names] = await Promise.all([
+    const [apps, rows, names, fleet] = await Promise.all([
       this.prisma.replicatorApp.findMany(),
       this.prisma.replicatorDeployment.findMany({ orderBy: { createdAt: 'desc' }, include: { ingress: true } }),
       this.instanceNames(),
+      this.fleetSnapshot(),
     ]);
-    const appName = new Map(apps.map((a) => [a.id, a.name]));
-    return rows.map((r) => this.map(r, appName.get(r.appId), names.get(r.dockerInstanceId), this.mapIngress(r.ingress, names)));
+    const byId = new Map(apps.map((a) => [a.id, a]));
+    return rows.map((r) => this.withUpdateNews(
+      this.map(r, byId.get(r.appId)?.name, names.get(r.dockerInstanceId), this.mapIngress(r.ingress, names)),
+      byId.get(r.appId), fleet,
+    ));
+  }
+
+  /** The last Docker Fleet tree (persisted every minute or so by DockerFleetService); null if none yet. */
+  private async fleetSnapshot(): Promise<DockerFleet | null> {
+    const row = await this.prisma.dockerFleetSnapshot.findUnique({ where: { id: 'singleton' } }).catch(() => null);
+    return (row?.data as unknown as DockerFleet | undefined) ?? null;
+  }
+
+  /**
+   * Add what the update check can't see from Git alone: browser links for the deployed
+   * commit and the waiting changes, and the containers' published-image news from Fleet.
+   * See docs/app-replicator.md#update-checks.
+   */
+  private withUpdateNews(dto: ReplicatorDeployment, app: AppRow | null | undefined, fleet: DockerFleet | null): ReplicatorDeployment {
+    const web = repoWebLinks(app?.gitUrl);
+    if (web && dto.deployedCommit) {
+      dto.links = {
+        commit: web.commit(dto.deployedCommit),
+        ...(dto.updateAvailable && dto.availableCommit ? { changes: web.compare(dto.deployedCommit, dto.availableCommit) } : {}),
+      };
+    }
+    if (dto.targetKind !== 'ecs') {
+      const images = imageStatusFrom(fleetStackFor(fleet, dto));
+      if (images) dto.images = images;
+    }
+    return dto;
   }
 
   private mapIngress(rows: IngressRow[] | undefined, names: Map<string, string>): ReplicatorIngress[] {

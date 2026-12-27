@@ -8,6 +8,7 @@ import { assertSafeGitUrl, assertSafeGitRef, gitSafeEnv } from '../common/git-sa
 import type { GitCredential, IntrospectRepoInput, IntrospectResult, ReplicatorVariable, ReplicatorStarter } from '@cerebro/shared';
 import { introspectCompose, parseDotenv, envFileVariables, mergeEnvFileVars } from './compose-introspect';
 import { composeBuilds } from './compose-builds';
+import { parseLsRemote, pickRefCommit } from './git-refs';
 import {
   detectGeneratedCompose, dockerfileStarterCompose, UNDETECTED_REPO_MESSAGE, STARTERS_FOUND_MESSAGE,
   COMPOSE_LIKE_RE, DOCKERFILE_LIKE_RE, BUILD_ROOT_MARKERS, type GeneratedCompose,
@@ -428,13 +429,31 @@ export class RepoIntrospectService {
   /**
    * The current commit at the tip of a repo's ref, without cloning
    * (`git ls-remote`). Used by the update-check sweep to tell whether a
-   * deployment's repo has moved ahead of its deployed commit. Returns null on
-   * any failure (unreachable/auth) — the caller treats that as "no update".
+   * deployment's repo has moved ahead of its deployed commit. Asks for the ref and
+   * its peeled form (`<ref>^{}`) so an annotated tag resolves to its commit, not the
+   * tag object (pickRefCommit). Returns null on any failure (unreachable/auth) —
+   * the caller treats that as "no update".
    */
   async remoteCommit(input: { gitUrl: string; gitRef?: string | null; gitCredKey?: string | null }): Promise<string | null> {
-    let gitUrl: string;
     let ref: string;
-    try { gitUrl = assertSafeGitUrl(input.gitUrl); ref = assertSafeGitRef(input.gitRef) || 'HEAD'; } catch { return null; }
+    try { ref = assertSafeGitRef(input.gitRef) || 'HEAD'; } catch { return null; }
+    const out = await this.lsRemote(input, ref === 'HEAD' ? ['HEAD'] : [ref, `${ref}^{}`]);
+    return out == null ? null : pickRefCommit(out, ref);
+  }
+
+  /**
+   * Every tag name in the repo (`git ls-remote --tags --refs`, no clone), for the
+   * "newer release" check on apps pinned to a version tag. Null on any failure.
+   */
+  async remoteTags(input: { gitUrl: string; gitCredKey?: string | null }): Promise<string[] | null> {
+    const out = await this.lsRemote(input, [], ['--tags', '--refs']);
+    return out == null ? null : parseLsRemote(out).map((r) => r.ref);
+  }
+
+  /** `git ls-remote [flags] <url> [patterns…]` with the app's stored credential; null on failure. */
+  private async lsRemote(input: { gitUrl: string; gitCredKey?: string | null }, patterns: string[], flags: string[] = []): Promise<string | null> {
+    let gitUrl: string;
+    try { gitUrl = assertSafeGitUrl(input.gitUrl); } catch { return null; }
     const cred = await this.resolveCred(input.gitCredKey);
     const workdir = await mkdtemp(join(tmpdir(), 'cerebro-lsremote-'));
     const credFile = join(workdir, '.gitcred');
@@ -446,9 +465,8 @@ export class RepoIntrospectService {
         const line = `https://${encodeURIComponent(cred.username || 'x-access-token')}:${encodeURIComponent(cred.secret)}@${host}\n`;
         await writeFile(credFile, line, { mode: 0o600 });
       }
-      const out = await this.git([...helper, 'ls-remote', gitUrl, ref], workdir, env);
-      const sha = out.split(/\s+/)[0]?.trim() ?? '';
-      return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+      // `--` ends options, so a pattern can never be read as a flag.
+      return await this.git([...helper, 'ls-remote', ...flags, '--', gitUrl, ...patterns], workdir, env);
     } catch {
       return null;
     } finally {
