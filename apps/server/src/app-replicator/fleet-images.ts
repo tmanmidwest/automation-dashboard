@@ -49,6 +49,14 @@ export function imageStatusFrom(stack: FleetStack | undefined): ReplicatorImageS
   return { ...(checkedAt ? { checkedAt } : {}), containers: seen, updates };
 }
 
+/**
+ * The same status, marked as waiting for Fleet to look again: the snapshot predates the
+ * deployment's last change, so its updates are about containers that were just replaced.
+ */
+export function pendingImages(s: ReplicatorImageStatus | undefined): ReplicatorImageStatus {
+  return { pending: true, ...(s?.checkedAt ? { checkedAt: s.checkedAt } : {}), containers: s?.containers ?? 0, updates: [] };
+}
+
 /** True when a redeploy would bring in a newer published image (pull or rebuilt base). */
 export function hasImageUpdate(s: ReplicatorImageStatus | undefined): boolean {
   return !!s?.updates.some((u) => u.kind === 'pull' || u.kind === 'base');

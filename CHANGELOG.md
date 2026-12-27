@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the image's release notes, or the release page. **Check for updates** also re-checks the
   registries on the hosts that run deployments.
 ### Fixed
+- **App Replicator: Update looked like it didn't work**: right after an Update the page re-showed
+  the old "newer image" from a Fleet snapshot taken before the redeploy. It now shows "Checking the
+  new images…" until Fleet has looked at the new containers.
 - **App Replicator false "Update available" on tag-pinned apps**: an app pinned to an annotated
   Git tag compared the tag object id with the deployed commit and never cleared. The check now
   uses the commit the tag points at.
