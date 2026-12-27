@@ -99,11 +99,13 @@ export function UpdateNews({ d, app, canWrite, onSwitchRelease }: {
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">What's new</p>
-        {d.images?.checkedAt && <span className="text-xs text-muted-foreground">Images checked {timeAgo(d.images.checkedAt)}</span>}
+        {d.images?.pending
+          ? <span className="text-xs text-muted-foreground">Checking the new images…</span>
+          : d.images?.checkedAt && <span className="text-xs text-muted-foreground">Images checked {timeAgo(d.images.checkedAt)}</span>}
       </div>
       {!any ? (
         <p className="text-sm text-muted-foreground">
-          {d.images ? 'Up to date: no new code and no newer images.' : app?.compose ? 'No newer code to check. Images are checked once Docker Fleet has seen this stack.' : 'No new code. Images are checked once Docker Fleet has seen this stack.'}
+          {d.images?.pending ? 'Checking the images this deployment runs now. This takes about a minute after an update.' : d.images ? 'Up to date: no new code and no newer images.' : app?.compose ? 'No newer code to check. Images are checked once Docker Fleet has seen this stack.' : 'No new code. Images are checked once Docker Fleet has seen this stack.'}
           {app?.links?.repo && <> <ReadMore href={app.links.repo}>Open repo</ReadMore></>}
         </p>
       ) : (

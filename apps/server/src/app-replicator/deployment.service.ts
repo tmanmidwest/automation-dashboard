@@ -17,7 +17,7 @@ import { sanitizeMounts } from './compose-override';
 import { parseDotenv } from './compose-introspect';
 import { runSsh, shellQuote } from '../connectors/docker/docker-ssh';
 import { bindSources, missingPathsCommand, parseMissingPaths } from './mount-preflight';
-import { fleetStackFor, imageStatusFrom } from './fleet-images';
+import { fleetStackFor, imageStatusFrom, pendingImages } from './fleet-images';
 import { repoWebLinks } from './git-refs';
 import { deleteHoldSeconds, deleteRequestOutcome, formatCountdown, heldMessage, isDue, secondsLeft } from './deletion-hold';
 import type { DeployTarget, DestroyContext } from './deploy-target';
@@ -29,6 +29,8 @@ import type {
 } from '@cerebro/shared';
 import { fixedPortKey, isMovableFixedPort } from '@cerebro/shared';
 import type { ReplicatorApp as AppRow, ReplicatorDeployment as DeploymentRow, ReplicatorIngress as IngressRow } from '@prisma/client';
+
+type FleetSnapshot = { data: DockerFleet; syncedAt: Date };
 
 /** Every host port a port entry binds (a published range covers start..end). */
 function spanOf(p: { hostPort: number; hostPortEnd?: number | null }): number[] {
@@ -940,10 +942,10 @@ export class DeploymentService {
     ));
   }
 
-  /** The last Docker Fleet tree (persisted every minute or so by DockerFleetService); null if none yet. */
-  private async fleetSnapshot(): Promise<DockerFleet | null> {
+  /** The last Docker Fleet tree (persisted every minute or so by DockerFleetService) and when it was taken; null if none yet. */
+  private async fleetSnapshot(): Promise<FleetSnapshot | null> {
     const row = await this.prisma.dockerFleetSnapshot.findUnique({ where: { id: 'singleton' } }).catch(() => null);
-    return (row?.data as unknown as DockerFleet | undefined) ?? null;
+    return row ? { data: row.data as unknown as DockerFleet, syncedAt: row.syncedAt } : null;
   }
 
   /**
@@ -951,7 +953,7 @@ export class DeploymentService {
    * commit and the waiting changes, and the containers' published-image news from Fleet.
    * See docs/app-replicator.md#update-checks.
    */
-  private withUpdateNews(dto: ReplicatorDeployment, app: AppRow | null | undefined, fleet: DockerFleet | null): ReplicatorDeployment {
+  private withUpdateNews(dto: ReplicatorDeployment, app: AppRow | null | undefined, fleet: FleetSnapshot | null): ReplicatorDeployment {
     const web = repoWebLinks(app?.gitUrl);
     if (web && dto.deployedCommit) {
       dto.links = {
@@ -960,7 +962,11 @@ export class DeploymentService {
       };
     }
     if (dto.targetKind !== 'ecs') {
-      const images = imageStatusFrom(fleetStackFor(fleet, dto));
+      // A snapshot taken before the deployment last changed (an Update just finished) still
+      // describes the old containers: report "checking" instead of re-showing the old update.
+      const images = fleet && fleet.syncedAt.getTime() < new Date(dto.updatedAt).getTime()
+        ? pendingImages(imageStatusFrom(fleetStackFor(fleet.data, dto)))
+        : imageStatusFrom(fleetStackFor(fleet?.data, dto));
       if (images) dto.images = images;
     }
     return dto;

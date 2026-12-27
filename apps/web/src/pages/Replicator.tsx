@@ -275,6 +275,19 @@ export function Replicator() {
     const t = setInterval(() => { void refresh(); }, inFlight ? 2500 : 5000);
     return () => clearInterval(t);
   }, [inFlight, anyHeld]);
+  // Right after an Update, the image news is "checking" until Docker Fleet looks at the new
+  // containers (about a minute). Poll for it, but give up after 3 minutes (e.g. host offline).
+  const imagesPending = !inFlight && deployments.some((d) => d.images?.pending);
+  const pendingSince = useRef<number | null>(null);
+  useEffect(() => {
+    if (!imagesPending) { pendingSince.current = null; return; }
+    pendingSince.current ??= Date.now();
+    const t = setInterval(() => {
+      if (Date.now() - (pendingSince.current ?? 0) > 3 * 60_000) { clearInterval(t); return; }
+      void refresh();
+    }, 10_000);
+    return () => clearInterval(t);
+  }, [imagesPending]);
 
   const updates = deployments.filter((d) => needsUpdate(d) && !isInFlight(d) && !isHeld(d)).length;
   const problems = deployments.filter((d) => d.status === 'error').length;

@@ -491,6 +491,12 @@ registries, since the check signs in anonymously) are listed as "couldn't check"
 id with the deployed commit and showed "update available" forever. Exact branch names also win over
 suffix matches (`main` vs `feature/main`).
 
+**Right after an Update** the Fleet snapshot still describes the containers that were just
+replaced. When the snapshot is older than the deployment's last change, `images` comes back
+`pending` with no updates ("Checking the new images…"), and the page polls every 10 s (up to
+3 minutes) until Fleet has looked at the new containers, about a minute. Before this, a finished
+Update kept showing the old "newer image" until the page was reloaded.
+
 **Check for updates** on the page runs the Git sweep and, on every Docker host that runs a
 deployment, the connector's `check-image-updates` operation (skipping the 6 h cache), then refreshes
 those hosts in the Fleet snapshot. Needs `connectors:action` for the image part.

@@ -372,6 +372,12 @@ export interface ReplicatorImageUpdate {
 }
 
 export interface ReplicatorImageStatus {
+  /**
+   * The Fleet snapshot predates the deployment's last change (e.g. an Update that just
+   * finished), so what it says is about the OLD containers. `updates` is empty until
+   * Fleet has looked again (about a minute); the page polls meanwhile.
+   */
+  pending?: boolean;
   /** When the registries were last asked (ISO, newest across the containers). */
   checkedAt?: string;
   /** How many containers of the deployment Fleet knows about. */
