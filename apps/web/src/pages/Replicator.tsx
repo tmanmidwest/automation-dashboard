@@ -20,6 +20,8 @@ import { Label } from '@/components/ui/label';
 import { Dialog } from '@/components/ui/dialog';
 import { Sheet } from '@/components/ui/sheet';
 import { Link } from 'react-router-dom';
+import { UpdateNews, needsUpdate, whatsNewUrl, updateSummary } from '@/components/ReplicatorUpdateNews';
+import type { ConnectorJobStatus } from '@cerebro/shared';
 
 const selectCls = 'mt-1 w-full h-9 rounded-md border border-input bg-background/60 px-2 text-sm';
 
@@ -148,11 +150,49 @@ export function Replicator() {
   const [coverage, setCoverage] = useState<Map<string, StackCoverageRow> | null>(null);
   const [portainer, setPortainer] = useState<PortainerStackList | null>(null);
 
+  /**
+   * Check Git (new commits / newer release tags) and, on every Docker host that runs a
+   * deployment, ask the registries about the images now instead of waiting for the
+   * connector's 6-hour cache — so a newer ghcr.io/… image shows up here too.
+   */
   async function checkUpdates() {
     setChecking(true); setErr(null);
-    try { await api.post('/api/replicator/updates/check'); await refresh(); }
+    try {
+      const hosts = [...new Set(deployments.filter((d) => d.targetKind !== 'ecs').map((d) => d.dockerInstanceId))];
+      await Promise.all([
+        api.post('/api/replicator/updates/check'),
+        ...(can('connectors:action') ? hosts.map((h) => recheckImages(h).catch(() => undefined)) : []),
+      ]);
+      await refresh();
+    }
     catch (e) { setErr(e instanceof ApiError ? e.message : 'Update check failed.'); }
     finally { setChecking(false); }
+  }
+
+  /** Run the Docker connector's registry check on one host and wait for it (max 5 min). */
+  async function recheckImages(instanceId: string): Promise<void> {
+    const { jobId } = await api.post<{ jobId: string }>(`/api/connectors/instances/${instanceId}/operations/check-image-updates`, { values: {} });
+    const until = Date.now() + 5 * 60_000;
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const j = await api.get<ConnectorJobStatus>(`/api/connectors/instances/${instanceId}/jobs/${jobId}`).catch(() => null);
+      if (!j || j.status !== 'running') break;
+    }
+    // Patch this host into the Fleet snapshot now, so the Replicator reads the new states.
+    await api.post(`/api/docker/fleet/hosts/${instanceId}/refresh`).catch(() => undefined);
+  }
+
+  /** Point a tag-pinned app at its newer release; its deployments then show the update. */
+  function switchRelease(app: ReplicatorApp, tag: string) {
+    const n = deploymentsByApp.get(app.id)?.length ?? 0;
+    if (!confirm(
+      `Switch "${app.name}" from ${app.gitRef} to ${tag}?\n\n` +
+      `Nothing is redeployed yet. ${n === 1 ? 'Its deployment' : `Its ${n} deployments`} will then show Update, and you choose when to run it.`,
+    )) return;
+    void act(`app:${app.id}`, async () => {
+      await api.patch(`/api/replicator/apps/${app.id}`, { gitRef: tag });
+      await api.post('/api/replicator/updates/check');
+    });
   }
 
   async function refresh() {
@@ -236,7 +276,7 @@ export function Replicator() {
     return () => clearInterval(t);
   }, [inFlight, anyHeld]);
 
-  const updates = deployments.filter((d) => d.updateAvailable && !isInFlight(d) && !isHeld(d)).length;
+  const updates = deployments.filter((d) => needsUpdate(d) && !isInFlight(d) && !isHeld(d)).length;
   const problems = deployments.filter((d) => d.status === 'error').length;
   const opened = openId ? deployments.find((d) => d.id === openId) ?? null : null;
   const openedApp = opened ? appById.get(opened.appId) ?? null : null;
@@ -351,6 +391,7 @@ export function Replicator() {
           onIngress={() => setIngressFor(opened)}
           onDelete={() => setConfirmDelete(opened)}
           onCancelDelete={() => void act(opened.id, () => api.post(`/api/replicator/deployments/${opened.id}/cancel-delete`))}
+          onSwitchRelease={switchRelease}
           onDeleteNow={() => {
             if (confirm(`Delete "${opened.project}" now, skipping the rest of the hold? This can't be undone.`)) {
               void act(opened.id, () => api.delete(`/api/replicator/deployments/${opened.id}?now=true`));
@@ -377,10 +418,17 @@ export function Replicator() {
                 You are about to update <span className="font-semibold">{d.project}</span>
                 {app && d.project !== app.name && <> ({app.name})</>} on <span className="font-semibold">{whereOf(d)}</span>.
               </p>
+              {needsUpdate(d) && (
+                <p>
+                  Waiting: {updateSummary(d)}.
+                  {whatsNewUrl(d, app) && <> <a href={whatsNewUrl(d, app)} target="_blank" rel="noreferrer noopener"
+                    className="inline-flex items-center gap-1 text-accent hover:underline">What's new<ExternalLink className="h-3 w-3" /></a></>}
+                </p>
+              )}
               <p className="text-muted-foreground">
                 {app?.compose
                   ? 'Cerebro pulls the latest images and recreates the stack.'
-                  : `Cerebro pulls the latest from ${app?.gitRef ?? 'the repo'}${d.updateAvailable && d.availableCommit ? ` (${d.deployedCommit?.slice(0, 7) ?? '?'} → ${d.availableCommit.slice(0, 7)})` : ''}, rebuilds, and recreates the stack.`}
+                  : `Cerebro pulls the latest from ${app?.gitRef ?? 'the repo'}${d.updateAvailable && d.availableCommit ? ` (${d.deployedCommit?.slice(0, 7) ?? '?'} → ${d.availableCommit.slice(0, 7)})` : ''}, pulls newer images, rebuilds, and recreates the stack.`}
                 {' '}The app may be briefly unavailable while it restarts.
               </p>
               <p>Click <span className="font-semibold">Confirm</span> to proceed.</p>
@@ -544,7 +592,7 @@ function deploymentRank(d: ReplicatorDeployment): number {
   if (isHeld(d)) return 0;
   if (d.status === 'error') return 1;
   if (isInFlight(d)) return 2;
-  if (d.updateAvailable) return 3;
+  if (needsUpdate(d)) return 3;
   return 4;
 }
 
@@ -589,7 +637,7 @@ function statusDot(d: ReplicatorDeployment): { cls: string; label: string } {
   if (d.status === 'error') return { cls: 'bg-destructive', label: 'Error' };
   if (isInFlight(d)) return { cls: 'bg-amber-400 animate-pulse', label: d.phase ?? d.status };
   if (d.status === 'stopped') return { cls: 'bg-muted-foreground/50', label: 'Stopped' };
-  if (d.updateAvailable) return { cls: 'bg-amber-400', label: 'Update available' };
+  if (needsUpdate(d)) return { cls: 'bg-amber-400', label: d.updateAvailable ? 'Update available' : 'Newer image available' };
   return { cls: 'bg-emerald-400', label: 'Running' };
 }
 
@@ -608,7 +656,8 @@ function DeploymentRow({ d, hostIp, fetchedAt, canWrite, busy, onOpen, onUpdate 
       : d.status === 'error'
         ? <span className="text-destructive">Last deploy failed</span>
         : <>{whereOf(d)}{d.targetKind !== 'ecs' && port ? <span className="font-mono text-xs"> · {hostIp ? `${hostIp}:` : ':'}{port}</span> : null}</>;
-  const canUpdate = canWrite && d.updateAvailable && !isInFlight(d) && !isHeld(d);
+  const canUpdate = canWrite && needsUpdate(d) && !isInFlight(d) && !isHeld(d);
+  const news = needsUpdate(d) && !isHeld(d) ? whatsNewUrl(d) : undefined;
   return (
     <div className={`${rowCls} hover:bg-surface-strip/60 transition-colors`}>
       <button type="button" onClick={onOpen} className="flex-1 min-w-0 flex items-center gap-4 text-left">
@@ -624,11 +673,17 @@ function DeploymentRow({ d, hostIp, fetchedAt, canWrite, busy, onOpen, onUpdate 
         </span>
         <span className="hidden md:block w-80 shrink-0 text-sm text-muted-foreground truncate">{mid}</span>
       </button>
-      <div className="w-28 shrink-0 flex items-center justify-end gap-1">
+      <div className="w-36 shrink-0 flex items-center justify-end gap-1">
+        {news && (
+          <a href={news} target="_blank" rel="noreferrer noopener" title="What's new (opens in a new tab)" aria-label="What's new (opens in a new tab)"
+            className="h-8 w-8 grid place-items-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted">
+            <ExternalLink className="h-4 w-4" />
+          </a>
+        )}
         {canUpdate && (
           <Button size="sm" disabled={busy} onClick={onUpdate}
             className="bg-amber-400 text-amber-950 hover:bg-amber-300"
-            title={`Repo moved to ${d.availableCommit?.slice(0, 7) ?? 'a newer commit'} — pull latest & redeploy`}>
+            title={`Waiting: ${updateSummary(d)}. Pull latest & redeploy`}>
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUpCircle className="h-4 w-4" />} Update
           </Button>
         )}
@@ -651,12 +706,14 @@ const COVERAGE_LINE: Record<CoverageStatus, { text: string; cls: string }> = {
   missing: { text: 'Backup exists, but the stack was not found on the host', cls: 'text-amber-400' },
 };
 
-function DeploymentSheet({ d, app, hostIp, fetchedAt, coverage, canBackups, canWrite, hasIngress, busy, onClose, onUpdate, onEdit, onEnv, onIngress, onDelete, onCancelDelete, onDeleteNow }: {
+function DeploymentSheet({ d, app, hostIp, fetchedAt, coverage, canBackups, canWrite, hasIngress, busy, onClose, onUpdate, onEdit, onEnv, onIngress, onDelete, onCancelDelete, onDeleteNow, onSwitchRelease }: {
   d: ReplicatorDeployment; app: ReplicatorApp | null; hostIp?: string; fetchedAt: number;
   coverage: Map<string, StackCoverageRow> | null; canBackups: boolean; canWrite: boolean; hasIngress: boolean; busy: boolean;
   onClose: () => void; onUpdate: () => void; onEdit: () => void; onEnv: () => void; onIngress: () => void;
   onDelete: () => void; onCancelDelete: () => void; onDeleteNow: () => void;
+  onSwitchRelease: (app: ReplicatorApp, tag: string) => void;
 }) {
+  const upd = needsUpdate(d);
   const locked = busy || isInFlight(d) || isHeld(d);
   const dot = statusDot(d);
   const cov = d.targetKind !== 'ecs' ? coverage?.get(coverageKey(d.dockerInstanceId, d.project)) : undefined;
@@ -679,9 +736,10 @@ function DeploymentSheet({ d, app, hostIp, fetchedAt, coverage, canBackups, canW
         {canWrite && (
           <div className="grid grid-cols-2 gap-2">
             <Button disabled={locked} onClick={onUpdate}
-              className={d.updateAvailable ? 'bg-amber-400 text-amber-950 hover:bg-amber-300' : undefined}>
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : d.updateAvailable ? <ArrowUpCircle className="h-4 w-4" /> : <RotateCw className="h-4 w-4" />}
-              {d.updateAvailable ? 'Update' : 'Pull latest & redeploy'}
+              title={upd ? `Waiting: ${updateSummary(d)}` : undefined}
+              className={upd ? 'bg-amber-400 text-amber-950 hover:bg-amber-300' : undefined}>
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : upd ? <ArrowUpCircle className="h-4 w-4" /> : <RotateCw className="h-4 w-4" />}
+              {upd ? 'Update' : 'Pull latest & redeploy'}
             </Button>
             <Button variant="outline" disabled={locked || !app} onClick={onEdit}><Pencil className="h-4 w-4" /> Edit & redeploy</Button>
           </div>
@@ -699,7 +757,12 @@ function DeploymentSheet({ d, app, hostIp, fetchedAt, coverage, canBackups, canW
           )}
           <Item k="Version">
             <span className="font-mono text-xs">
-              {d.deployedCommit ? d.deployedCommit.slice(0, 7) : (app?.compose ? 'Images from the compose file' : '—')}
+              {d.deployedCommit
+                ? (d.links?.commit
+                  ? <a href={d.links.commit} target="_blank" rel="noreferrer noopener" className="hover:underline" title="Open this commit (new tab)">{d.deployedCommit.slice(0, 7)}</a>
+                  : d.deployedCommit.slice(0, 7))
+                : (app?.compose ? 'Images from the compose file' : '—')}
+              {app && !app.compose && <span className="text-muted-foreground"> on {app.gitRef}</span>}
               {d.updateAvailable && d.availableCommit && <span className="text-amber-400"> → {d.availableCommit.slice(0, 7)} available</span>}
             </span>
           </Item>
@@ -718,6 +781,10 @@ function DeploymentSheet({ d, app, hostIp, fetchedAt, coverage, canBackups, canW
           {extra > 0 && <Item k="Extra env">{extra} entr{extra === 1 ? 'y' : 'ies'}</Item>}
           <Item k="Created">{new Date(d.createdAt).toLocaleString()}</Item>
         </dl>
+
+        {d.targetKind !== 'ecs' || d.updateAvailable || app?.newerRelease
+          ? <UpdateNews d={d} app={app} canWrite={canWrite} onSwitchRelease={onSwitchRelease} />
+          : null}
 
         <div className="space-y-2">
           <div className="flex items-center justify-between">
@@ -773,7 +840,7 @@ function AppsTab({ apps, deploymentsByApp, canWrite, busy, onDeploy, onEditCompo
         <p className="px-5 py-10 text-center text-sm text-muted-foreground">No apps yet. {canWrite && 'Register one from a Git repo to get started.'}</p>
       ) : apps.map((a) => {
         const ds = deploymentsByApp.get(a.id) ?? [];
-        const upd = ds.some((d) => d.updateAvailable && !isInFlight(d) && !isHeld(d));
+        const upd = ds.some((d) => needsUpdate(d) && !isInFlight(d) && !isHeld(d));
         const ports = a.variables.filter((v) => v.role === 'host_port').length;
         const secrets = a.variables.filter((v) => v.secret).length;
         return (
@@ -793,6 +860,10 @@ function AppsTab({ apps, deploymentsByApp, canWrite, busy, onDeploy, onEditCompo
                 </button>
               ) : <span className="text-muted-foreground">Not deployed</span>}
               {upd && <span className="text-amber-400 text-xs">Update available</span>}
+              {a.newerRelease && (a.links?.newerRelease
+                ? <a href={a.links.newerRelease} target="_blank" rel="noreferrer noopener" title={`Pinned to ${a.gitRef}; ${a.newerRelease} is out (release notes open in a new tab)`}
+                    className="text-sky-400 text-xs inline-flex items-center gap-1 hover:underline">{a.newerRelease} out<ExternalLink className="h-3 w-3" /></a>
+                : <span className="text-sky-400 text-xs" title={`Pinned to ${a.gitRef}`}>{a.newerRelease} out</span>)}
             </div>
             {canWrite && (
               <div className="w-36 shrink-0 flex items-center justify-end gap-1">

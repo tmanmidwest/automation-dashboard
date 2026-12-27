@@ -7,7 +7,9 @@ import { ecsProfileFrom, regionOf } from './ecs-target';
 import type {
   IntrospectRepoInput, IntrospectResult, RegisterAppInput, ReplicatorApp, ReplicatorVariable, ReplicatorTarget,
   ReplicatorSchemaDiff, RefreshSchemaResult, ReplicatorFixedPort, ReplicatorImportSource,
+  ReplicatorAppLinks,
 } from '@cerebro/shared';
+import { repoWebLinks } from './git-refs';
 import type { ReplicatorApp as AppRow } from '@prisma/client';
 
 /**
@@ -90,7 +92,10 @@ export class ReplicatorService {
       this.repo.introspectText(compose);
       data.compose = compose;
     }
-    if (patch.gitRef !== undefined) data.gitRef = patch.gitRef.trim() || 'main';
+    if (patch.gitRef !== undefined) {
+      data.gitRef = patch.gitRef.trim() || 'main';
+      data.newerRelease = null; // the next update check looks again from the new ref
+    }
     if (patch.gitPath !== undefined) data.gitPath = patch.gitPath?.trim() || null;
     if (patch.gitCredKey !== undefined) data.gitCredKey = patch.gitCredKey || null;
     if (patch.variables !== undefined) data.variables = sanitizeVariables(patch.variables) as unknown as object;
@@ -173,6 +178,12 @@ export class ReplicatorService {
   }
 
   private map(row: AppRow, deploymentCount: number): ReplicatorApp {
+    const web = repoWebLinks(row.gitUrl);
+    const links: ReplicatorAppLinks | undefined = web ? {
+      repo: web.repo,
+      releases: web.releases,
+      ...(row.newerRelease ? { newerRelease: web.release(row.newerRelease) } : {}),
+    } : undefined;
     return {
       id: row.id,
       name: row.name,
@@ -188,6 +199,8 @@ export class ReplicatorService {
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       deploymentCount,
+      newerRelease: row.newerRelease ?? null,
+      ...(links ? { links } : {}),
     };
   }
 }

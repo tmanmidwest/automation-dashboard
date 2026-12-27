@@ -345,7 +345,8 @@ directly, for apps that run prebuilt images. It is read by the same introspector
 `<stacksDir>/<project>/docker-compose.yml` with the `.env` and its mounts/extra-env override beside it,
 then runs `docker compose up -d --pull always`, so a redeploy pulls the newest image. A `build:` is
 refused (there's no source to build from), relative bind mounts resolve to the deployment's own folder
-on the host, and there's no commit to track, so "update available" never fires for these apps.
+on the host, and there's no commit to track, so the Git "update available" never fires for these apps.
+Newer published images for them still show up: see [Update checks](#update-checks).
 The pencil on the app card edits the pasted compose, then opens the schema review. Docker hosts only.
 
 **A ref that doesn't exist** (most often the form's `main` default on a repo whose branch is
@@ -469,6 +470,35 @@ On the **rising edge** (not-available → available) the sweep records an audit 
 event (`textContains: "update available"`) → a `connector_operation` running the Docker connector's
 `redeploy-stack` on that `project` (each deployment is a managed stack). Nothing auto-redeploys by
 default.
+
+### Update checks
+
+"Is there an update?" has three independent answers, and the Replicator page shows all three
+(2026-12-27):
+
+| What changed | Who checks | How it shows | What Update does |
+|---|---|---|---|
+| **New commits** on the app's branch/tag | `UpdateCheckService` (hourly `git ls-remote`) | `updateAvailable`, amber **Update**, *See changes* link (compare view) | pulls the repo, rebuilds, recreates |
+| **Newer published image** for a tag the stack runs (e.g. a new `ghcr.io/owner/app:latest`), or a **moved base image** for an image built on the host | Docker connector registry check (digest compare, 6 h cache), read from the Docker Fleet snapshot (`fleet-images.ts`) | `images.updates` (`pull` / `base`), amber **Update**, *Release notes* link from the image's OCI source label | the redeploy runs `compose up` with pull (and rebuilds builds), so the new image comes in |
+| **Newer release tag** when the app is pinned to a version (`gitRef` = `v1.4.2`) | the same sweep lists the repo's tags (`git ls-remote --tags`) and stores the newest stable one in the same style on `ReplicatorApp.newerRelease` (migration `0085_replicator_newer_release`) | blue "v1.5.0 out" on the app and in the deployment panel, *Release notes* link, **Switch app to v1.5.0** | nothing on its own: switching changes the app's ref, then its deployments show Update |
+
+A pinned image tag with a newer release in the same line (`postgres:16.2` → `16.4`) is listed as
+`newer` for information only (it's a compose edit). Images the registry can't answer for (private
+registries, since the check signs in anonymously) are listed as "couldn't check".
+
+**Annotated tags.** `remoteCommit` asks for `<ref>` and `<ref>^{}` and takes the peeled commit
+(`git-refs.ts` `pickRefCommit`). Before, an app pinned to an annotated tag compared the tag *object*
+id with the deployed commit and showed "update available" forever. Exact branch names also win over
+suffix matches (`main` vs `feature/main`).
+
+**Check for updates** on the page runs the Git sweep and, on every Docker host that runs a
+deployment, the connector's `check-image-updates` operation (skipping the 6 h cache), then refreshes
+those hosts in the Fleet snapshot. Needs `connectors:action` for the image part.
+
+**What's new links** open in a new tab and point at the most specific page Cerebro can build:
+the compare view for new commits, the image's release notes, else the newer release's page.
+Links are only built for GitHub, GitLab, Bitbucket, Gitea/Forgejo/Codeberg URLs (`repoWebLinks`);
+SSH remotes and unknown hosts get none rather than a guess that might 404.
 
 ## Restoring a removed deployment
 

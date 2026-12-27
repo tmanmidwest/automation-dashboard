@@ -71,6 +71,22 @@ export interface ReplicatorApp {
   updatedAt: string;
   /** How many deployments reference this app (list view). */
   deploymentCount?: number;
+  /**
+   * Pinned to a version tag ("v1.4.2") and the repo has a newer stable release tag
+   * ("v1.5.0"). Moving to it means changing `gitRef`; nothing moves on its own.
+   */
+  newerRelease?: string | null;
+  /** Browser links for the repo (GitHub / GitLab / Bitbucket / Gitea / Forgejo only). */
+  links?: ReplicatorAppLinks;
+}
+
+/** Where to read about an app's source in a browser. */
+export interface ReplicatorAppLinks {
+  repo?: string;
+  /** The repo's releases page. */
+  releases?: string;
+  /** The page for `newerRelease` (its release notes, or the tag). */
+  newerRelease?: string;
 }
 
 /**
@@ -297,6 +313,13 @@ export interface ReplicatorDeployment {
   updateAvailable?: boolean;
   /** The remote tip commit that's available but not yet deployed. */
   availableCommit?: string | null;
+  /** Browser links for the deployed code and what changed since (Git apps on a known host). */
+  links?: ReplicatorDeploymentLinks;
+  /**
+   * Published-image updates for this deployment's containers, read from the Docker
+   * Fleet registry check (Docker targets only; absent until Fleet has seen the stack).
+   */
+  images?: ReplicatorImageStatus;
   /** Ingress routes fronting this deployment's ports (Phase 2). */
   ingress?: ReplicatorIngress[];
   /**
@@ -310,6 +333,51 @@ export interface ReplicatorDeployment {
   deleteRequestedBy?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Where to read about a deployment's code in a browser. */
+export interface ReplicatorDeploymentLinks {
+  /** The deployed commit. */
+  commit?: string;
+  /** Compare view: deployed commit → available commit (only when an update is waiting). */
+  changes?: string;
+}
+
+/**
+ * One container's published-image news:
+ * - `pull` — the tag it runs has a newer image in the registry (a redeploy pulls it).
+ * - `base` — built on the host, and the image it was built FROM has a newer copy
+ *   (a redeploy rebuilds on it).
+ * - `newer` — pinned to a version tag and a newer release tag exists (`newerTag`);
+ *   moving to it is a compose edit, never automatic.
+ * - `unknown` — the registry couldn't be asked (`reason`), e.g. a private image.
+ */
+export interface ReplicatorImageUpdate {
+  kind: 'pull' | 'base' | 'newer' | 'unknown';
+  container: string;
+  service?: string;
+  image: string;
+  /** "Docker Hub", "ghcr.io", … */
+  registry?: string;
+  currentVersion?: string;
+  availableVersion?: string;
+  /** Build date (ISO) of the image the tag points at now. */
+  availableCreated?: string;
+  newerTag?: string;
+  /** For `base`: the image it was built from. */
+  baseRef?: string;
+  reason?: string;
+  /** Release notes, from the image's OCI source label. */
+  notesUrl?: string;
+}
+
+export interface ReplicatorImageStatus {
+  /** When the registries were last asked (ISO, newest across the containers). */
+  checkedAt?: string;
+  /** How many containers of the deployment Fleet knows about. */
+  containers: number;
+  /** Only the containers with something to say; empty = every image is current or built here. */
+  updates: ReplicatorImageUpdate[];
 }
 
 /** Result of asking to delete a deployment (starts the hold, or deletes now). */

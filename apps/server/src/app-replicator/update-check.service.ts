@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../logging/audit.service';
 import { LoggingService } from '../logging/logging.service';
 import { RepoIntrospectService } from './repo-introspect.service';
+import { isVersionRef, newerReleaseTag } from './git-refs';
 import type { ReplicatorApp as AppRow, ReplicatorDeployment as DeploymentRow } from '@prisma/client';
 
 type DeploymentWithApp = DeploymentRow & { app: AppRow };
@@ -15,7 +16,13 @@ type DeploymentWithApp = DeploymentRow & { app: AppRow };
  * deployed commit. On the transition into "available" it records an audit event
  * (`replicator.update_available`) that lands on the timeline bus, so an
  * Automations rule can opt into auto-redeploy. Nothing auto-redeploys by default.
- * See docs/app-replicator.md.
+ *
+ * Apps pinned to a version tag ("v1.4.2") never move on their own, so the sweep
+ * also lists the repo's tags and records a newer stable release on the app
+ * (`newerRelease`) — a hint, since moving means changing the app's ref.
+ * Published-image updates (a newer `ghcr.io/…:latest`) are the Docker connector's
+ * registry check; the Replicator page shows those from the Fleet snapshot.
+ * See docs/app-replicator.md#update-checks.
  */
 @Injectable()
 export class UpdateCheckService {
@@ -45,6 +52,42 @@ export class UpdateCheckService {
     const tipCache = new Map<string, string | null>();
     let changed = 0;
     for (const d of deps) if (await this.evaluate(d, tipCache)) changed++;
+    changed += await this.checkReleases();
+    return changed;
+  }
+
+  /**
+   * For every Git app pinned to a version tag, look for a newer stable release tag
+   * in the same style and store it on the app (cleared when none). Returns how
+   * many apps changed. A repo that can't be reached keeps its last answer.
+   */
+  async checkReleases(): Promise<number> {
+    const apps = await this.prisma.replicatorApp.findMany({ where: { gitUrl: { not: null } } });
+    const tagCache = new Map<string, string[] | null>();
+    let changed = 0;
+    for (const a of apps) {
+      let next: string | null = null;
+      if (isVersionRef(a.gitRef)) {
+        const key = a.gitUrl!;
+        let tags = tagCache.get(key);
+        if (tags === undefined) {
+          tags = await this.repo.remoteTags({ gitUrl: a.gitUrl!, gitCredKey: a.gitCredKey }).catch(() => null);
+          tagCache.set(key, tags);
+        }
+        if (!tags) continue; // unreachable: leave as-is
+        next = newerReleaseTag(a.gitRef, tags);
+      }
+      if (next === (a.newerRelease ?? null)) continue;
+      await this.prisma.replicatorApp.update({ where: { id: a.id }, data: { newerRelease: next } });
+      changed++;
+      if (next) {
+        await this.audit.record({
+          action: 'replicator.newer_release',
+          target: a.name,
+          meta: { appId: a.id, from: a.gitRef, to: next },
+        });
+      }
+    }
     return changed;
   }
 
