@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck, Search, MoreHorizontal } from 'lucide-react';
+import { Boxes, Plus, Trash2, Rocket, GitBranch, RotateCw, Loader2, KeyRound, Wand2, Globe, ExternalLink, X, ArrowUpCircle, RefreshCw, FileCog, Pencil, FileText, Lock, HardDrive, ChevronRight, Timer, Undo2, Database, Import, ArrowLeft, CheckCircle2, Eye, EyeOff, AlertTriangle, XCircle, Circle, Truck, Search, MoreHorizontal, Server } from 'lucide-react';
 import type {
   ReplicatorApp, ReplicatorDeployment, ReplicatorTarget, ReplicatorVariable, ReplicatorPort,
   IntrospectResult, DeployTargetInfo, SecretSummary, RefreshSchemaResult,
@@ -95,6 +95,20 @@ const panelCls = 'rounded-2xl border border-surface-border bg-surface shadow-pan
 const stripCls = 'px-5 py-2.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground bg-surface-strip border-b border-surface-border first:rounded-t-2xl';
 const rowCls = 'flex items-center gap-4 px-5 py-3 border-b border-surface-border/60 last:border-b-0';
 
+/** How the Deployments tab lays out its rows, saved to the user's account. */
+type GroupBy = 'app' | 'host';
+type DeploymentsView = { groupBy: GroupBy; collapsed: string[] };
+const VIEW_PREF_KEY = 'replicator-deployments-view';
+const DEFAULT_VIEW: DeploymentsView = { groupBy: 'app', collapsed: [] };
+function normalizeView(v: unknown): DeploymentsView {
+  if (!v || typeof v !== 'object') return DEFAULT_VIEW;
+  const raw = v as { groupBy?: unknown; collapsed?: unknown };
+  return {
+    groupBy: raw.groupBy === 'host' ? 'host' : 'app',
+    collapsed: Array.isArray(raw.collapsed) ? raw.collapsed.filter((k): k is string => typeof k === 'string').slice(0, 200) : [],
+  };
+}
+
 const isInFlight = (d: ReplicatorDeployment) => d.status === 'pending' || d.status === 'updating' || d.status === 'deleting';
 /** A deletion hold is counting down, or the teardown is running — no other actions. */
 const isHeld = (d: ReplicatorDeployment) => !!d.deleteAt || d.status === 'deleting';
@@ -125,6 +139,16 @@ export function Replicator() {
     try { localStorage.setItem(TAB_KEY, t); } catch { /* storage blocked */ }
   };
   const [query, setQuery] = useState('');
+  const [view, setViewState] = useState<DeploymentsView>(DEFAULT_VIEW);
+  useEffect(() => {
+    api.get<{ value: unknown }>(`/api/account/preferences/${VIEW_PREF_KEY}`)
+      .then((r) => setViewState(normalizeView(r.value)))
+      .catch(() => { /* keep the default */ });
+  }, []);
+  const setView = (next: DeploymentsView) => {
+    setViewState(next);
+    api.put(`/api/account/preferences/${VIEW_PREF_KEY}`, { value: next }).catch(() => {});
+  };
   const [openId, setOpenId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -349,8 +373,8 @@ export function Replicator() {
         <p className="text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</p>
       ) : current === 'deployments' ? (
         <DeploymentsTab
-          deployments={deployments} hostIps={hostIps} fetchedAt={fetchedAt} canWrite={canWrite} busy={busy}
-          query={query} setQuery={setQuery} noApps={apps.length === 0}
+          deployments={deployments} targets={targets} hostIps={hostIps} fetchedAt={fetchedAt} canWrite={canWrite} busy={busy}
+          query={query} setQuery={setQuery} noApps={apps.length === 0} view={view} setView={setView}
           onOpen={(d) => setOpenId(d.id)} onUpdate={setConfirmUpdate}
         />
       ) : current === 'apps' ? (
@@ -609,40 +633,146 @@ function deploymentRank(d: ReplicatorDeployment): number {
   return 4;
 }
 
-function DeploymentsTab({ deployments, hostIps, fetchedAt, canWrite, busy, query, setQuery, noApps, onOpen, onUpdate }: {
-  deployments: ReplicatorDeployment[]; hostIps: Map<string, string>; fetchedAt: number; canWrite: boolean; busy: string | null;
+/** True when a row needs the user: a failed deploy, a delete countdown, work running, or an update. */
+const needsAttention = (d: ReplicatorDeployment) => deploymentRank(d) < 4;
+
+type HostGroup = {
+  id: string; name: string; addr?: string;
+  rows: ReplicatorDeployment[]; failed: number; updates: number; busy: number;
+};
+
+function DeploymentsTab({ deployments, targets, hostIps, fetchedAt, canWrite, busy, query, setQuery, noApps, view, setView, onOpen, onUpdate }: {
+  deployments: ReplicatorDeployment[]; targets: ReplicatorTarget[]; hostIps: Map<string, string>; fetchedAt: number; canWrite: boolean; busy: string | null;
   query: string; setQuery: (q: string) => void; noApps: boolean;
+  view: DeploymentsView; setView: (v: DeploymentsView) => void;
   onOpen: (d: ReplicatorDeployment) => void; onUpdate: (d: ReplicatorDeployment) => void;
 }) {
   const q = query.trim().toLowerCase();
+  const byHost = view.groupBy === 'host';
+  const targetById = useMemo(() => new Map(targets.map((t) => [t.instanceId, t])), [targets]);
   const rows = deployments
-    .filter((d) => !q || [d.project, d.name, d.appName ?? '', d.dockerInstanceName ?? '', ...(d.ingress ?? []).map((i) => i.hostname)]
+    .filter((d) => !q || [d.project, d.name, d.appName ?? '', d.dockerInstanceName ?? '', targetById.get(d.dockerInstanceId)?.hostIp ?? '', ...(d.ingress ?? []).map((i) => i.hostname)]
       .join(' ').toLowerCase().includes(q))
     .sort((a, b) => deploymentRank(a) - deploymentRank(b) || byName(a.project, b.project));
 
-  return (
-    <section className={panelCls}>
-      <div className={`${stripCls} flex items-center gap-3 normal-case tracking-normal font-normal text-sm`}>
-        <div className="relative flex-1 max-w-sm">
-          <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden />
-          <Input aria-label="Search deployments" placeholder="Search by name, app, host or address" value={query}
-            onChange={(e) => setQuery(e.target.value)} className="pl-9 h-9 bg-background/60" />
-        </div>
-        {q && <Button variant="ghost" size="sm" onClick={() => setQuery('')}>Clear</Button>}
-        <span className="ml-auto text-xs text-muted-foreground tabular-nums">{rows.length} of {deployments.length}</span>
-      </div>
-      {deployments.length === 0 ? (
-        <p className="px-5 py-10 text-center text-sm text-muted-foreground">
-          Nothing deployed yet. {noApps ? 'Register an app on the Apps tab first.' : 'Deploy an app from the Apps tab.'}
-        </p>
-      ) : rows.length === 0 ? (
-        <p className="px-5 py-10 text-center text-sm text-muted-foreground">No deployment matches “{query}”.</p>
-      ) : rows.map((d) => (
-        <DeploymentRow key={d.id} d={d} hostIp={hostIps.get(d.dockerInstanceId)} fetchedAt={fetchedAt}
-          canWrite={canWrite} busy={busy === d.id} onOpen={() => onOpen(d)} onUpdate={() => onUpdate(d)} />
-      ))}
-    </section>
+  // Host view: one group per Docker host (or ECS target), the ones that need you first.
+  const groups = useMemo<HostGroup[]>(() => {
+    if (!byHost) return [];
+    const m = new Map<string, HostGroup>();
+    for (const d of rows) {
+      const id = d.dockerInstanceId;
+      let g = m.get(id);
+      if (!g) {
+        const t = targetById.get(id);
+        g = {
+          id, name: t?.name ?? d.dockerInstanceName ?? id,
+          addr: d.targetKind === 'ecs' ? (t?.hostIp ? `ECS · ${t.hostIp}` : 'ECS') : t?.hostIp,
+          rows: [], failed: 0, updates: 0, busy: 0,
+        };
+        m.set(id, g);
+      }
+      g.rows.push(d);
+      if (d.status === 'error') g.failed++;
+      else if (isHeld(d) || isInFlight(d)) g.busy++;
+      else if (needsUpdate(d)) g.updates++;
+    }
+    return [...m.values()].sort((a, b) => b.failed - a.failed || b.updates - a.updates || b.busy - a.busy || byName(a.name, b.name));
+  }, [byHost, rows, targetById]);
+
+  // Hosts Cerebro can deploy to that run nothing from here. Hidden while searching.
+  const emptyHosts = byHost && !q
+    ? targets.filter((t) => !deployments.some((d) => d.dockerInstanceId === t.instanceId)).map((t) => t.name).sort(byName)
+    : [];
+
+  const collapsed = new Set(view.collapsed);
+  const toggle = (id: string) => {
+    const next = new Set(collapsed);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    setView({ ...view, collapsed: [...next] });
+  };
+
+  const renderRow = (d: ReplicatorDeployment, inGroup: boolean) => (
+    <DeploymentRow key={d.id} d={d} hostIp={hostIps.get(d.dockerInstanceId)} fetchedAt={fetchedAt} inGroup={inGroup}
+      canWrite={canWrite} busy={busy === d.id} onOpen={() => onOpen(d)} onUpdate={() => onUpdate(d)} />
   );
+
+  return (
+    <div className="space-y-3">
+      <section className={`${panelCls} overflow-hidden`}>
+        <div className={`${stripCls} flex flex-wrap items-center gap-3 normal-case tracking-normal font-normal text-sm`}>
+          <div className="relative flex-1 min-w-[14rem] max-w-sm">
+            <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden />
+            <Input aria-label="Search deployments" placeholder="Search by name, app, host or address" value={query}
+              onChange={(e) => setQuery(e.target.value)} className="pl-9 h-9 bg-background/60" />
+          </div>
+          {q && <Button variant="ghost" size="sm" onClick={() => setQuery('')}>Clear</Button>}
+          <div className="ml-auto flex items-center gap-3">
+            <span id="replicator-group-by" className="text-xs text-muted-foreground">Group by</span>
+            <div role="group" aria-labelledby="replicator-group-by" className="inline-flex rounded-lg border border-surface-border bg-background p-0.5">
+              {(['app', 'host'] as const).map((g) => {
+                const on = view.groupBy === g;
+                return (
+                  <button key={g} type="button" aria-pressed={on} onClick={() => setView({ ...view, groupBy: g })}
+                    className={`h-8 px-3.5 rounded-md text-[0.8rem] font-medium transition-colors ${on ? 'bg-surface-border text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
+                    {g === 'app' ? 'App' : 'Host'}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-xs text-muted-foreground tabular-nums">{rows.length} of {deployments.length}</span>
+          </div>
+        </div>
+        {deployments.length === 0 ? (
+          <p className="px-5 py-10 text-center text-sm text-muted-foreground">
+            Nothing deployed yet. {noApps ? 'Register an app on the Apps tab first.' : 'Deploy an app from the Apps tab.'}
+          </p>
+        ) : rows.length === 0 ? (
+          <p className="px-5 py-10 text-center text-sm text-muted-foreground">No deployment matches “{query}”.</p>
+        ) : !byHost ? rows.map((d) => renderRow(d, false)) : groups.map((g) => {
+          // Searching opens every matching host. A collapsed host still shows the rows that need you.
+          const open = !!q || !collapsed.has(g.id);
+          const shown = open ? g.rows : g.rows.filter(needsAttention);
+          const hidden = g.rows.length - shown.length;
+          return (
+            <div key={g.id}>
+              <button type="button" aria-expanded={open} onClick={() => toggle(g.id)}
+                className="w-full flex items-center gap-3 px-5 py-3 text-left bg-surface-strip hover:bg-muted/40 border-b border-surface-border transition-colors">
+                <ChevronRight className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden />
+                <Server className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                <span className="font-semibold truncate">{g.name}</span>
+                {g.addr && <span className="font-mono text-xs text-muted-foreground truncate">{g.addr}</span>}
+                <span className="text-xs text-muted-foreground shrink-0">· {g.rows.length} {g.rows.length === 1 ? 'deployment' : 'deployments'}</span>
+                <span className="ml-auto flex items-center gap-3.5 text-xs font-medium shrink-0">
+                  {g.failed > 0 && <span className="text-destructive">{g.failed} failed</span>}
+                  {g.busy > 0 && <span className="text-amber-400">{g.busy} in progress</span>}
+                  {g.updates > 0 && <span className="text-amber-400">{g.updates} {g.updates === 1 ? 'update' : 'updates'}</span>}
+                  {g.failed + g.busy + g.updates === 0 && <span className="text-emerald-400 font-normal">{g.rows.some((d) => d.status === 'stopped') ? 'No problems' : 'All running'}</span>}
+                </span>
+              </button>
+              {shown.map((d) => renderRow(d, true))}
+              {hidden > 0 && shown.length > 0 && (
+                <button type="button" onClick={() => toggle(g.id)}
+                  className="w-full text-left pl-12 pr-5 py-2.5 text-sm text-muted-foreground hover:text-foreground border-b border-surface-border/60">
+                  + {hidden} more · <span className="underline">Show</span>
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </section>
+      {emptyHosts.length > 0 && (
+        <p className="text-sm text-muted-foreground px-1">{listNames(emptyHosts)} {emptyHosts.length === 1 ? 'has' : 'have'} nothing deployed.</p>
+      )}
+    </div>
+  );
+}
+
+/** "a", "a and b", "a, b and c", "a, b, c and 4 more". */
+function listNames(names: string[]): string {
+  const head = names.length > 4 ? names.slice(0, 3) : names;
+  const rest = names.length - head.length;
+  if (rest > 0) return `${head.join(', ')} and ${rest} more`;
+  return head.length <= 1 ? head.join('') : `${head.slice(0, -1).join(', ')} and ${head[head.length - 1]}`;
 }
 
 function statusDot(d: ReplicatorDeployment): { cls: string; label: string } {
@@ -654,8 +784,8 @@ function statusDot(d: ReplicatorDeployment): { cls: string; label: string } {
   return { cls: 'bg-emerald-400', label: 'Running' };
 }
 
-function DeploymentRow({ d, hostIp, fetchedAt, canWrite, busy, onOpen, onUpdate }: {
-  d: ReplicatorDeployment; hostIp?: string; fetchedAt: number; canWrite: boolean; busy: boolean;
+function DeploymentRow({ d, hostIp, fetchedAt, inGroup, canWrite, busy, onOpen, onUpdate }: {
+  d: ReplicatorDeployment; hostIp?: string; fetchedAt: number; inGroup?: boolean; canWrite: boolean; busy: boolean;
   onOpen: () => void; onUpdate: () => void;
 }) {
   const left = useHoldSecondsLeft(d, fetchedAt);
@@ -668,11 +798,14 @@ function DeploymentRow({ d, hostIp, fetchedAt, canWrite, busy, onOpen, onUpdate 
       ? <span className="text-amber-400 inline-flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" />{d.phase ?? d.status}</span>
       : d.status === 'error'
         ? <span className="text-destructive">Last deploy failed</span>
-        : <>{whereOf(d)}{d.targetKind !== 'ecs' && port ? <span className="font-mono text-xs"> · {hostIp ? `${hostIp}:` : ':'}{port}</span> : null}</>;
+        : inGroup && d.targetKind !== 'ecs'
+          // Under a host header the host's name is already shown; keep just the address.
+          ? (port ? <span className="font-mono text-xs">{hostIp ? `${hostIp}:` : ':'}{port}</span> : null)
+          : <>{whereOf(d)}{d.targetKind !== 'ecs' && port ? <span className="font-mono text-xs"> · {hostIp ? `${hostIp}:` : ':'}{port}</span> : null}</>;
   const canUpdate = canWrite && needsUpdate(d) && !isInFlight(d) && !isHeld(d);
   const news = needsUpdate(d) && !isHeld(d) ? whatsNewUrl(d) : undefined;
   return (
-    <div className={`${rowCls} hover:bg-surface-strip/60 transition-colors`}>
+    <div className={`${rowCls} ${inGroup ? 'pl-12' : ''} hover:bg-surface-strip/60 transition-colors`}>
       <button type="button" onClick={onOpen} className="flex-1 min-w-0 flex items-center gap-4 text-left">
         <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dot.cls}`} title={dot.label} aria-label={dot.label} />
         <span className="flex-1 min-w-0">
